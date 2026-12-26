@@ -1,0 +1,1027 @@
+"""Unified command-line interface for scrylens."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import discovery as discover_mod
+from . import find as find_mod
+from . import gaps as gaps_mod
+from . import refresh as refresh_mod
+from . import screen as screen_mod
+from . import triage as triage_mod
+from ._version import __version__
+from .cards import base_name, check_cache_freshness, load_oracle
+from .config import CachePaths
+from .decklist import parse_decklist
+from .index import DEFAULT_POP_TIEBREAK_WEIGHT, CardSearchIndex
+from .tags import load_oracle_tags
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        iv = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from e
+    if iv < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0 (got {iv})")
+    return iv
+
+
+def _flatten(groups: list[list[str]]) -> list[str]:
+    return [item for grp in groups for item in grp]
+
+
+def _deck_exclude_set(
+    deck_path: str | None,
+    *,
+    known_names_lower: set[str] | None = None,
+) -> set[str]:
+    excl: set[str] = set()
+    if not deck_path:
+        return excl
+    cmdrs, main_pairs = parse_decklist(deck_path)
+    unresolved: list[str] = []
+    for nm in cmdrs + [n for n, _ in main_pairs]:
+        excl.add(nm)
+        excl.add(base_name(nm))
+        if known_names_lower is not None and nm.lower() not in known_names_lower and base_name(nm).lower() not in known_names_lower:
+            unresolved.append(nm)
+    if unresolved:
+        uniq = list(dict.fromkeys(unresolved))
+        print(
+            f"[warn] Unresolved card(s) in --exclude-deck {deck_path}: {', '.join(uniq[:10])}"
+            + (f" (+{len(uniq) - 10} more)" if len(uniq) > 10 else ""),
+            file=sys.stderr,
+        )
+    return excl
+
+
+def _attach_stale_meta(payload: dict[str, Any], fresh: dict[str, Any]) -> None:
+    if fresh.get("stale"):
+        payload["cache_stale"] = True
+        payload["cache_age_days"] = fresh.get("age_days")
+
+
+def _fmt_flags(row: dict[str, Any], *, spellbook_enabled: bool = False) -> list[str]:
+    flags: list[str] = []
+    if row.get("commander_legal") is False:
+        flags.append("ILLEGAL")
+    if row.get("game_changer"):
+        flags.append("GC")
+    if row.get("is_new_release"):
+        flags.append(f"NEW-{str(row.get('released_at') or '')[:4]}")
+    if row.get("is_sleeper"):
+        flags.append("SLEEPER")
+    if row.get("same_ability_fit") is True:
+        flags.append("SAME-AB")
+    if spellbook_enabled:
+        combos = row.get("completes_spellbook_combos")
+        if combos is None:
+            flags.append("COMBO:UNKNOWN")
+        elif combos:
+            flags.append(f"COMBOx{combos}")
+    return flags
+
+
+def _fmt_meta_suffix(row: dict[str, Any]) -> str:
+    bits: list[str] = []
+    if row.get("stats"):
+        bits.append(str(row["stats"]))
+    if row.get("layout_label"):
+        bits.append(f"[{row['layout_label']}]")
+    return (" | " + " ".join(bits)) if bits else ""
+
+
+def _fmt_spellbook_rec(sb: dict[str, Any]) -> str:
+    rec = sb.get("recognized_cards")
+    if rec is None:
+        return ""
+    distinct = sb.get("distinct_submitted_cards")
+    total = sb.get("submitted_cards")
+    if distinct is not None and distinct != total:
+        return f" | Recognized: {rec}/{distinct} distinct ({total} total)"
+    return f" | Recognized: {rec}/{total}"
+
+
+# ------------------------------------------------------------------ subcommands
+def _cmd_status(args: argparse.Namespace) -> int:
+    paths = CachePaths.from_dir(args.cache_dir)
+    fresh = check_cache_freshness(warn=False, cache_dir=paths.root)
+    manifest: dict[str, Any] = {}
+    if paths.manifest_json.exists():
+        try:
+            manifest = json.loads(paths.manifest_json.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {}
+
+    status = {
+        "version": __version__,
+        "cache_dir": str(paths.root),
+        "freshness": fresh,
+        "files": {
+            "oracle_cards": paths.oracle_json.exists(),
+            "oracle_tags": paths.oracle_tags_json.exists(),
+            "manifest": paths.manifest_json.exists(),
+            "sparse_index": paths.index_meta_json.exists(),
+            "svd_192": paths.svd_cache.exists(),
+            "potion_32m": paths.potion_cache.exists(),
+            "bge_cache": paths.bge_cache.exists(),
+        },
+        "counts": {
+            "oracle_cards": manifest.get("oracle_cards_count"),
+            "commander_legal": manifest.get("commander_legal_count"),
+            "oracle_tags": manifest.get("oracle_tags_count"),
+            "game_changers": manifest.get("game_changers_count"),
+        },
+        "optional_backends": {
+            "model2vec": refresh_mod.has_model2vec(),
+            "fastembed": refresh_mod.has_fastembed(),
+        },
+    }
+    if args.json:
+        print(json.dumps(status, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"scrylens {__version__}")
+    print(f"  Cache dir:         {status['cache_dir']}")
+    if fresh.get("error"):
+        print(f"  Cache status:      MISSING / STALE ({fresh['error']})")
+    else:
+        age = f"{fresh['age_days']}d old" if fresh.get("age_days") is not None else "unknown age"
+        state = "STALE" if fresh["stale"] else "FRESH"
+        print(f"  Cache status:      {state} ({age}, refreshed_at={fresh.get('refreshed_at')})")
+    counts = status["counts"]
+    if counts.get("commander_legal") is not None:
+        print(
+            f"  Scryfall corpus:   {counts['commander_legal']:,} Commander-legal cards "
+            f"({counts['oracle_cards']:,} total) | {counts['oracle_tags']:,} tags | "
+            f"{counts['game_changers']} Game Changers"
+        )
+    files = status["files"]
+    built = [k for k, v in files.items() if v]
+    missing = [k for k, v in files.items() if not v]
+    print(f"  Cached artifacts:  {', '.join(built) or 'none'}")
+    if missing:
+        print(f"  Not yet built:     {', '.join(missing)}")
+    opt = status["optional_backends"]
+    print(
+        f"  Optional extras:   model2vec (Potion-32M)={'installed' if opt['model2vec'] else 'not installed'} | "
+        f"fastembed (BGE-small)={'installed' if opt['fastembed'] else 'not installed'}"
+    )
+    if not files["oracle_cards"] or not files["oracle_tags"]:
+        print("\nRun `scrylens refresh` to download local Scryfall Oracle Cards & Tags.")
+    return 0
+
+
+def _cmd_refresh(args: argparse.Namespace) -> int:
+    if args.embeddings_only:
+        res = refresh_mod.rebuild_embeddings(cache_dir=args.cache_dir, force=True)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"Rebuilt embeddings for {res['n_cards']:,} cards in {res.get('elapsed_s', 0)}s "
+                f"(SVD={res.get('svd_shape')}, Potion={'yes' if res.get('has_potion') else 'no'})."
+            )
+        return 0
+
+    manifest = refresh_mod.refresh_all(
+        cache_dir=args.cache_dir,
+        skip_embeddings=args.skip_embeddings,
+        force_embeddings=args.force_embeddings,
+    )
+    if args.json:
+        print(json.dumps(manifest, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"\n=== Scryfall Cache Refreshed ({manifest['refreshed_at']}) ===")
+    print(f"  Cache dir:      {CachePaths.from_dir(args.cache_dir).root}")
+    print(f"  Oracle cards:   {manifest['oracle_cards_count']:,} ({manifest['commander_legal_count']:,} Commander-legal)")
+    print(f"  Oracle tags:    {manifest['oracle_tags_count']:,}")
+    print(f"  Game Changers:  {manifest['game_changers_count']} (live synced)")
+    if manifest["gc_added_vs_previous_cache"] or manifest["gc_removed_vs_previous_cache"]:
+        print(f"    + Added GCs:   {manifest['gc_added_vs_previous_cache']}")
+        print(f"    - Removed GCs: {manifest['gc_removed_vs_previous_cache']}")
+    emb = manifest["embeddings"]
+    if emb.get("skipped"):
+        print("  Embeddings:     skipped")
+    elif emb.get("rebuilt"):
+        print(
+            f"  Embeddings:     rebuilt ({emb['n_cards']:,} cards, SVD={emb.get('svd_shape')}, "
+            f"Potion={'yes' if emb.get('has_potion') else 'no'}, {emb.get('elapsed_s')}s)"
+        )
+    else:
+        print(f"  Embeddings:     already up to date ({emb['n_cards']:,} cards)")
+    return 0
+
+
+def _cmd_tags(args: argparse.Namespace) -> int:
+    tag_idx = load_oracle_tags(cache_dir=args.cache_dir)
+    if args.expand:
+        slug = tag_idx.resolve_slug(args.query)
+        if not slug:
+            raise ValueError(f"Unknown Scryfall oracle tag: {args.query!r}")
+        desc = (tag_idx.by_slug.get(slug) or {}).get("description") or ""
+        children = sorted(tag_idx.expand_tag(slug, include_children=True) - {slug})
+        ancestors = sorted(tag_idx.ancestors_of_tag(slug))
+        payload = {
+            "slug": slug,
+            "description": desc,
+            "direct_cards": len(tag_idx.oids_for_tag(slug, include_children=False)),
+            "expanded_cards": len(tag_idx.oids_for_tag(slug, include_children=True)),
+            "ancestors": ancestors,
+            "descendants": children,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
+        print(f"=== Tag: {slug} ({payload['direct_cards']} direct / {payload['expanded_cards']} expanded) ===")
+        if desc:
+            print(f"  Description: {desc}")
+        if ancestors:
+            print(f"  Ancestors:   {', '.join(ancestors)}")
+        print(f"  Descendants ({len(children)}): {', '.join(children) or 'none'}")
+        return 0
+
+    limit = args.limit if args.limit > 0 else len(tag_idx.by_slug)
+    hits = tag_idx.search_tags(args.query, limit=limit)
+    if args.json:
+        print(
+            json.dumps(
+                [{"slug": s, "cards": cnt, "description": desc} for s, cnt, desc in hits],
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    print(f"=== Scryfall Oracle Tags matching {args.query!r} ({len(hits)} shown) ===")
+    for slug, cnt, desc in hits:
+        print(f"  {slug:34s} | {cnt:5d} cards | {desc[:90]}")
+    return 0
+
+
+def _cmd_find(args: argparse.Namespace) -> int:
+    fresh = check_cache_freshness(strict=args.strict_freshness, warn=not args.json, cache_dir=args.cache_dir)
+    cards, by_name = load_oracle(cache_dir=args.cache_dir)
+    tag_idx = load_oracle_tags(cache_dir=args.cache_dir)
+    excl = _deck_exclude_set(args.exclude_deck, known_names_lower={k.lower() for k in by_name})
+
+    hits = find_mod.query_cards(
+        cards,
+        tag_idx,
+        tags_all=_flatten(args.tag) or None,
+        any_tag_groups=args.any_tag or None,
+        tags_not=_flatten(args.not_tag) or None,
+        expand_children=not args.no_expand,
+        oracle_regexes=args.oracle or None,
+        oracle_any_groups=args.oracle_any or None,
+        not_oracle_regexes=args.not_oracle or None,
+        trigger_subject=args.trigger_subject,
+        mv_min=args.mv_min,
+        mv_max=args.mv_max,
+        power_min=args.power_min,
+        power_max=args.power_max,
+        toughness_min=args.toughness_min,
+        card_types=_flatten(args.card_types) or None,
+        not_types=_flatten(args.not_type) or None,
+        keywords=_flatten(args.keyword) or None,
+        released_after=args.released_after,
+        new_only=args.new_only,
+        ci=args.ci,
+        no_gc=args.no_gc,
+        exclude_lands=args.exclude_lands,
+        exclude_names=excl or None,
+        concept=args.concept,
+        sort_by=args.sort,
+        cache_dir=args.cache_dir,
+    )
+
+    eff_top = args.top if args.top is not None else (0 if args.json else 50)
+    shown = hits if (eff_top == 0 or len(hits) <= eff_top) else hits[:eff_top]
+    payload: dict[str, Any] = {"total_matches": len(hits), "shown": len(shown), "top": shown}
+    _attach_stale_meta(payload, fresh)
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"=== find: {len(hits)} matches (showing {len(shown)}) ===")
+    for i, r in enumerate(shown, 1):
+        rk = f"#{r['edhrec_rank']:,}" if r["edhrec_rank"] is not None else "unranked"
+        flags = _fmt_flags(r)
+        rel_str = f" | rel={r['relevance']:.3f}" if "relevance" in r else ""
+        flag_str = f" [{' '.join(flags)}]" if flags else ""
+        meta = _fmt_meta_suffix(r)
+        print(
+            f"{i:2d}. {r['name']:34s} | {r['mana_cost']:9s} | {r['color_identity']:3s} | "
+            f"{r['type_line'][:28]:28s}{meta} | {rk:9s}{rel_str}{flag_str}"
+        )
+        if not args.compact and r.get("oracle"):
+            print(f"      {r['oracle'].replace(chr(10), ' / ')}")
+        if args.show_tags and r.get("functional_tags"):
+            print(f"      tags: {', '.join(r['functional_tags'][:15])}")
+    return 0
+
+
+def _cmd_discover(args: argparse.Namespace) -> int:
+    if args.triage and not args.gap:
+        raise ValueError("--triage requires --gap <gap_id>")
+
+    tags_all = _flatten(args.tag) or None
+    edhrec_pages = ([f"commanders/{args.edhrec}"] if args.edhrec else []) + list(args.edhrec_page)
+    has_any_channel = any([
+        tags_all,
+        args.any_tag,
+        args.oracle,
+        args.oracle_any,
+        args.trigger_subject,
+        args.concept and args.concept.strip(),
+        args.like,
+        args.for_deck,
+        edhrec_pages,
+    ])
+    if not has_any_channel:
+        raise ValueError(
+            "Provide at least one discovery channel: --tag, --any-tag, --oracle, --concept, --like, --for-deck, --edhrec, or --edhrec-page."
+        )
+
+    fresh = check_cache_freshness(strict=args.strict_freshness, warn=not args.json, cache_dir=args.cache_dir)
+    need_dense = bool(args.concept or args.like or args.for_deck or args.bge)
+    sidx = CardSearchIndex(cache_dir=args.cache_dir, load_dense=need_dense, quiet=args.json)
+    excl = _deck_exclude_set(args.exclude_deck, known_names_lower=set(sidx.lower_name_to_idx.keys()))
+    eff_top = args.top if args.top is not None else (0 if args.json else 30)
+
+    payload = discover_mod.run_discovery(
+        sidx,
+        ci=args.ci,
+        no_gc=args.no_gc,
+        exclude_lands=args.exclude_lands,
+        exclude_names=excl or None,
+        mv_min=args.mv_min,
+        mv_max=args.mv_max,
+        power_min=args.power_min,
+        power_max=args.power_max,
+        toughness_min=args.toughness_min,
+        card_types=_flatten(args.card_types) or None,
+        not_types=_flatten(args.not_type) or None,
+        keywords=_flatten(args.keyword) or None,
+        released_after=args.released_after,
+        new_only=args.new_only,
+        tags_all=tags_all,
+        any_tag_groups=args.any_tag or None,
+        tags_not=_flatten(args.not_tag) or None,
+        oracle_regexes=args.oracle or None,
+        oracle_any_groups=args.oracle_any or None,
+        not_oracle_regexes=args.not_oracle or None,
+        trigger_subject=args.trigger_subject,
+        strict_structured=args.strict_structured,
+        ability_match_pairs=args.ability_match or None,
+        concept=args.concept,
+        like_cards=args.like or None,
+        for_deck=args.for_deck,
+        edhrec_pages=edhrec_pages or None,
+        edhrec_sort=args.edhrec_sort,
+        edhrec_top=args.edhrec_top,
+        use_edhrec_cache=not args.no_cache,
+        refresh_edhrec=args.refresh_edhrec,
+        allow_partial_edhrec=args.allow_partial_edhrec,
+        use_bge=args.bge,
+        pop_tiebreak_weight=0.0 if args.no_pop_tiebreak else DEFAULT_POP_TIEBREAK_WEIGHT,
+        top_k=eff_top,
+        sort_by=args.sort,
+        spellbook_deck=args.spellbook,
+    )
+    _attach_stale_meta(payload, fresh)
+    exit_code = 0 if payload.get("upstream_ok", True) else 2
+
+    if args.triage:
+        ledger = triage_mod.load_ledger(args.triage)
+        ingest_rows: list[dict[str, Any]] = []
+        seen_ing: set[str] = set()
+        for bucket in (payload["top"], payload.get("structured_omitted_from_top") or []):
+            for row in bucket:
+                if row["name"] not in seen_ing:
+                    seen_ing.add(row["name"])
+                    ingest_rows.append(row)
+        by_group: dict[str, list[dict[str, Any]]] = {}
+        for row in ingest_rows:
+            for grp in row.get("channel_groups") or ["discover"]:
+                by_group.setdefault(grp, []).append(row)
+        cpools = payload.get("channel_pool_sizes") or {}
+        for grp, grows in by_group.items():
+            triage_mod.ingest_candidates(
+                ledger,
+                grows,
+                gap=args.gap,
+                source=f"discover:{grp}",
+                pool_size=cpools.get(grp, len(grows)),
+            )
+        for fp in payload.get("failed_edhrec_pages") or []:
+            triage_mod.record_failed_source(
+                ledger,
+                gap=args.gap,
+                source=f"discover:edhrec:{fp['page']}",
+                error=fp["error"],
+            )
+        triage_mod.save_ledger(args.triage, ledger)
+
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return exit_code
+
+    print(
+        f"=== discover (RRF): {payload['total_matches']} matches (showing {payload['shown']}) | "
+        f"channels={payload['channel_groups']} ({len(payload['channels_used'])} sub-views) ==="
+    )
+    if payload.get("structured_total_matches") is not None:
+        trunc_note = (
+            f" (non-strict channel capped at {payload['structured_truncated_to']}; pass --strict-structured --top 0 for all)"
+            if payload.get("structured_truncated_to")
+            else ""
+        )
+        print(f"  [structured pool] {payload['structured_total_matches']} exact tag/oracle matches{trunc_note}")
+    if payload["inferred_tags"]:
+        print(f"  [tag-PRF centroid] {', '.join(payload['inferred_tags'])}")
+    if payload["spellbook"]:
+        sb = payload["spellbook"]
+        if "error" in sb:
+            print(f"  [spellbook FAILED] {sb['error']}")
+        else:
+            rec_s = _fmt_spellbook_rec(sb)
+            print(
+                f"  [spellbook] bracket={sb.get('bracket_tag')}{rec_s} | "
+                f"included={sb['included_combos_count']} | 1-away={sb['almost_included_count']}"
+            )
+
+    for i, r in enumerate(payload["top"], 1):
+        rk = f"#{r['edhrec_rank']:,}" if r["edhrec_rank"] is not None else "unranked"
+        flags = _fmt_flags(r, spellbook_enabled=bool(args.spellbook))
+        ch_str = "+".join(r["channel_groups"])
+        syn_str = f" syn={r['edhrec_synergy']:+.0f}%" if "edhrec_synergy" in r and r["edhrec_synergy"] is not None else ""
+        flag_str = f" [{' '.join(flags)}]" if flags else ""
+        meta = _fmt_meta_suffix(r)
+        print(
+            f"{i:2d}. {r['name']:34s} | {r['mana_cost']:9s} | {r['color_identity']:3s}{meta} | {rk:9s} | "
+            f"rrf={r['rrf_score']:.4f} | ch({r['channel_count']}):{ch_str}{syn_str}{flag_str}"
+        )
+        if not args.compact and r.get("oracle"):
+            print(f"      {r['oracle'].replace(chr(10), ' / ')}")
+        if args.show_tags and r.get("functional_tags"):
+            print(f"      tags: {', '.join(r['functional_tags'])}")
+        if r.get("combo_partners"):
+            print(f"      -> completes combo(s): {r['combo_partners']}")
+
+    if payload.get("structured_omitted_from_top"):
+        om = payload["structured_omitted_from_top"]
+        print(f"\n--- Remaining exact structured matches outside top-{payload['shown']} ({len(om)}) ---")
+        for r in om:
+            rk = f"#{r['edhrec_rank']:,}" if r["edhrec_rank"] is not None else "unranked"
+            flags = _fmt_flags(r)
+            flag_str = f" [{' '.join(flags)}]" if flags else ""
+            meta = _fmt_meta_suffix(r)
+            print(f"  + {r['name']:34s} | {r['mana_cost']:9s}{meta} | {rk:9s}{flag_str}")
+            if not args.compact and r.get("oracle"):
+                print(f"      {r['oracle'].replace(chr(10), ' / ')}")
+
+    if payload["sleeper_spotlight"]:
+        print("\n--- Sleeper / New-Release Spotlight ---")
+        for s in payload["sleeper_spotlight"]:
+            rk = f"#{s['edhrec_rank']:,}" if s["edhrec_rank"] is not None else "unranked"
+            st = f" | {s['stats']}" if s.get("stats") else ""
+            print(
+                f"  * {s['name']:34s} | {s['mana_cost']:9s}{st} | {str(s['released_at'])[:10]} | {rk:9s} | "
+                f"ch={','.join(s['channel_groups'])}"
+            )
+    return exit_code
+
+
+def _cmd_similar(args: argparse.Namespace) -> int:
+    fresh = check_cache_freshness(strict=args.strict_freshness, warn=not args.json, cache_dir=args.cache_dir)
+    sidx = CardSearchIndex(cache_dir=args.cache_dir, load_dense=True, quiet=args.json)
+    excl = _deck_exclude_set(args.exclude_deck, known_names_lower=set(sidx.lower_name_to_idx.keys()))
+    payload = discover_mod.find_similar_cards(
+        sidx,
+        args.cards,
+        ci=args.ci,
+        no_gc=args.no_gc,
+        exclude_lands=args.exclude_lands,
+        exclude_names=excl or None,
+        mv_min=args.mv_min,
+        mv_max=args.mv_max,
+        card_types=_flatten(args.card_types) or None,
+        not_types=_flatten(args.not_type) or None,
+        tags_not=_flatten(args.not_tag) or None,
+        released_after=args.released_after,
+        new_only=args.new_only,
+        use_bge=args.bge,
+        top_k=args.top,
+    )
+    _attach_stale_meta(payload, fresh)
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"=== similar to {', '.join(payload['seeds'])} ({payload['shown']} shown) ===")
+    for i, r in enumerate(payload["top"], 1):
+        rk = f"#{r['edhrec_rank']:,}" if r["edhrec_rank"] is not None else "unranked"
+        flags = _fmt_flags(r)
+        flag_str = f" [{' '.join(flags)}]" if flags else ""
+        meta = _fmt_meta_suffix(r)
+        bd = r["sim_breakdown"]
+        bd_s = f"tf={bd['tfidf']:.2f} tag={bd['tag']:.2f} svd={bd['svd']:.2f}" + (
+            f" bge={bd['bge']:.2f}" if "bge" in bd else ""
+        )
+        print(
+            f"{i:2d}. {r['name']:34s} | {r['mana_cost']:9s} | {r['color_identity']:3s}{meta} | "
+            f"{rk:9s} | sim={r['sim']:.3f} ({bd_s}){flag_str}"
+        )
+        if not args.compact and r.get("oracle"):
+            print(f"      {r['oracle'].replace(chr(10), ' / ')}")
+        if args.show_tags and r.get("functional_tags"):
+            print(f"      tags: {', '.join(r['functional_tags'])}")
+    return 0
+
+
+def _cmd_gaps(args: argparse.Namespace) -> int:
+    fresh = check_cache_freshness(strict=args.strict_freshness, warn=not args.json, cache_dir=args.cache_dir)
+    rep = gaps_mod.analyze_deck_gaps(args.deck, cache_dir=args.cache_dir)
+    _attach_stale_meta(rep, fresh)
+    if args.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0
+
+    comp = rep["composition"]
+    cmdr_lbl = " // ".join(rep["commanders"]) or "none"
+    print(f"=== Deck Gap Analysis: {Path(rep['deck']).name} ({cmdr_lbl}, {rep['color_identity']}) ===")
+    mdfc_s = f" (+{comp['mdfc_lands']} MDFC)" if comp.get("mdfc_lands") else ""
+    print(
+        f"  Mainboard: {comp['lands']} lands{mdfc_s} | {comp['creatures']} creatures | "
+        f"{comp['noncreatures']} noncreatures | avg MV {comp['avg_mv_nonland']} | "
+        f"GCs ({comp['game_changers_count']}): {', '.join(comp['game_changers']) or 'none'}"
+    )
+    print(f"  Curve: {comp['curve']} (effective sorcery-speed 4-drops: {comp['effective_four_drops']})")
+    colors_s = " ".join(f"{k}={v}" for k, v in comp["color_counts"].items() if v > 0) or "colorless"
+    print(f"  Spell colors: {colors_s}")
+    if rep["missing_from_oracle"]:
+        print(f"  [!] Missing from oracle: {', '.join(rep['missing_from_oracle'])}")
+    if rep["legality_issues"]:
+        print("  [!] Legality checks:")
+        for issue in rep["legality_issues"]:
+            print(f"      - {issue}")
+
+    print("\n--- Role Coverage ---")
+    for role, cnt in rep["role_counts"].items():
+        sample = ", ".join(rep["roles"][role][:6]) + (" ..." if cnt > 6 else "")
+        print(f"  {role:24s}: {cnt:2d}  ({sample})")
+
+    print("\n--- Top Functional Scryfall Tags ---")
+    print("  " + ", ".join(f"{x['tag']} ({x['count']})" for x in rep.get("top_functional_tags", [])))
+
+    print(f"\n--- Detected Gaps ({len(rep['gaps'])}) ---")
+    for g in rep["gaps"]:
+        print(f"  [{g['severity'].upper():6s}] {g['id']}: {g['summary']}")
+        if g.get("suggested_command"):
+            print(f"           -> {g['suggested_command']}")
+    return 0
+
+
+def _cmd_screen(args: argparse.Namespace) -> int:
+    if args.test_add and not args.spellbook:
+        raise ValueError("--test-add requires --spellbook <decklist>")
+
+    edhrec_pages = ([f"commanders/{args.edhrec}"] if args.edhrec else []) + list(args.edhrec_page)
+    if not any([args.cards, args.from_query_json, edhrec_pages, args.spellbook]):
+        raise ValueError(
+            "Provide at least one input for `screen`: --cards, --from-query-json, --edhrec, --edhrec-page, or --spellbook."
+        )
+
+    fresh = check_cache_freshness(strict=args.strict_freshness, warn=not args.json, cache_dir=args.cache_dir)
+
+    query_rows: list[dict[str, Any]] | None = None
+    if args.from_query_json:
+        raw_txt = sys.stdin.read() if args.from_query_json == "-" else Path(args.from_query_json).read_text(encoding="utf-8")
+        qdata = json.loads(raw_txt)
+        if isinstance(qdata, list):
+            query_rows = [{"name": x} if isinstance(x, str) else x for x in qdata]
+        elif isinstance(qdata, dict):
+            rows_raw = qdata.get("top") if isinstance(qdata.get("top"), list) else qdata.get("candidates")
+            if not isinstance(rows_raw, list):
+                raise ValueError("Unsupported JSON format for --from-query-json: expected 'top' or 'candidates' list.")
+            query_rows = list(rows_raw)
+        else:
+            raise ValueError("Unsupported JSON format for --from-query-json")
+
+    payload = screen_mod.screen_candidates(
+        cards=args.cards or None,
+        query_rows=query_rows,
+        edhrec_pages=edhrec_pages or None,
+        edhrec_sort=args.edhrec_sort,
+        edhrec_top=args.edhrec_top,
+        use_edhrec_cache=not args.no_cache,
+        refresh_edhrec=args.refresh_edhrec,
+        allow_partial_edhrec=args.allow_partial_edhrec,
+        ci=args.ci,
+        no_gc=args.no_gc,
+        exclude_lands=args.exclude_lands,
+        exclude_deck=args.exclude_deck,
+        tags_all=args.tag or None,
+        oracle_regexes=args.oracle or None,
+        spellbook_deck=args.spellbook,
+        test_add=args.test_add or None,
+        cache_dir=args.cache_dir,
+    )
+    _attach_stale_meta(payload, fresh)
+    exit_code = 0 if payload.get("upstream_ok", True) else 2
+
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return exit_code
+
+    sb = payload["spellbook"]
+    if sb:
+        if "error" in sb:
+            print(f"=== Commander Spellbook FAILED ({Path(sb['deck']).name}): {sb['error']} ===")
+        else:
+            extra_s = f" + {sb['extra_cards']}" if sb["extra_cards"] else ""
+            print(f"=== Commander Spellbook ({Path(sb['deck']).name}{extra_s}) ===")
+            rec_s = _fmt_spellbook_rec(sb)
+            print(
+                f"  Bracket tag: {sb.get('bracket_tag')}{rec_s} | "
+                f"Included combos: {sb['included_combos_count']} | "
+                f"1-card-away combos: {sb['almost_included_count']}"
+            )
+            for ic in sb["included_combos"]:
+                print(f"    [INCLUDED {ic['bracketTag']}] {' + '.join(ic['cards'])} -> {', '.join(ic['produces'])}")
+
+    screened = payload["candidates"]
+    if screened:
+        print(f"\n=== Screened Candidates ({len(screened)}) ===")
+        for i, r in enumerate(screened, 1):
+            if "error" in r:
+                print(f"{i:2d}. {r['name']:34s} | ERROR: {r['error']}")
+                continue
+            rk = f"#{r['edhrec_rank']:,}" if r.get("edhrec_rank") is not None else "unranked"
+            flags = _fmt_flags(r, spellbook_enabled=bool(args.spellbook))
+            meta_bits = []
+            if r.get("stats"):
+                meta_bits.append(str(r["stats"]))
+            if r.get("layout_label"):
+                meta_bits.append(f"[{r['layout_label']}]")
+            if r.get("sim") is not None:
+                meta_bits.append(f"sim={r['sim']:.3f}")
+            if r.get("rrf_score") is not None:
+                meta_bits.append(f"rrf={r['rrf_score']:.4f}")
+            if r.get("edhrec_synergy") is not None:
+                meta_bits.append(f"syn={r['edhrec_synergy']:+.0f}% ({r['edhrec_num_decks']}d)")
+            meta_str = (" | " + " ".join(meta_bits)) if meta_bits else ""
+            flag_str = f" [{' '.join(flags)}]" if flags else ""
+            print(f"{i:2d}. {r['name']:34s} | {r['mana_cost']:9s} | {r['color_identity']:3s} | {rk:9s}{meta_str}{flag_str}")
+            if not args.compact and r.get("oracle"):
+                print(f"      {r['oracle']}")
+            if r.get("combo_partners"):
+                print(f"      -> completes combo(s): {r['combo_partners']}")
+    return exit_code
+
+
+def _cmd_triage(args: argparse.Namespace) -> int:
+    tcmd = args.triage_cmd
+    must_exist = tcmd != "ingest" and not (tcmd == "decide" and getattr(args, "create", False))
+    ledger = triage_mod.load_ledger(args.ledger, must_exist=must_exist)
+
+    if tcmd == "ingest":
+        raw = sys.stdin.read() if args.from_json == "-" else Path(args.from_json).read_text(encoding="utf-8")
+        payload = json.loads(raw)
+        cands = triage_mod.extract_candidate_names(payload)
+        psize = args.pool_size
+        if psize is None and isinstance(payload, dict):
+            candidates_totals = [
+                int(payload[k])
+                for k in ("total_matches", "structured_total_matches")
+                if payload.get(k) is not None
+            ]
+            if candidates_totals:
+                psize = max(candidates_totals)
+        res = triage_mod.ingest_candidates(ledger, cands, gap=args.gap, source=args.source, pool_size=psize)
+        triage_mod.save_ledger(args.ledger, ledger)
+        print(json.dumps(res))
+        return 0
+    if tcmd == "decide":
+        is_new = triage_mod.set_decision(ledger, args.card, args.decision, args.reason, gap=args.gap)
+        triage_mod.save_ledger(args.ledger, ledger)
+        if is_new:
+            hint = triage_mod.spellcheck_card_hint(args.card, cache_dir=args.cache_dir)
+            print(f"[warn] {args.card!r} was not previously in ledger — created new manual entry.{hint}", file=sys.stderr)
+        if args.json:
+            print(json.dumps({"card": args.card, "decision": args.decision, "reason": args.reason, "created": is_new}))
+        else:
+            print(f"Recorded {args.card}: {args.decision}")
+        return 0
+    if tcmd == "audit":
+        res = triage_mod.audit_ledger(
+            ledger,
+            pool_max=args.pool_max,
+            allow_sampled_large_pools=args.allow_sampled_large_pools,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 1 if (args.strict and not res["clean"]) else 0
+    if tcmd == "acknowledge-pool":
+        triage_mod.acknowledge_large_pool(ledger, gap=args.gap, source=args.source, reason=args.reason)
+        triage_mod.save_ledger(args.ledger, ledger)
+        if args.json:
+            print(json.dumps({"gap": args.gap, "source": args.source, "reason": args.reason, "acknowledged": True}))
+        else:
+            print(f"Acknowledged sampled large pool for gap={args.gap!r} source={args.source!r}")
+        return 0
+    if tcmd == "render":
+        md = triage_mod.render_markdown(ledger)
+        if args.out:
+            args.out.write_text(md, encoding="utf-8")
+            if args.json:
+                print(json.dumps({"out": str(args.out), "cards": len(ledger.get("cards") or {})}))
+        elif args.json:
+            print(json.dumps({"markdown": md, "cards": len(ledger.get("cards") or {})}, ensure_ascii=False))
+        else:
+            print(md, end="")
+        return 0
+    if tcmd == "pending":
+        recs = triage_mod.pending_cards(ledger, gap=args.gap)
+        shown = recs if args.top == 0 else recs[: args.top]
+        if args.json:
+            print(json.dumps(shown, indent=2, ensure_ascii=False))
+            return 0
+        print(f"=== Pending Triage Cards ({len(recs)} total, showing {len(shown)}) ===")
+        for i, r in enumerate(shown, 1):
+            rk = f"#{r['edhrec_rank']:,}" if r.get("edhrec_rank") is not None else "n/a"
+            srcs = ",".join(r.get("sources") or [])
+            gaps = ",".join(r.get("gaps") or [])
+            print(
+                f"  {i:2d}. {r['name']:34s} | {r.get('mana_cost', ''):9s} | rk={rk:8s} | "
+                f"srcs={len(r.get('sources') or [])} ({srcs}) | gaps={gaps}"
+            )
+        return 0
+    raise ValueError(f"Unknown triage subcommand: {tcmd!r}")
+
+
+# ------------------------------------------------------------------ parser tree
+def _add_shared_cache_arg(parser: argparse.ArgumentParser, *, is_root: bool = False) -> None:
+    kwargs: dict[str, Any] = {
+        "help": "Override local cache directory (defaults to SCRYLENS_CACHE_DIR or ~/.cache/scrylens).",
+    }
+    if is_root:
+        kwargs["default"] = None
+    else:
+        kwargs["default"] = argparse.SUPPRESS
+    parser.add_argument("--cache-dir", **kwargs)
+
+
+def _add_common_filters(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--ci", default=None, help="Color identity subset using W/U/B/R/G/C, e.g. WUB, BG, or C.")
+    p.add_argument("--mv-min", type=float, default=None, help="Minimum mana value.")
+    p.add_argument("--mv-max", type=float, default=None, help="Maximum mana value.")
+    p.add_argument("--type", dest="card_types", nargs="+", action="append", default=[], help="Type filter (OR): creature, instant, permanent, noncreature, nonland, etc.")
+    p.add_argument("--not-type", nargs="+", action="append", default=[], help="Exclude cards matching type(s), including permanent/noncreature/nonland.")
+    p.add_argument("--not-tag", nargs="+", action="append", default=[], help="Exclude cards with Scryfall oracle tag(s).")
+    p.add_argument("--released-after", default=None, help="Latest Scryfall printing release date floor (YYYY-MM-DD); combine with --new-only for first printings.")
+    p.add_argument("--new-only", action="store_true", help="Exclude reprints (first printings only).")
+    p.add_argument("--no-gc", action="store_true", help="Exclude Commander Game Changers.")
+    p.add_argument("--exclude-lands", action="store_true", help="Exclude front-face land cards.")
+    p.add_argument("--exclude-deck", default=None, help="Exclude cards already present in this decklist file.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="scrylens",
+        description="Multi-view MTG Commander card search, discovery, deck gap analysis, and combo screening.",
+    )
+    ap.add_argument("--version", action="version", version=f"scrylens {__version__}")
+    _add_shared_cache_arg(ap, is_root=True)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    # status
+    p_st = sub.add_parser("status", help="Inspect local cache health, corpus counts, and installed optional extras.")
+    _add_shared_cache_arg(p_st)
+    p_st.add_argument("--json", action="store_true", help="Output JSON.")
+    p_st.set_defaults(func=_cmd_status)
+
+    # refresh
+    p_rf = sub.add_parser("refresh", help="Download Scryfall Oracle Cards, Oracle Tags, live Game Changers, and build local indices.")
+    _add_shared_cache_arg(p_rf)
+    p_rf.add_argument("--skip-embeddings", action="store_true", help="Download Scryfall data without building embeddings or sparse index.")
+    p_rf.add_argument("--force-embeddings", action="store_true", help="Force embedding rebuild even if cache aligns.")
+    p_rf.add_argument("--embeddings-only", action="store_true", help="Rebuild local embeddings without re-downloading Scryfall bulk data.")
+    p_rf.add_argument("--json", action="store_true", help="Output JSON manifest.")
+    p_rf.set_defaults(func=_cmd_refresh)
+
+    # tags
+    p_tg = sub.add_parser("tags", help="Search Scryfall Oracle Tags or inspect a tag's hierarchy.")
+    _add_shared_cache_arg(p_tg)
+    p_tg.add_argument("query", help="Substring to search for, or exact tag slug with --expand.")
+    p_tg.add_argument("--expand", action="store_true", help="Show ancestors and expanded descendant slugs for an exact tag.")
+    p_tg.add_argument("--limit", type=_non_negative_int, default=30, help="Max tags to show (default 30, 0=unlimited).")
+    p_tg.add_argument("--json", action="store_true", help="Output JSON.")
+    p_tg.set_defaults(func=_cmd_tags)
+
+    # discover
+    p_dc = sub.add_parser("discover", help="Multi-channel RRF discovery (tags + concept BM25/dense + seed/deck similarity + EDHREC).")
+    _add_shared_cache_arg(p_dc)
+    p_dc.add_argument("--tag", nargs="+", action="append", default=[], help="Required Scryfall tag(s) (AND, expands children).")
+    p_dc.add_argument("--any-tag", nargs="+", action="append", default=[], help="OR group of Scryfall tags (repeatable).")
+    p_dc.add_argument("--oracle", action="append", default=[], help="Required case-insensitive oracle regex (AND).")
+    p_dc.add_argument("--oracle-any", nargs="+", action="append", default=[], help="OR group of oracle regexes.")
+    p_dc.add_argument("--not-oracle", action="append", default=[], help="Excluded oracle regex (applied to all channels).")
+    p_dc.add_argument(
+        "--trigger-subject",
+        choices=("you", "opponent", "any"),
+        default=None,
+        help="Filter triggered abilities by subject: 'you', 'opponent', or 'any' ('a player' / 'each player').",
+    )
+    p_dc.add_argument("--strict-structured", action="store_true", help="Make structured tag/oracle filters a hard gate across all channels.")
+    p_dc.add_argument("--ability-match", nargs=2, action="append", metavar=("TRIGGER_RE", "PAYOFF_RE"), default=[], help="Boost cards where both regexes occur in the SAME ability paragraph.")
+    p_dc.add_argument("--concept", default=None, help="Free-text MTG rules/concept query (BM25 + TF-IDF + Potion + tag-PRF).")
+    p_dc.add_argument("--like", nargs="+", default=[], help="Seed card name(s) for multi-view similarity.")
+    p_dc.add_argument("--for-deck", default=None, help="Seed whole-deck synergy discovery from a Commander decklist.")
+    p_dc.add_argument("--bge", action="store_true", help="Add Stage-2 BGE-small-en-v1.5 contextual reranking (requires scrylens[bge]).")
+    p_dc.add_argument("--no-pop-tiebreak", action="store_true", help="Disable the new-release-protected playability tiebreaker.")
+    p_dc.add_argument("--edhrec", default=None, help="EDHREC commander slug (e.g. atraxa-praetors-voice).")
+    p_dc.add_argument("--edhrec-page", action="append", default=[], help="EDHREC page path (e.g. tags/second-draw; repeatable).")
+    p_dc.add_argument("--edhrec-sort", choices=("synergy", "lift", "decks"), default="synergy")
+    p_dc.add_argument("--edhrec-top", type=_non_negative_int, default=60)
+    p_dc.add_argument("--no-cache", action="store_true", help="Do not read or write the 24h local EDHREC disk cache.")
+    p_dc.add_argument("--refresh-edhrec", action="store_true", help="Force refresh of cached EDHREC pages.")
+    p_dc.add_argument("--allow-partial-edhrec", action="store_true", help="Do not exit 2 if one of multiple EDHREC pages fails.")
+    _add_common_filters(p_dc)
+    p_dc.add_argument("--power-min", type=float, default=None)
+    p_dc.add_argument("--power-max", type=float, default=None)
+    p_dc.add_argument("--toughness-min", type=float, default=None)
+    p_dc.add_argument("--keyword", nargs="+", action="append", default=[])
+    p_dc.add_argument("--spellbook", default=None, help="Check live Commander Spellbook combos against this decklist.")
+    p_dc.add_argument("--triage", type=Path, default=None, help="Ingest candidates directly into this triage.json ledger.")
+    p_dc.add_argument("--gap", default=None, help="Gap ID when using --triage.")
+    p_dc.add_argument("--sort", choices=("rrf", "agreement", "sleeper", "newest", "mv"), default="rrf")
+    p_dc.add_argument("--top", type=_non_negative_int, default=None, help="Max results (default 30 terminal, 0=unlimited with --json).")
+    p_dc.add_argument("--show-tags", action="store_true", help="Display top functional Scryfall tags per card.")
+    p_dc.add_argument("--compact", action="store_true", help="Hide full oracle text.")
+    p_dc.add_argument("--strict-freshness", action="store_true", help="Fail if local Scryfall cache is >7 days old.")
+    p_dc.add_argument("--json", action="store_true", help="Output JSON.")
+    p_dc.set_defaults(func=_cmd_discover)
+
+    # find
+    p_fn = sub.add_parser("find", help="Deterministic structured search over Scryfall tags, oracle regexes, triggers, and stats.")
+    _add_shared_cache_arg(p_fn)
+    p_fn.add_argument("--tag", nargs="+", action="append", default=[], help="Required Scryfall tag(s) (AND).")
+    p_fn.add_argument("--any-tag", nargs="+", action="append", default=[], help="OR group of Scryfall tags.")
+    p_fn.add_argument("--no-expand", action="store_true", help="Disable child-tag expansion.")
+    p_fn.add_argument("--oracle", action="append", default=[], help="Required oracle regex (AND).")
+    p_fn.add_argument("--oracle-any", nargs="+", action="append", default=[], help="OR group of oracle regexes.")
+    p_fn.add_argument("--not-oracle", action="append", default=[], help="Excluded oracle regex.")
+    p_fn.add_argument(
+        "--trigger-subject",
+        choices=("you", "opponent", "any"),
+        default=None,
+        help="Filter triggered abilities by subject: 'you', 'opponent', or 'any' ('a player' / 'each player').",
+    )
+    p_fn.add_argument("--concept", default=None, help="Optional free-text query to rank structured matches by BM25 + TF-IDF.")
+    _add_common_filters(p_fn)
+    p_fn.add_argument("--power-min", type=float, default=None)
+    p_fn.add_argument("--power-max", type=float, default=None)
+    p_fn.add_argument("--toughness-min", type=float, default=None)
+    p_fn.add_argument("--keyword", nargs="+", action="append", default=[])
+    p_fn.add_argument("--sort", choices=("edhrec", "relevance", "sleeper", "newest", "mv", "name"), default=None)
+    p_fn.add_argument("--top", type=_non_negative_int, default=None, help="Max results (default 50 terminal, 0=unlimited with --json).")
+    p_fn.add_argument("--show-tags", action="store_true")
+    p_fn.add_argument("--compact", action="store_true")
+    p_fn.add_argument("--strict-freshness", action="store_true")
+    p_fn.add_argument("--json", action="store_true")
+    p_fn.set_defaults(func=_cmd_find)
+
+    # similar
+    p_sm = sub.add_parser("similar", help="Find cards most similar to one or more seed cards (text + functional tags + SVD/dense).")
+    _add_shared_cache_arg(p_sm)
+    p_sm.add_argument("cards", nargs="+", help="One or more seed card names.")
+    _add_common_filters(p_sm)
+    p_sm.add_argument("--bge", action="store_true", help="Blend Stage-2 BGE-small-en-v1.5 similarity (requires scrylens[bge]).")
+    p_sm.add_argument("--top", type=_non_negative_int, default=20, help="Max results (default 20, 0=all shortlisted).")
+    p_sm.add_argument("--show-tags", action="store_true")
+    p_sm.add_argument("--compact", action="store_true")
+    p_sm.add_argument("--strict-freshness", action="store_true")
+    p_sm.add_argument("--json", action="store_true")
+    p_sm.set_defaults(func=_cmd_similar)
+
+    # gaps
+    p_gp = sub.add_parser("gaps", help="Analyze Commander deck legality, curve, functional roles, and upgrade gaps.")
+    _add_shared_cache_arg(p_gp)
+    p_gp.add_argument("deck", help="Path to Commander decklist (Archidekt, Moxfield, MTGO, MTGA, or Forge format).")
+    p_gp.add_argument("--strict-freshness", action="store_true")
+    p_gp.add_argument("--json", action="store_true")
+    p_gp.set_defaults(func=_cmd_gaps)
+
+    # screen
+    p_sc = sub.add_parser("screen", help="Screen candidate cards across Scryfall Oracle, EDHREC pages, and Commander Spellbook.")
+    _add_shared_cache_arg(p_sc)
+    p_sc.add_argument("--cards", nargs="*", default=[], help="Explicit candidate card names.")
+    p_sc.add_argument("--edhrec", default=None, help="EDHREC commander slug.")
+    p_sc.add_argument("--edhrec-page", action="append", default=[], help="EDHREC page path (e.g. tags/second-draw; repeatable).")
+    p_sc.add_argument("--edhrec-top", type=_non_negative_int, default=40, help="Max EDHREC cards per page after filtering (0=unlimited).")
+    p_sc.add_argument("--edhrec-sort", choices=("synergy", "lift", "decks"), default="synergy")
+    p_sc.add_argument("--no-cache", action="store_true", help="Bypass reading/writing the 24h local EDHREC cache.")
+    p_sc.add_argument("--refresh-edhrec", action="store_true", help="Force re-fetch of cached EDHREC pages.")
+    p_sc.add_argument("--allow-partial-edhrec", action="store_true")
+    p_sc.add_argument("--from-query-json", default=None, help="Read candidate list from JSON file or '-' for stdin.")
+    p_sc.add_argument("--ci", default=None, help="Color identity subset using W/U/B/R/G/C, e.g. WUB, BG, or C.")
+    p_sc.add_argument("--no-gc", action="store_true")
+    p_sc.add_argument("--exclude-lands", action="store_true")
+    p_sc.add_argument("--exclude-deck", default=None)
+    p_sc.add_argument("--tag", action="append", default=[])
+    p_sc.add_argument("--oracle", action="append", default=[])
+    p_sc.add_argument("--spellbook", default=None, help="Run live Commander Spellbook combo & bracket check on this decklist.")
+    p_sc.add_argument("--test-add", nargs="*", default=[], help="With --spellbook, also evaluate adding these card(s).")
+    p_sc.add_argument("--compact", action="store_true")
+    p_sc.add_argument("--strict-freshness", action="store_true")
+    p_sc.add_argument("--json", action="store_true")
+    p_sc.set_defaults(func=_cmd_screen)
+
+    # triage
+    p_tr = sub.add_parser("triage", help="Manage versioned candidate triage ledgers with anti-drop auditing.")
+    _add_shared_cache_arg(p_tr)
+    tsub = p_tr.add_subparsers(dest="triage_cmd", required=True)
+
+    pt_ing = tsub.add_parser("ingest", help="Ingest candidates from JSON into a triage ledger.")
+    _add_shared_cache_arg(pt_ing)
+    pt_ing.add_argument("ledger", type=Path)
+    pt_ing.add_argument("--gap", required=True)
+    pt_ing.add_argument("--source", required=True)
+    pt_ing.add_argument("--from-json", required=True, help="JSON path or '-' for stdin.")
+    pt_ing.add_argument("--pool-size", type=_non_negative_int, default=None)
+    pt_ing.add_argument("--json", action="store_true", help="Output JSON (always JSON for ingest).")
+    pt_ing.set_defaults(func=_cmd_triage)
+
+    pt_dec = tsub.add_parser("decide", help="Record a decision (keep/reject/spare/pending) and reason.")
+    _add_shared_cache_arg(pt_dec)
+    pt_dec.add_argument("ledger", type=Path)
+    pt_dec.add_argument("card")
+    pt_dec.add_argument("decision", choices=triage_mod.VALID_DECISIONS)
+    pt_dec.add_argument("--reason", required=True)
+    pt_dec.add_argument("--gap", default=None)
+    pt_dec.add_argument("--create", action="store_true", help="Create a new ledger file if it does not yet exist.")
+    pt_dec.add_argument("--json", action="store_true", help="Output JSON.")
+    pt_dec.set_defaults(func=_cmd_triage)
+
+    pt_aud = tsub.add_parser("audit", help="Audit ledger for unreviewed multi-source, small-pool, unknown-pool, or large-pool cards.")
+    _add_shared_cache_arg(pt_aud)
+    pt_aud.add_argument("ledger", type=Path)
+    pt_aud.add_argument("--pool-max", type=_non_negative_int, default=40)
+    pt_aud.add_argument("--allow-sampled-large-pools", action="store_true")
+    pt_aud.add_argument("--strict", action="store_true", help="Exit 1 if any audit issues exist.")
+    pt_aud.add_argument("--json", action="store_true", help="Output JSON (always JSON for audit).")
+    pt_aud.set_defaults(func=_cmd_triage)
+
+    pt_ack = tsub.add_parser("acknowledge-pool", help="Record explicit rationale for sampling a large (>pool-max) pool.")
+    _add_shared_cache_arg(pt_ack)
+    pt_ack.add_argument("ledger", type=Path)
+    pt_ack.add_argument("--gap", required=True)
+    pt_ack.add_argument("--source", required=True)
+    pt_ack.add_argument("--reason", required=True)
+    pt_ack.add_argument("--json", action="store_true", help="Output JSON.")
+    pt_ack.set_defaults(func=_cmd_triage)
+
+    pt_ren = tsub.add_parser("render", help="Render triage ledger as Markdown.")
+    _add_shared_cache_arg(pt_ren)
+    pt_ren.add_argument("ledger", type=Path)
+    pt_ren.add_argument("--out", type=Path, default=None)
+    pt_ren.add_argument("--json", action="store_true", help="Output JSON.")
+    pt_ren.set_defaults(func=_cmd_triage)
+
+    pt_pnd = tsub.add_parser("pending", help="List pending cards prioritized by multi-source agreement and EDHREC rank.")
+    _add_shared_cache_arg(pt_pnd)
+    pt_pnd.add_argument("ledger", type=Path)
+    pt_pnd.add_argument("--gap", default=None)
+    pt_pnd.add_argument("--top", type=_non_negative_int, default=30, help="Max cards to show (default 30, 0=unlimited).")
+    pt_pnd.add_argument("--json", action="store_true", help="Output JSON.")
+    pt_pnd.set_defaults(func=_cmd_triage)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        rc = int(args.func(args))
+    except BrokenPipeError:
+        # Standard Unix behavior when output is piped to `head` or similar
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+        sys.exit(0)
+    except (FileNotFoundError, ValueError, RuntimeError, re.error, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    if rc:
+        sys.exit(rc)

@@ -1,0 +1,699 @@
+"""Multi-channel Reciprocal Rank Fusion (RRF) MTG card discovery orchestrator."""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from . import find as find_mod
+from . import screen as scr
+from .cards import base_name, card_oracle_text
+from .decklist import parse_decklist
+from .index import (
+    CONCEPT_RRF_WEIGHTS,
+    DEFAULT_POP_TIEBREAK_WEIGHT,
+    DEFAULT_RRF_K,
+    CardSearchIndex,
+    rrf_fuse,
+)
+
+# Reranking/tiebreak-only channels that must never inflate independent `channel_groups` agreement counts
+RERANK_ONLY_CHANNELS = frozenset({"playability_tiebreak", "bge_rerank", "same_ability_fit"})
+
+# CR 603.1 comma-bounded trigger clauses (`Whenever <trigger>, <effect>`) so effect-clause words
+# never masquerade as trigger conditions.
+_TRIGGER_TAG_REGEX: dict[str, str] = {
+    "draw-matters": r"\b(?:whenever|when|if)\b[^,.\n]*\bdraws?\b",
+    "second-draw-matters": r"\b(?:whenever|when)\b[^,.\n]*\bsecond\s+card\b",
+    "draw-hate": r"\b(?:whenever|when|if)\b[^,.\n]*\b(?:opponent|player)\b[^,.\n]*\bdraws?\b|\bfor\s+each\s+opponent\s+who\s+drew\b",
+    "death-trigger": r"\b(?:whenever|when)\b[^,.\n]*\b(?:dies?|is\s+put\s+into\s+a\s+graveyard)\b",
+    "leaves-battlefield-trigger": r"\b(?:whenever|when)\b[^,.\n]*\bleaves?\s+the\s+battlefield\b",
+    "sacrifice-outlet": r"\bsacrifice\b",
+    "tokenfall": r"\b(?:whenever|when)\b[^,.\n]*\btoken\b",
+    "etb-trigger": r"\b(?:whenever|when)\b[^,.\n]*\benters?\b",
+    "attack-trigger": r"\b(?:whenever|when)\b[^,.\n]*\battacks?\b",
+    "cast-trigger": r"\b(?:whenever|when)\b[^,.\n]*\bcast\b",
+    "magecraft": r"\b(?:whenever|when)\b[^,.\n]*\b(?:cast|copy)\b",
+    "lifegain-trigger": r"\b(?:whenever|when)\b[^,.\n]*\bgains?\s+life\b",
+    "discard-matters": r"\b(?:whenever|when)\b[^,.\n]*\bdiscards?\b",
+    "landfall": r"\b(?:whenever|when)\b[^,.\n]*\bland\b[^,.\n]*\benters?\b",
+}
+_OPP_LIFE_LOSS_RE = (
+    r"(?:(?:each|target|an?|that|defending)\s+(?:opponent|player)|they|them|its\s+controller|that\s+player)"
+    r"[^.\n]{0,55}\bloses?\s+(?:(?:\d+|x|that\s+much)\s+life|life\s+equal)\b"
+    r"|\bdeals?\s+(?:\d+|x|that\s+much|damage\s+equal)[^.\n]{0,30}\bdamage\s+to\s+(?:each|target|an?|that|any)\s+(?:opponent|player|target)\b"
+    r"|\bdeals?\s+(?:\d+|x|that\s+much)\s+damage\s+to\s+(?:him|her|them|that\s+player|each\s+opponent)\b"
+)
+_PAYOFF_TAG_REGEX: dict[str, str] = {
+    "opponent-loses-life": _OPP_LIFE_LOSS_RE,
+    "drain-life": _OPP_LIFE_LOSS_RE,
+    "burn": r"\bdeals?\s+(?:\d+|x|that\s+much|damage\s+equal)[^.\n]{0,30}\bdamage\b",
+    "burn-player": _OPP_LIFE_LOSS_RE,
+    "repeatable-creature-tokens": (
+        r"\b(?:create\s+(?:a|an|one|two|three|four|five|six|that\s+many|\d+|x)\b[^.\n]*\btokens?"
+        r"|create\s+a\s+token\s+that's\s+a\s+copy"
+        r"|put\s+(?:a|an|one|two|three|four|five|six|that\s+many|\d+|x)\s+(?:\+1/\+1|\+\d+/\+\d+|foreshadow|hoofprint)\s+counters?)\b"
+    ),
+    "repeatable-token-generator": r"\bcreate\s+(?:a|an|one|two|three|four|five|six|that\s+many|\d+|x)\b[^.\n]*\btokens?\b",
+    "draw-engine": r"\bdraw\s+(?:a|an|one|two|three|\d+|x|that\s+many)\s+cards?\b",
+    "repeatable-draw": r"\bdraw\s+(?:a|an|one|two|three|\d+|x|that\s+many)\s+cards?\b",
+    "ramp": r"\b(?:add\s+\{|create\s+[^.\n]*treasure|search\s+your\s+library\s+for\s+[^.\n]*land)\b",
+    "lifegain": r"\bgains?\s+(?:\d+|x|that\s+much)\s+life\b",
+    "mill": r"\bmills?\b",
+    "reanimate": r"\breturn\b[^.\n]*\bfrom\s+[^.\n]*graveyard\s+to\s+the\s+battlefield\b",
+}
+
+
+def _lookup_card_idx(sidx: CardSearchIndex, name: str) -> int | None:
+    """Lookup card index without falling into Python's `0 or ...` falsy-zero pitfall."""
+    idx = sidx.name_to_idx.get(name)
+    if idx is not None:
+        return idx
+    bn = base_name(name)
+    idx = sidx.name_to_idx.get(bn)
+    if idx is not None:
+        return idx
+    return sidx.lower_name_to_idx.get(name.strip().lower())
+
+
+def _collect_same_ability_pairs(
+    *,
+    ability_match_pairs: list[list[str]] | None,
+    tags_all: list[str] | None,
+    any_tag_groups: list[list[str]] | None,
+    oracle_regexes: list[str] | None,
+    trigger_subject: str | None,
+    tag_idx,
+) -> list[tuple[re.Pattern[str], re.Pattern[str]]]:
+    """Build `(pattern_a, pattern_b)` pairs to score whether trigger & payoff occur in the SAME ability."""
+    pairs: list[tuple[re.Pattern[str], re.Pattern[str]]] = []
+    for grp in ability_match_pairs or []:
+        if len(grp) >= 2:
+            pairs.append((re.compile(grp[0], re.IGNORECASE), re.compile(grp[1], re.IGNORECASE)))
+    if pairs:
+        return pairs
+
+    if oracle_regexes and len(oracle_regexes) >= 2:
+        pairs.append((re.compile(oracle_regexes[0], re.IGNORECASE), re.compile(oracle_regexes[1], re.IGNORECASE)))
+        return pairs
+
+    all_tag_slugs: list[str] = []
+    for t in tags_all or []:
+        sl = tag_idx.resolve_slug(t) or t.strip().lower()
+        all_tag_slugs.append(sl)
+    for grp in any_tag_groups or []:
+        for t in grp:
+            sl = tag_idx.resolve_slug(t) or t.strip().lower()
+            all_tag_slugs.append(sl)
+
+    trig_pats: list[str] = []
+    pay_pats: list[str] = []
+    for sl in all_tag_slugs:
+        if sl in _TRIGGER_TAG_REGEX and _TRIGGER_TAG_REGEX[sl] not in trig_pats:
+            trig_pats.append(_TRIGGER_TAG_REGEX[sl])
+        if sl in _PAYOFF_TAG_REGEX and _PAYOFF_TAG_REGEX[sl] not in pay_pats:
+            pay_pats.append(_PAYOFF_TAG_REGEX[sl])
+    if trigger_subject == "you":
+        trig_pats.append(r"\b(?:whenever|when|at\s+the\s+beginning\s+of\s+your)\b[^.\n]*\byou\b")
+    elif trigger_subject == "opponent":
+        trig_pats.append(r"\b(?:whenever|when|at\s+the\s+beginning\s+of)\b[^.\n]*\b(?:opponent|another\s+player|each\s+player)\b")
+    if oracle_regexes and len(oracle_regexes) == 1:
+        if trig_pats and not pay_pats:
+            pay_pats.append(oracle_regexes[0])
+        elif pay_pats and not trig_pats:
+            trig_pats.append(oracle_regexes[0])
+
+    if trig_pats and pay_pats:
+        t_rx = re.compile("|".join(f"(?:{p})" for p in trig_pats), re.IGNORECASE)
+        p_rx = re.compile("|".join(f"(?:{p})" for p in pay_pats), re.IGNORECASE)
+        pairs.append((t_rx, p_rx))
+    return pairs
+
+
+def has_same_ability_fit(oracle_text: str, pairs: list[tuple[re.Pattern[str], re.Pattern[str]]]) -> bool:
+    """True if at least one single ability paragraph matches all `(a, b)` regex pairs."""
+    if not pairs or not oracle_text:
+        return False
+    abilities = [ln.strip() for ln in oracle_text.splitlines() if ln.strip() and ln.strip() != "//"]
+    return any(all(rx_a.search(ab) and rx_b.search(ab) for rx_a, rx_b in pairs) for ab in abilities)
+
+
+def run_discovery(
+    sidx: CardSearchIndex,
+    *,
+    # Hard constraints (applied to ALL channels)
+    ci: str | None = None,
+    no_gc: bool = False,
+    exclude_lands: bool = False,
+    exclude_names: set[str] | None = None,
+    mv_min: float | None = None,
+    mv_max: float | None = None,
+    power_min: float | None = None,
+    power_max: float | None = None,
+    toughness_min: float | None = None,
+    card_types: list[str] | None = None,
+    not_types: list[str] | None = None,
+    keywords: list[str] | None = None,
+    released_after: str | None = None,
+    new_only: bool = False,
+    # Channel 1: Structured tag/oracle/trigger query
+    tags_all: list[str] | None = None,
+    any_tag_groups: list[list[str]] | None = None,
+    tags_not: list[str] | None = None,
+    oracle_regexes: list[str] | None = None,
+    oracle_any_groups: list[list[str]] | None = None,
+    not_oracle_regexes: list[str] | None = None,
+    trigger_subject: str | None = None,
+    strict_structured: bool = False,
+    ability_match_pairs: list[list[str]] | None = None,
+    # Channel 2: Free-text concept query
+    concept: str | None = None,
+    # Channel 3: Seed-card similarity (text + functional tags) or whole-deck seeding
+    like_cards: list[str] | None = None,
+    for_deck: str | Path | None = None,
+    for_deck_staple_rank: int = 250,
+    # Channel 4: EDHREC pages
+    edhrec_pages: list[str] | None = None,
+    edhrec_sort: str = "synergy",
+    edhrec_top: int = 60,
+    use_edhrec_cache: bool = True,
+    refresh_edhrec: bool = False,
+    allow_partial_edhrec: bool = False,
+    # Rerank / output controls
+    use_bge: bool = False,
+    pop_tiebreak_weight: float = DEFAULT_POP_TIEBREAK_WEIGHT,
+    per_channel_k: int = 150,
+    rrf_k: int = DEFAULT_RRF_K,
+    top_k: int = 30,
+    sort_by: str = "rrf",
+    spellbook_deck: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run multi-channel RRF card discovery and return structured results + exit status."""
+    excl_all: set[str] = set(exclude_names or set())
+    deck_seed_idxs: list[int] = []
+    unresolved_deck_cards: list[str] = []
+    if for_deck:
+        d_cmdrs, d_main = parse_decklist(for_deck)
+        d_cmdr_idxs: list[int] = []
+        d_ci_set: set[str] = set()
+        for nm in d_cmdrs:
+            excl_all.add(nm)
+            excl_all.add(base_name(nm))
+            ci_i = _lookup_card_idx(sidx, nm)
+            if ci_i is not None:
+                d_cmdr_idxs.append(ci_i)
+                d_ci_set.update(sidx.cards[ci_i].get("color_identity") or [])
+            else:
+                unresolved_deck_cards.append(nm)
+        if ci is None and d_ci_set:
+            ci = "".join(c for c in "WUBRG" if c in d_ci_set) or "C"
+        d_nonlands: list[int] = []
+        seen_d: set[int] = set(d_cmdr_idxs)
+        for nm, _cat in d_main:
+            excl_all.add(nm)
+            excl_all.add(base_name(nm))
+            ci_i = _lookup_card_idx(sidx, nm)
+            if ci_i is None:
+                unresolved_deck_cards.append(nm)
+                continue
+            if ci_i in seen_d:
+                continue
+            tl = (sidx.cards[ci_i].get("type_line") or "").split(" // ")[0]
+            if "Land" in tl:
+                continue
+            seen_d.add(ci_i)
+            d_nonlands.append(ci_i)
+        if unresolved_deck_cards:
+            uniq_unres = list(dict.fromkeys(unresolved_deck_cards))
+            unresolved_deck_cards = uniq_unres
+            print(
+                f"[warn] Unresolved card(s) in --for-deck {for_deck}: {', '.join(uniq_unres[:10])}"
+                + (f" (+{len(uniq_unres) - 10} more)" if len(uniq_unres) > 10 else ""),
+                file=sys.stderr,
+            )
+        non_staples = [
+            i
+            for i in d_nonlands
+            if (sidx.cards[i].get("edhrec_rank") is None) or (sidx.cards[i].get("edhrec_rank") > for_deck_staple_rank)
+        ]
+        deck_seed_idxs = d_cmdr_idxs + (non_staples if len(non_staples) >= 5 else d_nonlands)
+        if not (card_types and any(t.strip().lower() == "land" for t in card_types)):
+            exclude_lands = True
+
+    vmask = sidx.build_valid_mask(
+        ci=ci,
+        no_gc=no_gc,
+        exclude_lands=exclude_lands,
+        exclude_names=excl_all or None,
+        mv_min=mv_min,
+        mv_max=mv_max,
+        card_types=card_types,
+        not_types=not_types,
+        tags_not=tags_not,
+        released_after=released_after,
+        new_only=new_only,
+    )
+
+    neg_oracle_res = [re.compile(pat, re.IGNORECASE) for pat in (not_oracle_regexes or [])]
+    if power_min is not None or power_max is not None or toughness_min is not None or keywords or neg_oracle_res:
+        req_kws = {k.strip().lower() for k in (keywords or []) if k.strip()}
+        for i in np.where(vmask)[0]:
+            c = sidx.cards[int(i)]
+            if power_min is not None or power_max is not None:
+                pw = find_mod.front_stat(c, "power")
+                if pw is None or (power_min is not None and pw < power_min) or (power_max is not None and pw > power_max):
+                    vmask[i] = False
+                    continue
+            if toughness_min is not None:
+                tg = find_mod.front_stat(c, "toughness")
+                if tg is None or tg < toughness_min:
+                    vmask[i] = False
+                    continue
+            if req_kws:
+                ckws = {str(k).lower() for k in (c.get("keywords") or [])}
+                if not req_kws.issubset(ckws):
+                    vmask[i] = False
+                    continue
+            if neg_oracle_res:
+                ot = card_oracle_text(c)
+                if any(rx.search(ot) for rx in neg_oracle_res):
+                    vmask[i] = False
+                    continue
+
+    seed_idxs = [sidx.resolve_card(nm) for nm in (like_cards or [])]
+    seed_set = set(seed_idxs) | set(deck_seed_idxs)
+
+    same_ab_pairs = _collect_same_ability_pairs(
+        ability_match_pairs=ability_match_pairs,
+        tags_all=tags_all,
+        any_tag_groups=any_tag_groups,
+        oracle_regexes=oracle_regexes,
+        trigger_subject=trigger_subject,
+        tag_idx=sidx.tag_idx,
+    )
+
+    has_structured = bool(tags_all or any_tag_groups or oracle_regexes or oracle_any_groups or trigger_subject)
+    structured_idxs: list[int] = []
+    structured_total = 0
+    if has_structured:
+        shits = find_mod.query_cards(
+            sidx.cards,
+            sidx.tag_idx,
+            tags_all=tags_all,
+            any_tag_groups=any_tag_groups,
+            tags_not=tags_not,
+            oracle_regexes=oracle_regexes,
+            oracle_any_groups=oracle_any_groups,
+            not_oracle_regexes=not_oracle_regexes,
+            trigger_subject=trigger_subject,
+            mv_min=mv_min,
+            mv_max=mv_max,
+            power_min=power_min,
+            power_max=power_max,
+            toughness_min=toughness_min,
+            card_types=card_types,
+            not_types=not_types,
+            keywords=keywords,
+            released_after=released_after,
+            new_only=new_only,
+            ci=ci,
+            no_gc=no_gc,
+            exclude_lands=exclude_lands,
+            exclude_names=excl_all or None,
+            sort_by="mv",
+            cache_dir=sidx.cache_dir,
+        )
+        for r in shits:
+            ci_i = sidx.name_to_idx.get(r["name"])
+            if ci_i is not None and vmask[ci_i] and ci_i not in seed_set:
+                structured_idxs.append(ci_i)
+        structured_total = len(structured_idxs)
+        if strict_structured:
+            smask = np.zeros(sidx.n_cards, dtype=bool)
+            for ci_i in structured_idxs:
+                smask[ci_i] = True
+            vmask = vmask & smask
+
+    ranked_channels: dict[str, list[int]] = {}
+    channel_weights: dict[str, float] = {}
+    inferred_tags: list[str] = []
+    rel_score = np.zeros(sidx.n_cards, dtype=np.float32)
+    has_rel_score = False
+
+    if concept and concept.strip():
+        qt = concept.strip()
+        s_bm25 = sidx.score_bm25(qt)
+        s_tf = sidx.score_tfidf_text(qt)
+        s_pot = sidx.score_potion_text(qt)
+        s_prf_tags, inferred_tags = sidx.score_tag_prf(s_bm25, vmask, top_k_feedback=8)
+
+        bm_max = float(s_bm25[vmask].max()) if np.any(vmask) else 0.0
+        if bm_max > 0:
+            rel_score += 0.50 * np.maximum(0.0, s_bm25) / bm_max
+        rel_score += 0.25 * np.maximum(0.0, s_tf) + 0.15 * np.maximum(0.0, s_pot) + 0.10 * np.maximum(0.0, s_prf_tags)
+        has_rel_score = True
+
+        for cname, arr, w in (
+            ("concept_bm25", s_bm25, CONCEPT_RRF_WEIGHTS["bm25"]),
+            ("concept_potion", s_pot, CONCEPT_RRF_WEIGHTS["potion"]),
+            ("concept_tfidf", s_tf, CONCEPT_RRF_WEIGHTS["tfidf"]),
+            ("concept_tag_prf", s_prf_tags, CONCEPT_RRF_WEIGHTS["tag_prf"]),
+        ):
+            top_c = sidx.top_indices(arr, vmask, limit=per_channel_k, exclude_idxs=seed_set)
+            if top_c:
+                ranked_channels[cname] = top_c
+                channel_weights[cname] = w
+
+    if seed_idxs:
+        s_lblend = sidx.score_seed_blend(seed_idxs)
+        rel_score += np.maximum(0.0, s_lblend)
+        has_rel_score = True
+        top_l = sidx.top_indices(s_lblend, vmask, limit=max(per_channel_k, 200), exclude_idxs=seed_set)
+        if top_l:
+            ranked_channels["like_blend"] = top_l
+            channel_weights["like_blend"] = 2.2
+
+    if deck_seed_idxs:
+        s_dblend = sidx.score_seed_blend(deck_seed_idxs)
+        rel_score += np.maximum(0.0, s_dblend)
+        has_rel_score = True
+        top_d = sidx.top_indices(s_dblend, vmask, limit=max(per_channel_k, 200), exclude_idxs=seed_set)
+        if top_d:
+            ranked_channels["deck_synergy"] = top_d
+            channel_weights["deck_synergy"] = 2.2
+
+    same_ab_cache: dict[int, bool] = {}
+
+    def _get_same_ab(ci_i: int) -> bool:
+        if not same_ab_pairs:
+            return False
+        if ci_i not in same_ab_cache:
+            same_ab_cache[ci_i] = has_same_ability_fit(card_oracle_text(sidx.cards[ci_i]), same_ab_pairs)
+        return same_ab_cache[ci_i]
+
+    if has_structured and structured_idxs:
+        if has_rel_score:
+            ordered_struct = sorted(
+                structured_idxs,
+                key=lambda i: (0 if _get_same_ab(i) else 1, -float(rel_score[i]), sidx.cards[i]["name"]),
+            )
+        elif pop_tiebreak_weight > 0:
+            q_ord = {ci_i: pos for pos, ci_i in enumerate(sidx.quality_tiebreak_order(structured_idxs))}
+            ordered_struct = sorted(
+                structured_idxs,
+                key=lambda i: (0 if _get_same_ab(i) else 1, q_ord[i]),
+            )
+        else:
+            ordered_struct = sorted(
+                structured_idxs,
+                key=lambda i: (0 if _get_same_ab(i) else 1, float(sidx.cards[i].get("cmc") or 0.0), sidx.cards[i]["name"]),
+            )
+        structured_cap: int | None = None
+        cap_lim = max(per_channel_k, 200)
+        if strict_structured or len(ordered_struct) <= max(80, cap_lim):
+            ranked_channels["structured"] = ordered_struct
+        else:
+            structured_cap = cap_lim
+            ranked_channels["structured"] = ordered_struct[:structured_cap]
+        channel_weights["structured"] = 1.6
+    else:
+        structured_cap = None
+
+    edhrec_errors: list[str] = []
+    failed_edhrec_pages: list[dict[str, str]] = []
+    edhrec_meta: dict[int, dict[str, Any]] = {}
+    for page in edhrec_pages or []:
+        try:
+            erows = scr.fetch_edhrec_page(
+                page,
+                sort_by=edhrec_sort,
+                cache_dir=sidx.cache_dir,
+                use_cache=use_edhrec_cache,
+                refresh=refresh_edhrec,
+            )
+            page_idxs: list[int] = []
+            for er in erows:
+                if edhrec_top > 0 and len(page_idxs) >= edhrec_top:
+                    break
+                nm = (er.get("name") or "").strip()
+                ci_i = _lookup_card_idx(sidx, nm)
+                if ci_i is None or not vmask[ci_i] or ci_i in seed_set:
+                    continue
+                page_idxs.append(ci_i)
+                edhrec_meta.setdefault(
+                    ci_i,
+                    {
+                        "edhrec_synergy": er.get("edhrec_synergy"),
+                        "edhrec_num_decks": er.get("edhrec_num_decks"),
+                        "edhrec_pages": [],
+                    },
+                )
+                if page not in edhrec_meta[ci_i]["edhrec_pages"]:
+                    edhrec_meta[ci_i]["edhrec_pages"].append(page)
+            if page_idxs:
+                ch_name = f"edhrec:{page}"
+                ranked_channels[ch_name] = page_idxs
+                channel_weights[ch_name] = 1.2
+        except Exception as e:
+            msg = f"EDHREC fetch failed for {page!r}: {e}"
+            edhrec_errors.append(msg)
+            failed_edhrec_pages.append({"page": page, "error": str(e)})
+            print(f"[error] {msg}", file=sys.stderr)
+
+    if use_bge and ranked_channels and (seed_idxs or deck_seed_idxs or (concept and concept.strip())):
+        pre_fused = rrf_fuse(ranked_channels, weights=channel_weights, k=rrf_k)
+        bge_pool = [ci_i for ci_i, _sc, _chs in pre_fused[:220]]
+        bge_seeds = (seed_idxs + deck_seed_idxs) or None
+        bge_scores = sidx.score_bge_candidates(bge_pool, seed_idxs=bge_seeds, query_text=concept)
+        if bge_scores:
+            bge_ranked = [ci_i for ci_i, _ in sorted(bge_scores.items(), key=lambda kv: -kv[1])]
+            ranked_channels["bge_rerank"] = bge_ranked
+            channel_weights["bge_rerank"] = 1.15
+
+    if same_ab_pairs and ranked_channels:
+        pre_ab = [ci_i for ci_i, _sc, _chs in rrf_fuse(ranked_channels, weights=channel_weights, k=rrf_k)[:220]]
+        ab_hits = [ci_i for ci_i in pre_ab if _get_same_ab(ci_i)]
+        if ab_hits:
+            ranked_channels["same_ability_fit"] = ab_hits
+            channel_weights["same_ability_fit"] = 0.85
+
+    structured_only = (set(ranked_channels.keys()) - RERANK_ONLY_CHANNELS) == {"structured"}
+    if pop_tiebreak_weight > 0 and ranked_channels and not structured_only:
+        pre_rel = [ci_i for ci_i, _sc, _chs in rrf_fuse(ranked_channels, weights=channel_weights, k=rrf_k)[:100]]
+        if pre_rel:
+            ranked_channels["playability_tiebreak"] = sidx.quality_tiebreak_order(pre_rel)
+            channel_weights["playability_tiebreak"] = pop_tiebreak_weight
+
+    fused = rrf_fuse(ranked_channels, weights=channel_weights, k=rrf_k)
+
+    def _group_of(ch: str) -> str:
+        if ch == "structured":
+            return "structured"
+        if ch.startswith("concept_"):
+            return "concept"
+        if ch.startswith("like_"):
+            return "like"
+        if ch == "deck_synergy":
+            return "for_deck"
+        if ch.startswith("edhrec:"):
+            return "edhrec"
+        return ch
+
+    real_groups_used = sorted({_group_of(ch) for ch in ranked_channels if ch not in RERANK_ONLY_CHANNELS})
+
+    spellbook_res: dict[str, Any] | None = None
+    spellbook_failed = False
+    completes_map: dict[str, list[dict[str, Any]]] = {}
+    if spellbook_deck:
+        try:
+            sb_by_name = {nm: sidx.cards[i] for nm, i in sidx.name_to_idx.items()}
+            spellbook_res, completes_map = scr._query_spellbook_with_map(
+                spellbook_deck, by_name=sb_by_name, cache_dir=sidx.cache_dir
+            )
+        except Exception as e:
+            spellbook_failed = True
+            spellbook_res = {"deck": str(spellbook_deck), "error": str(e)}
+            print(f"[error] Commander Spellbook check failed: {e}", file=sys.stderr)
+
+    rows: list[dict[str, Any]] = []
+    for ci_i, rrf_sc, ch_ranks in fused:
+        groups = sorted({_group_of(ch) for ch in ch_ranks if ch not in RERANK_ONLY_CHANNELS})
+        extra: dict[str, Any] = {
+            "rrf_score": round(float(rrf_sc), 5),
+            "channel_ranks": ch_ranks,
+            "channel_groups": groups,
+            "channel_count": len(groups),
+            "subchannel_count": sum(1 for ch in ch_ranks if ch not in RERANK_ONLY_CHANNELS),
+            "same_ability_fit": _get_same_ab(ci_i) if same_ab_pairs else None,
+        }
+        if ci_i in edhrec_meta:
+            extra.update(edhrec_meta[ci_i])
+        row = sidx.format_card_row(ci_i, extra=extra, include_tags=True)
+        cname = row["name"]
+        bn = base_name(cname)
+        if spellbook_failed or not spellbook_deck:
+            row["completes_spellbook_combos"] = None
+            row["combo_partners"] = None
+        else:
+            hits = completes_map.get(cname.lower()) or completes_map.get(bn.lower()) or []
+            row["completes_spellbook_combos"] = len(hits)
+            row["combo_partners"] = [h["cards"] for h in hits[:3]]
+        rows.append(row)
+
+    if sort_by == "sleeper":
+        rows.sort(key=lambda r: (0 if r["is_sleeper"] else 1, -r["rrf_score"], r["name"]))
+    elif sort_by == "newest":
+        rows.sort(
+            key=lambda r: (
+                0 if r["is_new_release"] else 1,
+                -int(re.sub(r"\D", "", r.get("released_at") or "") or 0),
+                -r["rrf_score"],
+                r["name"],
+            )
+        )
+    elif sort_by == "agreement":
+        rows.sort(key=lambda r: (-r["channel_count"], -r["rrf_score"], r["name"]))
+    elif sort_by == "mv":
+        rows.sort(key=lambda r: (r["cmc"], -r["rrf_score"], r["name"]))
+
+    shown = rows if (top_k == 0 or len(rows) <= top_k) else rows[:top_k]
+    shown_names = {r["name"] for r in shown}
+
+    structured_omitted: list[dict[str, Any]] = []
+    if has_structured and 0 < structured_total <= 80:
+        row_by_name = {r["name"]: r for r in rows}
+        for ci_i in structured_idxs:
+            nm = sidx.cards[ci_i]["name"]
+            if nm not in shown_names and nm in row_by_name:
+                structured_omitted.append(row_by_name[nm])
+        structured_omitted.sort(key=lambda r: (0 if r.get("same_ability_fit") else 1, -r["rrf_score"], r["name"]))
+
+    sleeper_spotlight = [
+        r
+        for r in rows[: max(80, top_k * 2)]
+        if r["is_new_release"] or (r["is_sleeper"] and r["channel_count"] >= 2)
+    ][:8]
+
+    group_unique_hits: dict[str, set[int]] = {}
+    for ch, idxs in ranked_channels.items():
+        if ch in RERANK_ONLY_CHANNELS:
+            continue
+        group_unique_hits.setdefault(_group_of(ch), set()).update(idxs)
+    channel_pool_sizes: dict[str, int] = {grp: len(s) for grp, s in group_unique_hits.items()}
+    if has_structured and "structured" in channel_pool_sizes:
+        channel_pool_sizes["structured"] = structured_total
+
+    upstream_ok = not (spellbook_failed or (edhrec_errors and not allow_partial_edhrec))
+    total_matches = structured_total if (strict_structured and has_structured) else max(len(rows), structured_total if has_structured else 0)
+    return {
+        "upstream_ok": upstream_ok,
+        "channels_used": sorted(ranked_channels.keys()),
+        "channel_groups": real_groups_used,
+        "channel_pool_sizes": channel_pool_sizes,
+        "inferred_tags": inferred_tags,
+        "unresolved_deck_cards": unresolved_deck_cards,
+        "structured_total_matches": structured_total if has_structured else None,
+        "structured_truncated_to": structured_cap,
+        "structured_omitted_from_top": structured_omitted,
+        "total_matches": total_matches,
+        "fused_candidates": len(rows),
+        "shown": len(shown),
+        "spellbook": spellbook_res,
+        "edhrec_errors": edhrec_errors,
+        "failed_edhrec_pages": failed_edhrec_pages,
+        "sleeper_spotlight": [
+            {
+                "name": r["name"],
+                "mana_cost": r["mana_cost"],
+                "stats": r.get("stats", ""),
+                "released_at": r["released_at"],
+                "edhrec_rank": r["edhrec_rank"],
+                "rrf_score": r["rrf_score"],
+                "channel_groups": r["channel_groups"],
+            }
+            for r in sleeper_spotlight
+        ],
+        "top": shown,
+    }
+
+
+def find_similar_cards(
+    sidx: CardSearchIndex,
+    seed_names: list[str],
+    *,
+    ci: str | None = None,
+    no_gc: bool = False,
+    exclude_lands: bool = False,
+    exclude_names: set[str] | None = None,
+    mv_min: float | None = None,
+    mv_max: float | None = None,
+    card_types: list[str] | None = None,
+    not_types: list[str] | None = None,
+    tags_not: list[str] | None = None,
+    released_after: str | None = None,
+    new_only: bool = False,
+    use_bge: bool = False,
+    top_k: int = 20,
+) -> dict[str, Any]:
+    """Find cards most similar to one or more seed cards across TF-IDF, Functional Tags, SVD, and Potion/BGE."""
+    seed_idxs = [sidx.resolve_card(nm) for nm in seed_names]
+    seed_set = set(seed_idxs)
+    vmask = sidx.build_valid_mask(
+        ci=ci,
+        no_gc=no_gc,
+        exclude_lands=exclude_lands,
+        exclude_names=exclude_names,
+        mv_min=mv_min,
+        mv_max=mv_max,
+        card_types=card_types,
+        not_types=not_types,
+        tags_not=tags_not,
+        released_after=released_after,
+        new_only=new_only,
+    )
+    scores = sidx.score_seed_blend(seed_idxs)
+    s_tf = sidx.score_tfidf_seeds(seed_idxs)
+    s_tag = sidx.score_tag_seeds(seed_idxs)
+    s_svd = sidx.score_svd_seeds(seed_idxs)
+    s_pot = sidx.score_potion_seeds(seed_idxs)
+
+    pool_lim = max(top_k if top_k > 0 else 200, 150)
+    cand_idxs = sidx.top_indices(scores, vmask, limit=pool_lim, exclude_idxs=seed_set)
+
+    bge_scores: dict[int, float] = {}
+    if use_bge and cand_idxs:
+        bge_scores = sidx.score_bge_candidates(cand_idxs, seed_idxs=seed_idxs)
+        cand_idxs = sorted(
+            cand_idxs,
+            key=lambda i: -(0.55 * float(scores[i]) + 0.45 * float(bge_scores.get(i, 0.0))),
+        )
+
+    shown_idxs = cand_idxs if top_k == 0 else cand_idxs[:top_k]
+    rows: list[dict[str, Any]] = []
+    for ci_i in shown_idxs:
+        sim_val = (
+            round(0.55 * float(scores[ci_i]) + 0.45 * float(bge_scores[ci_i]), 4)
+            if ci_i in bge_scores
+            else round(float(scores[ci_i]), 4)
+        )
+        extra: dict[str, Any] = {
+            "sim": sim_val,
+            "sim_breakdown": {
+                "tfidf": round(float(s_tf[ci_i]), 4),
+                "tag": round(float(s_tag[ci_i]), 4),
+                "svd": round(float(s_svd[ci_i]), 4),
+                "potion": round(float(s_pot[ci_i]), 4),
+                **({"bge": round(float(bge_scores[ci_i]), 4)} if ci_i in bge_scores else {}),
+            },
+        }
+        rows.append(sidx.format_card_row(ci_i, extra=extra, include_tags=True))
+
+    return {
+        "seeds": [sidx.cards[i]["name"] for i in seed_idxs],
+        "total_matches": len(cand_idxs),
+        "shown": len(rows),
+        "top": rows,
+    }
