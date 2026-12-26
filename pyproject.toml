@@ -42,6 +42,7 @@ dependencies = [
     "numpy>=1.26",
     "scipy>=1.11",
     "scikit-learn>=1.4",
+    "rich>=13.7",
 ]
 
 [project.optional-dependencies]
@@ -51,9 +52,13 @@ dense = [
 bge = [
     "fastembed>=0.4",
 ]
+mcp = [
+    "mcp>=2.4,<3",
+]
 all = [
     "model2vec>=0.6",
     "fastembed>=0.4",
+    "mcp>=2.4,<3",
 ]
 dev = [
     "pytest>=8.0",
@@ -64,6 +69,7 @@ dev = [
 
 [project.urls]
 Homepage = "https://github.com/ale-grassi/scrylens"
+Demo = "https://ale-grassi.github.io/scrylens/"
 Repository = "https://github.com/ale-grassi/scrylens"
 Issues = "https://github.com/ale-grassi/scrylens/issues"
 Changelog = "https://github.com/ale-grassi/scrylens/blob/main/CHANGELOG.md"

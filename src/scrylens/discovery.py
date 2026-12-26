@@ -11,7 +11,7 @@ import numpy as np
 from . import find as find_mod
 from . import screen as scr
 from .cards import base_name, card_oracle_text
-from .decklist import parse_decklist
+from .deck_sources import Deck, resolve_deck
 from .index import (
     CONCEPT_RRF_WEIGHTS,
     DEFAULT_POP_TIEBREAK_WEIGHT,
@@ -173,8 +173,9 @@ def run_discovery(
     concept: str | None = None,
     # Channel 3: Seed-card similarity (text + functional tags) or whole-deck seeding
     like_cards: list[str] | None = None,
-    for_deck: str | Path | None = None,
+    for_deck: Deck | str | Path | None = None,
     for_deck_staple_rank: int = 250,
+    refresh_deck: bool = False,
     # Channel 4: EDHREC pages
     edhrec_pages: list[str] | None = None,
     edhrec_sort: str = "synergy",
@@ -189,14 +190,15 @@ def run_discovery(
     rrf_k: int = DEFAULT_RRF_K,
     top_k: int = 30,
     sort_by: str = "rrf",
-    spellbook_deck: str | Path | None = None,
+    spellbook_deck: Deck | str | Path | None = None,
 ) -> dict[str, Any]:
     """Run multi-channel RRF card discovery and return structured results + exit status."""
     excl_all: set[str] = set(exclude_names or set())
     deck_seed_idxs: list[int] = []
     unresolved_deck_cards: list[str] = []
     if for_deck:
-        d_cmdrs, d_main = parse_decklist(for_deck)
+        resolved_d = resolve_deck(for_deck, cache_dir=sidx.cache_dir, refresh=refresh_deck)
+        d_cmdrs, d_main = resolved_d.commanders, resolved_d.mainboard
         d_cmdr_idxs: list[int] = []
         d_ci_set: set[str] = set()
         for nm in d_cmdrs:
@@ -230,7 +232,7 @@ def run_discovery(
             uniq_unres = list(dict.fromkeys(unresolved_deck_cards))
             unresolved_deck_cards = uniq_unres
             print(
-                f"[warn] Unresolved card(s) in --for-deck {for_deck}: {', '.join(uniq_unres[:10])}"
+                f"[warn] Unresolved card(s) in --for-deck {resolved_d.source}: {', '.join(uniq_unres[:10])}"
                 + (f" (+{len(uniq_unres) - 10} more)" if len(uniq_unres) > 10 else ""),
                 file=sys.stderr,
             )
@@ -325,6 +327,7 @@ def run_discovery(
             exclude_names=excl_all or None,
             sort_by="mv",
             cache_dir=sidx.cache_dir,
+            sidx=sidx,
         )
         for r in shits:
             ci_i = sidx.name_to_idx.get(r["name"])
@@ -511,7 +514,7 @@ def run_discovery(
         try:
             sb_by_name = {nm: sidx.cards[i] for nm, i in sidx.name_to_idx.items()}
             spellbook_res, completes_map = scr._query_spellbook_with_map(
-                spellbook_deck, by_name=sb_by_name, cache_dir=sidx.cache_dir
+                spellbook_deck, by_name=sb_by_name, cache_dir=sidx.cache_dir, refresh_deck=refresh_deck
             )
         except Exception as e:
             spellbook_failed = True

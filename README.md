@@ -2,12 +2,14 @@
 
 **Multi-view Magic: The Gathering Commander card search, discovery, deck gap analysis, and combo screening.**
 
-`scrylens` fuses exact Scryfall Oracle Tags, MTG-aware BM25, Word 1–3 n-gram TF-IDF, Functional Oracle-Tag IDF, TruncatedSVD LSA, optional neural embeddings (`Potion-32M` and `BAAI/bge-small-en-v1.5`), cached EDHREC synergy pages, and paginated Commander Spellbook combo checks into one local CLI and typed Python library.
+**[Try the live zero-install Web UI (Rust -> WebAssembly on GitHub Pages)](https://ale-grassi.github.io/scrylens/)** — searches all ~32,650 Commander-legal cards locally in your browser with Scryfall card art, MDFC flipping, color-identity pips, Deck Gaps analysis, and local triage.
 
-- **Local-first & offline-capable:** Runs against your local Scryfall Oracle Cards + Oracle Tags snapshot (~32,600 Commander-legal paper cards; warm CLI queries take ~2–4s after `scrylens refresh`).
-- **No popularity blindfold:** Separates `--sort sleeper` (low-rank / unranked cards) from `--sort newest` (recent non-reprints), and protects newly printed cards from EDHREC rank lag.
-- **Universal decklist parser:** Reads Archidekt, Moxfield, MTGO, MTGA, and Forge `.dck` exports, with CR 702.124 commander pairing validation (Partner, `Partner—X` variants, Partner With, Friends Forever, Backgrounds, Doctor's Companion, and Grist-style commanders).
-- **Anti-drop triage workflow:** Versioned candidate ledgers (`scrylens triage`) catch unreviewed multi-source hits, truncated small pools, unknown-size pending runs, failed upstream fetches, and boilerplate rejections.
+`scrylens` fuses exact Scryfall Oracle Tags, MTG-aware BM25, Word 1–3 n-gram TF-IDF, Functional Oracle-Tag IDF, TruncatedSVD LSA, optional neural embeddings (`Potion-32M` and `BAAI/bge-small-en-v1.5`), cached EDHREC synergy pages, and paginated Commander Spellbook combo checks across four interfaces:
+
+- **Static Browser Web UI (`https://ale-grassi.github.io/scrylens/`):** Runs 100% client-side in Rust WebAssembly (~3 MB gzipped binary card pack cached in your browser, refreshed daily via GitHub Actions). Launch any CLI/URL deck straight into the browser with `scrylens open <deck-or-url>`.
+- **Ergonomic CLI (`scrylens`):** Quick shortcuts (`ask`, `check`, `upgrade`, `open`), power-user discovery (`discover`, `find`, `similar`, `gaps`, `screen`, `tags`, `triage`), rich colored terminal output (auto-bypassed for pipes, `--json`, `--plain`, and `NO_COLOR`), MTG color names (`--ci esper`, `sultai`, `five-color`, `colorless`), and direct Archidekt/Moxfield URL or `-` stdin decklists.
+- **Typed Python SDK (`Scrylens`):** Single warm-index client (`client.ask()`, `client.check()`, `client.upgrade()`, `client.discover()`, `client.find()`, `client.similar()`, `client.gaps()`, `client.screen()`, `client.triage()`) returning dict-compatible `Record` models (`res.top is res["top"]`).
+- **Official MCP Server (`scrylens mcp`):** Warm-index Model Context Protocol stdio server (`scrylens[mcp]`) for Claude Desktop, Claude Code, Cursor, and other MCP clients.
 
 ---
 
@@ -17,12 +19,13 @@
 pip install scrylens
 ```
 
-Optional neural embedding backends (not required for core search):
+Optional extras:
 
 ```bash
+pip install "scrylens[mcp]"     # Official MCP stdio server (`scrylens mcp`)
 pip install "scrylens[dense]"   # Adds minishlab/potion-retrieval-32M (~32M params, CPU)
 pip install "scrylens[bge]"     # Adds Stage-2 BAAI/bge-small-en-v1.5 reranking via fastembed
-pip install "scrylens[all]"     # Both optional dense backends
+pip install "scrylens[all]"     # MCP + all optional dense neural backends
 ```
 
 Requires Python 3.11+.
@@ -37,34 +40,30 @@ Requires Python 3.11+.
 scrylens refresh
 ```
 
-2. **Analyze a Commander decklist for legality, curve, functional roles, and upgrade gaps:**
+2. **Ask in plain English** (accepts MTG guild/shard/wedge names like `esper`, `sultai`, `dimir`, `colorless`):
 
 ```bash
-scrylens gaps my_deck.txt
+scrylens ask "whenever you draw your second card each turn each opponent loses life" --ci esper --no-gc
 ```
 
-3. **Run multi-channel RRF card discovery** (combining tags + free-text concept + whole-deck or seed similarity + optional EDHREC + Spellbook combo check):
+3. **Check legality, CR 702.124 pairing, Game Changers, and optional combos** (from a file, Archidekt/Moxfield URL, or `-` stdin):
 
 ```bash
-scrylens discover \
-  --tag draw-matters --any-tag opponent-loses-life repeatable-creature-tokens \
-  --concept "whenever you draw your second card each turn each opponent loses life or create creature token" \
-  --for-deck my_deck.txt \
-  --type permanent --mv-max 4 --no-gc \
-  --spellbook my_deck.txt \
-  --top 20
+scrylens check my_deck.txt --combos
+scrylens check https://archidekt.com/decks/123456/my-commander-deck
+pbpaste | scrylens check -
 ```
 
-4. **Scan newly released cards that synergize with your deck:**
+4. **One-command deck upgrade report** (gap fixes + whole-deck synergy + sleepers + recent releases):
 
 ```bash
-scrylens discover --for-deck my_deck.txt --released-after 2025-01-01 --new-only --sort newest --top 25
+scrylens upgrade my_deck.txt --per-gap 5 --top 10
 ```
 
-5. **Surface low-popularity sleepers (orthogonal to new releases):**
+5. **Open any local file or Archidekt/Moxfield deck visually in the static WASM Web UI:**
 
 ```bash
-scrylens discover --for-deck my_deck.txt --no-gc --sort sleeper --top 25
+scrylens open my_deck.txt
 ```
 
 ---
@@ -73,69 +72,111 @@ scrylens discover --for-deck my_deck.txt --no-gc --sort sleeper --top 25
 
 | Command | Purpose |
 |---|---|
+| `scrylens ask "<concept>"` | Quick natural-language concept search (shortcut for `discover --concept`). |
+| `scrylens check <deck\|url\|->` | Deck legality, CR 702.124 commander pairing, Game Changers, and optional `--combos` Spellbook check (exits `1` on legality issues). |
+| `scrylens upgrade <deck\|url\|->` | End-to-end gap analysis + targeted gap fixes + whole-deck synergy, sleeper, and new-release picks. |
+| `scrylens open <deck\|url\|->` | Compress any deck into `#deck=...` and open it in the static GitHub Pages WASM UI (`--no-browser` prints the URL). |
+| `scrylens mcp` | Run the warm-index Model Context Protocol (MCP) stdio server (requires `scrylens[mcp]`). |
 | `scrylens status` | Check cache freshness, card/tag counts, built indices, and installed optional extras. |
-| `scrylens refresh` | Atomically download Scryfall `oracle_cards`, `oracle_tags`, live `is:gamechanger`, and build local SVD + sparse indices (`--embeddings-only` rebuilds local vectors without re-downloading). |
+| `scrylens refresh` | Atomically download Scryfall `oracle_cards`, `oracle_tags`, live `is:gamechanger`, and build local SVD + sparse indices. |
 | `scrylens tags <query>` | Search Scryfall Oracle Tags (`--expand` inspects ancestors & child tags for an exact slug). |
-| `scrylens discover` | Multi-channel Reciprocal Rank Fusion over structured tags/regexes, free-text concepts, seed cards (`--like`), whole decks (`--for-deck`), and EDHREC pages. |
+| `scrylens discover` | Multi-channel Reciprocal Rank Fusion over structured tags/regexes, concepts, seed cards (`--like`), whole decks (`--for-deck`), and EDHREC pages. |
 | `scrylens find` | Deterministic structured search over tags (with child expansion), oracle regexes, trigger subject (`you`/`opponent`/`any`), stats (`--mv-max`, `--power-min`), and optional BM25/TF-IDF `--concept` sorting. |
 | `scrylens similar <card...>` | Multi-view similarity search (`TF-IDF + Functional Tag-IDF + SVD-192 + optional Potion/BGE`) for one or more seed cards. |
-| `scrylens gaps <deck>` | Commander legality & CR 702.124 pairing checks, curve + effective sorcery-speed 4-drops, baseline & draw/token role counts, top functional tags, and actionable `scrylens` queries. |
-| `scrylens screen` | Screen explicit cards, piped `--from-query-json`, or EDHREC pages against Scryfall Oracle and paginated live Commander Spellbook combo/bracket checks (`--spellbook`, `--test-add`). |
+| `scrylens gaps <deck\|url\|->` | Commander legality & CR 702.124 pairing checks, curve + effective sorcery-speed 4-drops, role coverage, top functional tags, and actionable `scrylens` queries. |
+| `scrylens screen` | Screen explicit cards, piped `--from-query-json`, or EDHREC pages against Scryfall Oracle and paginated live Commander Spellbook combo/bracket checks. |
 | `scrylens triage` | Versioned candidate triage ledger (`ingest`, `decide`, `pending`, `audit --strict`, `acknowledge-pool`, `render`). |
 
-Every command and subcommand supports `--json` for scripting and `--cache-dir <path>` (or `SCRYLENS_CACHE_DIR`) to target custom cache directories.
+All query and analysis commands support `--json` for scripting and `--cache-dir <path>` (or `SCRYLENS_CACHE_DIR`) to target custom cache directories; rich TTY formatting (`ask`, `discover`, `find`, `similar`, `gaps`, `check`, `upgrade`, `screen`) can be disabled with `--plain` or `NO_COLOR=1` (`scrylens mcp` speaks JSON-RPC over stdio).
 
-### Useful Examples
+### Power-User Examples
 
 ```bash
-# Inspect Scryfall tag taxonomy
-scrylens tags second-draw
-scrylens tags draw-matters --expand
+# Multi-channel discovery combining tags + concept + whole-deck synergy + Spellbook check
+scrylens discover \
+  --tag draw-matters --any-tag opponent-loses-life repeatable-creature-tokens \
+  --concept "whenever you draw your second card each turn each opponent loses life or create creature token" \
+  --for-deck my_deck.txt --type permanent --mv-max 4 --no-gc --spellbook my_deck.txt --top 20
+
+# Surface low-popularity sleepers vs newly released non-reprints
+scrylens discover --for-deck my_deck.txt --no-gc --sort sleeper --top 25
+scrylens discover --for-deck my_deck.txt --released-after 2025-01-01 --new-only --sort newest --top 25
 
 # Deterministic structured search with trigger-subject disambiguation
-scrylens find --tag draw-matters --trigger-subject opponent --ci WUB --mv-max 4 --no-gc
-
-# Find mechanical cousins of one or more seed cards
-scrylens similar "Smuggler's Share" "Trouble in Pairs" --ci WUB --no-gc --top 15
-
-# Screen a deck + candidate swap on live Commander Spellbook (MDFC/DFC names canonicalized automatically)
-scrylens screen --cards "Mystic Remora" "Smuggler's Share" --spellbook my_deck.txt --test-add "Mystic Remora"
+scrylens find --tag draw-matters --trigger-subject opponent --ci esper --mv-max 4 --no-gc
 
 # Pipe discovery directly into a triage ledger and audit strictly
-scrylens discover --tag sweeper --ci WUB --mv-max 5 --no-gc --triage triage.json --gap board_wipes
+scrylens discover --tag sweeper --ci esper --mv-max 5 --no-gc --triage triage.json --gap board_wipes
 scrylens triage pending triage.json
-scrylens triage decide triage.json "Toxic Deluge" keep --reason "3-MV exile-adjacent -X/-X wipe bypasses indestructible"
+scrylens triage decide triage.json "Toxic Deluge" keep --reason "3-MV -X/-X wipe bypasses indestructible"
 scrylens triage audit triage.json --strict
 ```
 
 ---
 
-## Python API
+## Python SDK
 
 ```python
-from scrylens import CardSearchIndex, analyze_deck_gaps, discover, find_similar_cards
+from scrylens import Scrylens
 
-# Load local index once (~2s warm load across ~32,600 Commander-legal cards)
-idx = CardSearchIndex(load_dense=True)
+# Warm local runtime (~2s initial load, <50ms subsequent queries across ~32,650 cards)
+lens = Scrylens().warm()
 
-# Whole-deck + concept discovery
-result = discover(
-    idx,
-    for_deck="my_deck.txt",
-    concept="whenever you draw your second card each turn create a creature token",
-    mv_max=4,
-    no_gc=True,
-    top_k=15,
-)
-for card in result["top"]:
-    print(f"{card['name']} ({card['mana_cost']}) — RRF {card['rrf_score']:.4f} via {card['channel_groups']}")
+# Natural-language discovery with attribute + dict access (`hits.top is hits["top"]`)
+hits = lens.ask("whenever you draw your second card each turn each opponent loses life", ci="esper", no_gc=True)
+for card in hits.top[:5]:
+    print(f"{card.name} ({card.mana_cost}) — RRF {card.rrf_score:.4f} · {card.scryfall_url}")
 
-# Card-to-card similarity
-sim = find_similar_cards(idx, ["Smuggler's Share", "Trouble in Pairs"], ci="WUB", top_k=10)
+# Deck legality, gaps, and upgrade suggestions (accepts file path, Archidekt/Moxfield URL, or raw text)
+check = lens.check("my_deck.txt", combos=False)
+upgrades = lens.upgrade("my_deck.txt", per_gap=5, top_synergy=10)
+print("Legality OK:", check.ok, "| Synergy #1:", upgrades.synergy_picks[0].name)
 
-# Deck composition, legality, and role gap report
-report = analyze_deck_gaps("my_deck.txt")
-print(report["legality_issues"], report["gaps"])
+# Card-to-card similarity & versioned triage ledger
+sim = lens.similar(["Smuggler's Share", "Trouble in Pairs"], ci="esper", top=10)
+ledger = lens.triage("triage.json")
+ledger.ingest(hits, gap="draw_payoff", source="ask:second_draw")
+```
+
+The lower-level functional API (`CardSearchIndex`, `discover`, `find_similar_cards`, `query_cards`, `analyze_deck_gaps`, `screen_candidates`) remains 100% supported and backward compatible.
+
+---
+
+## MCP Server (Claude Desktop, Claude Code, Cursor)
+
+Install with the `mcp` extra and make sure you have run `scrylens refresh` once:
+
+```bash
+pip install "scrylens[mcp]"
+scrylens refresh
+```
+
+Add `scrylens` to your MCP client configuration (e.g. `claude_desktop_config.json`, `.mcp.json`, or Cursor MCP settings):
+
+```json
+{
+  "mcpServers": {
+    "scrylens": {
+      "command": "scrylens",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Pass `"args": ["mcp", "--ledger", "/path/to/triage.json"]` to also expose `scrylens_triage_read` and `scrylens_triage_decide` bound to a specific triage file. Available tools: `scrylens_status`, `scrylens_tags`, `scrylens_discover`, `scrylens_find`, `scrylens_similar`, `scrylens_gaps`, `scrylens_upgrade`, `scrylens_screen` (+ optional triage tools).
+
+---
+
+## Static Web UI & Local WASM Build
+
+The static web UI in `web/` + `wasm/` deploys automatically to GitHub Pages via `.github/workflows/pages.yml` (refreshed daily with fresh Scryfall Oracle Cards, Oracle Tags, and Game Changers). To build locally:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
+python web/pack_builder.py --out web/dist
+python -m http.server 4312 --bind 127.0.0.1 --directory web/dist
 ```
 
 ---
@@ -154,7 +195,7 @@ print(report["legality_issues"], report["gaps"])
 
 ## Data Attribution & Fan Content Policy
 
-- Card metadata, oracle text, and oracle tags are sourced from **[Scryfall](https://scryfall.com/)** bulk data downloads (`oracle_cards`, `oracle_tags`). Please respect Scryfall's bulk-data guidelines and refresh at most daily/weekly rather than polling on every query.
+- Card metadata, oracle text, card images, and oracle tags are sourced from **[Scryfall](https://scryfall.com/)** (`oracle_cards`, `oracle_tags`, `cards.scryfall.io`). Please respect Scryfall's bulk-data guidelines and refresh at most daily/weekly rather than polling on every query.
 - Optional synergy pulls use **[EDHREC](https://edhrec.com/)** JSON pages (cached locally for 24 hours by default; pass `--no-cache` to disable disk caching).
 - Optional combo and bracket checks use **[Commander Spellbook](https://commanderspellbook.com/)**.
 - `scrylens` is unofficial Fan Content permitted under the Wizards of the Coast Fan Content Policy. Not approved/endorsed by Wizards. Portions of the materials used are property of Wizards of the Coast. ©Wizards of the Coast LLC.

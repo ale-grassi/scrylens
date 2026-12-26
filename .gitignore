@@ -13,3 +13,5 @@ build/
 htmlcov/
 .DS_Store
 cache/
+web/dist/
+wasm/target/

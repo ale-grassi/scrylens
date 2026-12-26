@@ -2,6 +2,17 @@
 
 All notable changes to `scrylens` will be documented in this file.
 
+## [0.2.0] - 2026-12-27
+
+### Added
+- **Static Browser Web UI (Rust -> WebAssembly on GitHub Pages):** Zero-backend card explorer at `https://ale-grassi.github.io/scrylens/` powered by a compact `SLPK` v1 binary pack (~3 MB gzipped for all ~32,650 Commander-legal cards) + ~214 KB gzipped Rust WASM engine running in a Web Worker (`BM25 + TF-IDF + Functional Tag-IDF + Tag-PRF + JS RegExp`), complete with live Scryfall card images, MDFC/transform face flipping, interactive color-identity pips, visual Deck Gaps & curve analyzer, `#deck=` URL import, and `localStorage` triage drawer with JSON/Markdown export.
+- **Official MCP Stdio Server (`scrylens mcp`, via `scrylens[mcp]`):** Warm-index Model Context Protocol server built on the official `mcp` SDK (`ToolAnnotations`, background index warmup, strict stdout JSON-RPC purity, 200-char regex guard, launch-bound `--ledger`).
+- **Typed Python SDK (`Scrylens` facade + `Record(dict)` models):** One-object warm client (`client.ask()`, `client.find()`, `client.discover()`, `client.similar()`, `client.gaps()`, `client.check()`, `client.upgrade()`, `client.screen()`, `client.triage()`) returning dict-compatible `Record` models (`res.top is res["top"]`, native `json.dumps` & `deepcopy`).
+- **Ergonomic CLI Shortcuts & Rich Terminal Formatting:** Added `scrylens ask`, `scrylens check`, `scrylens upgrade`, and `scrylens open` (compresses any file/URL/stdin deck into `#deck=` for the static web UI), lazy `rich` tables/mana coloring/OSC-8 Scryfall links (strictly bypassed on `--json`, pipes, `--plain`, or `NO_COLOR`), and MTG color-identity aliases (`esper`, `dimir`, `sultai`, `five-color`, `colorless`, etc.).
+- **Universal Deck Sources (`deck_sources.py`):** Accepts local files, `-` (stdin), pasted multi-line text, and SSRF-hardened Archidekt/Moxfield HTTPS URLs with 10-minute caching (`--refresh-deck`).
+- **Warm Engine & Performance Upgrades (`engine.py`, `index.py`):** Shared `ScrylensEngine` with manifest auto-reload and cached non-legal card lookup (~2.4k banned/non-legal cards), cached `X_bm25_csc` matrix, vectorized mask construction, deterministic tie-breaking in `top_indices`, and Scryfall `id` / `image_url` / `back_image_url` / `scryfall_url` on card hits (`SLIM_SCHEMA_VERSION = 4`).
+- **Automated Daily GitHub Pages Deployment (`.github/workflows/pages.yml`):** Refreshes Scryfall Oracle Cards, Tags, and live Game Changers daily, compiles the Rust WASM binary, builds the content-addressed `SLPK` pack, and deploys to GitHub Pages.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

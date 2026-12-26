@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' https://cards.scryfall.io data:; connect-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none';"
+  />
+  <title>scrylens — MTG Commander Card Explorer (WASM)</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">scrylens</span>
+      <span class="badge badge-muted" id="status-pill">Loading pack…</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="discover" role="tab" aria-selected="true">Discover</button>
+      <button class="tab" data-tab="similar" role="tab" aria-selected="false">Similar</button>
+      <button class="tab" data-tab="deck" role="tab" aria-selected="false">Deck Gaps</button>
+      <button class="tab" data-tab="tags" role="tab" aria-selected="false">Tags</button>
+    </nav>
+    <div class="top-actions">
+      <button id="triage-toggle" class="btn btn-ghost">Triage <span id="triage-count" class="pill">0</span></button>
+      <a class="btn btn-ghost" href="https://github.com/ale-grassi/scrylens" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </header>
+
+  <div id="banner-error" class="banner banner-error hidden" role="alert"></div>
+
+  <main class="container">
+    <!-- DISCOVER / ASK TAB -->
+    <section id="tab-discover" class="panel">
+      <form id="discover-form" class="search-card">
+        <div class="row row-main">
+          <input id="q-concept" type="text" placeholder="Describe an effect (e.g. whenever you draw your second card each turn create a token or opponents lose life)" autocomplete="off" />
+          <button type="submit" class="btn btn-primary" id="btn-discover">Search</button>
+        </div>
+        <div class="row row-grid">
+          <label class="field">
+            <span>Color Identity</span>
+            <div class="ci-picker" id="ci-picker">
+              <button type="button" class="pip" data-color="W" title="White">W</button>
+              <button type="button" class="pip" data-color="U" title="Blue">U</button>
+              <button type="button" class="pip" data-color="B" title="Black">B</button>
+              <button type="button" class="pip" data-color="R" title="Red">R</button>
+              <button type="button" class="pip" data-color="G" title="Green">G</button>
+              <input id="q-ci" type="text" placeholder="WUB / esper / colorless" />
+            </div>
+          </label>
+          <label class="field">
+            <span>Scryfall Tags (AND, comma-sep)</span>
+            <input id="q-tags" type="text" placeholder="e.g. draw-matters, sweeper" />
+          </label>
+          <label class="field">
+            <span>Any Tag (OR, comma-sep)</span>
+            <input id="q-any-tags" type="text" placeholder="e.g. opponent-loses-life, repeatable-creature-tokens" />
+          </label>
+          <label class="field">
+            <span>Like Seed Card(s)</span>
+            <input id="q-like" type="text" placeholder="e.g. Smuggler's Share; Ominous Seas" />
+          </label>
+          <label class="field">
+            <span>Oracle Regex (JS RegExp)</span>
+            <input id="q-regex" type="text" placeholder="e.g. second card each turn" />
+          </label>
+          <label class="field">
+            <span>Name Contains</span>
+            <input id="q-name" type="text" placeholder="Instant name filter" />
+          </label>
+          <label class="field field-sm">
+            <span>Max MV</span>
+            <input id="q-mv-max" type="number" min="0" max="20" step="1" placeholder="Any" />
+          </label>
+          <label class="field field-sm">
+            <span>Type</span>
+            <select id="q-type">
+              <option value="">Any type</option>
+              <option value="permanent">Permanent</option>
+              <option value="creature">Creature</option>
+              <option value="instant">Instant</option>
+              <option value="sorcery">Sorcery</option>
+              <option value="artifact">Artifact</option>
+              <option value="enchantment">Enchantment</option>
+              <option value="planeswalker">Planeswalker</option>
+              <option value="land">Land</option>
+              <option value="noncreature">Noncreature</option>
+            </select>
+          </label>
+          <label class="field field-sm">
+            <span>Trigger Subject</span>
+            <select id="q-trig">
+              <option value="">Any</option>
+              <option value="you">You</option>
+              <option value="opponent">Opponent</option>
+              <option value="any">A player / each player</option>
+            </select>
+          </label>
+          <label class="field field-sm">
+            <span>Sort By</span>
+            <select id="q-sort">
+              <option value="rrf">Relevance (RRF)</option>
+              <option value="sleeper">Sleepers (low rank)</option>
+              <option value="newest">Newest printings</option>
+              <option value="agreement">Channel agreement</option>
+              <option value="mv">Mana Value</option>
+            </select>
+          </label>
+        </div>
+        <div class="row row-checks">
+          <label class="check"><input id="q-no-gc" type="checkbox" /> Exclude Game Changers</label>
+          <label class="check"><input id="q-no-lands" type="checkbox" /> Exclude Lands</label>
+          <label class="check"><input id="q-new-only" type="checkbox" /> First printings only</label>
+          <label class="check"><input id="q-use-deck" type="checkbox" /> Exclude &amp; seed from loaded deck</label>
+          <label class="check"><input id="q-strict-structured" type="checkbox" /> Strict tag/regex filter</label>
+          <span class="hint">Runs locally in WebAssembly (BM25 + TF-IDF + Functional Tag-IDF). CLI adds Potion-32M, BGE-small, EDHREC &amp; Spellbook.</span>
+        </div>
+      </form>
+
+      <div id="discover-meta" class="results-meta"></div>
+      <div id="discover-grid" class="card-grid"></div>
+    </section>
+
+    <!-- SIMILAR TAB -->
+    <section id="tab-similar" class="panel hidden">
+      <form id="similar-form" class="search-card">
+        <div class="row row-main">
+          <input id="sim-cards" type="text" placeholder="Enter one or more card names separated by semicolons (e.g. Smuggler's Share; Trouble in Pairs)" />
+          <button type="submit" class="btn btn-primary">Find Similar</button>
+        </div>
+        <div class="row row-grid">
+          <label class="field">
+            <span>Color Identity</span>
+            <input id="sim-ci" type="text" placeholder="WUB / esper / sultai" />
+          </label>
+          <label class="field field-sm">
+            <span>Max MV</span>
+            <input id="sim-mv-max" type="number" min="0" max="20" step="1" placeholder="Any" />
+          </label>
+          <label class="field field-sm">
+            <span>Type</span>
+            <select id="sim-type">
+              <option value="">Any</option>
+              <option value="permanent">Permanent</option>
+              <option value="creature">Creature</option>
+              <option value="instant">Instant</option>
+              <option value="sorcery">Sorcery</option>
+              <option value="artifact">Artifact</option>
+              <option value="enchantment">Enchantment</option>
+            </select>
+          </label>
+          <label class="check"><input id="sim-no-gc" type="checkbox" /> Exclude Game Changers</label>
+          <label class="check"><input id="sim-no-lands" type="checkbox" checked /> Exclude Lands</label>
+        </div>
+      </form>
+      <div id="similar-meta" class="results-meta"></div>
+      <div id="similar-grid" class="card-grid"></div>
+    </section>
+
+    <!-- DECK GAPS TAB -->
+    <section id="tab-deck" class="panel hidden">
+      <div class="search-card">
+        <div class="row deck-header-row">
+          <div>
+            <h2>Commander Deck Analyzer</h2>
+            <p class="hint">Paste Archidekt, Moxfield, MTGO, MTGA, or Forge format — or open directly from CLI with <code>scrylens open &lt;url-or-file&gt;</code>.</p>
+          </div>
+          <label class="btn btn-ghost upload-btn">
+            Load File
+            <input id="deck-file" type="file" accept=".txt,.dck,.dec" hidden />
+          </label>
+        </div>
+        <textarea id="deck-text" rows="10" placeholder="Commander&#10;1 Tymna the Weaver&#10;1 Sakashima of a Thousand Faces&#10;&#10;Deck&#10;1 Sol Ring&#10;..."></textarea>
+        <div class="row row-checks">
+          <button id="btn-analyze-deck" class="btn btn-primary" type="button">Analyze Gaps &amp; Legality</button>
+          <button id="btn-deck-synergy" class="btn btn-secondary" type="button">Find Synergy Cards</button>
+          <button id="btn-deck-sleepers" class="btn btn-ghost" type="button">Find Sleepers</button>
+          <button id="btn-deck-newest" class="btn btn-ghost" type="button">Scan New Releases</button>
+        </div>
+      </div>
+      <div id="deck-report" class="deck-report hidden"></div>
+    </section>
+
+    <!-- TAGS TAB -->
+    <section id="tab-tags" class="panel hidden">
+      <div class="search-card">
+        <div class="row row-main">
+          <input id="tags-query" type="text" placeholder="Filter 2,700+ functional Scryfall Oracle Tags (e.g. draw, sweeper, ramp, token)" />
+        </div>
+      </div>
+      <div id="tags-list" class="tags-list"></div>
+    </section>
+  </main>
+
+  <!-- CARD DETAIL MODAL -->
+  <dialog id="card-modal" class="modal">
+    <div class="modal-body" id="card-modal-content"></div>
+  </dialog>
+
+  <!-- TRIAGE DRAWER -->
+  <aside id="triage-drawer" class="drawer hidden">
+    <div class="drawer-head">
+      <h3>Local Triage Ledger</h3>
+      <button id="triage-close" class="btn btn-ghost" type="button">Close</button>
+    </div>
+    <div class="drawer-actions">
+      <button id="triage-export-json" class="btn btn-secondary" type="button">Export JSON</button>
+      <button id="triage-export-md" class="btn btn-ghost" type="button">Export Markdown</button>
+      <button id="triage-clear" class="btn btn-danger" type="button">Clear</button>
+    </div>
+    <div id="triage-list" class="triage-list"></div>
+  </aside>
+
+  <footer class="footer">
+    <span>Unofficial Fan Content permitted under the Wizards of the Coast Fan Content Policy. Card data &amp; art © Scryfall / Wizards of the Coast.</span>
+    <span id="footer-meta"></span>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

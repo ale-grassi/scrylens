@@ -1,0 +1,822 @@
+//! Query handlers (`find`, `discover`, `similar`, `tags`, `card_detail`) operating on `Pack` + `SearchIndex`.
+
+use crate::gaps::parse_decklist_text;
+use crate::index::{rrf_fuse, top_indices, SearchIndex, DEFAULT_POP_TIEBREAK_WEIGHT, DEFAULT_RRF_K};
+use crate::pack::{
+    base_name, format_ci, format_date, format_uuid, Pack, FLAG_GC, FLAG_IS_LAND, FLAG_NEW_RELEASE,
+    FLAG_REPRINT, FLAG_SLEEPER, TRIG_ANY, TRIG_OPPONENT, TRIG_YOU,
+};
+use crate::text::parse_color_identity_bits;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct QueryRequest {
+    pub concept: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub any_tags: Option<Vec<Vec<String>>>,
+    pub not_tags: Option<Vec<String>>,
+    pub like: Option<Vec<String>>,
+    pub for_deck_text: Option<String>,
+    pub ci: Option<String>,
+    pub mv_min: Option<f32>,
+    pub mv_max: Option<f32>,
+    pub power_min: Option<f32>,
+    pub power_max: Option<f32>,
+    pub toughness_min: Option<f32>,
+    pub card_types: Option<Vec<String>>,
+    pub not_types: Option<Vec<String>>,
+    pub trigger_subject: Option<String>,
+    pub released_after: Option<String>,
+    pub new_only: Option<bool>,
+    pub no_gc: Option<bool>,
+    pub exclude_lands: Option<bool>,
+    pub exclude_names: Option<Vec<String>>,
+    pub strict_structured: Option<bool>,
+    pub no_pop_tiebreak: Option<bool>,
+    pub sort: Option<String>,
+    pub top: Option<usize>,
+    pub name_contains: Option<String>,
+    pub use_js_mask: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CardHitOut {
+    pub idx: usize,
+    pub id: String,
+    pub name: String,
+    pub mana_cost: String,
+    pub cmc: f32,
+    pub color_identity: String,
+    pub type_line: String,
+    pub stats: String,
+    pub layout_label: String,
+    pub set: String,
+    pub released_at: String,
+    pub edhrec_rank: Option<u32>,
+    pub game_changer: bool,
+    pub is_new_release: bool,
+    pub is_sleeper: bool,
+    pub image_url: Option<String>,
+    pub back_image_url: Option<String>,
+    pub oracle: String,
+    pub functional_tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rrf_score: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sim: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relevance: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_groups: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchResponse {
+    pub total_matches: usize,
+    pub shown: usize,
+    pub channel_groups: Vec<String>,
+    pub inferred_tags: Vec<String>,
+    pub top: Vec<CardHitOut>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TagSearchItem {
+    pub slug: String,
+    pub cards: usize,
+    pub description: String,
+}
+
+fn matches_type(type_line: &str, want: &[String]) -> bool {
+    let front = type_line.split(" // ").next().unwrap_or(type_line).to_ascii_lowercase();
+    for raw in want {
+        let t = raw.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        let ok = match t.as_str() {
+            "permanent" => ["creature", "artifact", "enchantment", "planeswalker", "battle"]
+                .iter()
+                .any(|p| front.contains(p)),
+            "noncreature" => !front.contains("creature") && !front.contains("land"),
+            "nonland" => !front.contains("land"),
+            other => front.contains(other),
+        };
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_date_floor(s: &str) -> Result<u32, String> {
+    let trimmed = s.trim();
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if trimmed.len() != 10 || digits.len() != 8 || trimmed.as_bytes()[4] != b'-' || trimmed.as_bytes()[7] != b'-' {
+        return Err(format!("Invalid date '{s}'; expected YYYY-MM-DD."));
+    }
+    digits.parse::<u32>().map_err(|_| format!("Invalid date '{s}'"))
+}
+
+pub fn format_hit(pack: &Pack, idx_opt: Option<&SearchIndex>, i: usize) -> CardHitOut {
+    let (img_front, img_back) = pack.card_image_urls(i);
+    let mut ftags: Vec<(f32, String)> = pack.card_direct_tags[i]
+        .iter()
+        .map(|&tid| {
+            let idf = idx_opt
+                .and_then(|s| s.tag_idf.get(tid as usize).copied())
+                .unwrap_or(1.0);
+            (idf, pack.tag_slugs.get(tid as usize).to_string())
+        })
+        .collect();
+    ftags.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let top_tags: Vec<String> = ftags.into_iter().take(10).map(|(_, s)| s).collect();
+    let fl = pack.flags[i];
+    CardHitOut {
+        idx: i,
+        id: format_uuid(&pack.uuids[i]),
+        name: pack.names.get(i).to_string(),
+        mana_cost: pack.mana_costs.get(i).to_string(),
+        cmc: (pack.cmc_x2[i] as f32) * 0.5,
+        color_identity: format_ci(pack.ci_bits[i]),
+        type_line: pack.type_lines.get(i).to_string(),
+        stats: pack.stats.get(i).to_string(),
+        layout_label: pack.layout_labels.get(i).to_string(),
+        set: pack.sets.get(i).to_string(),
+        released_at: format_date(pack.released_u32[i]),
+        edhrec_rank: if pack.edhrec_rank[i] > 0 { Some(pack.edhrec_rank[i]) } else { None },
+        game_changer: fl & FLAG_GC != 0,
+        is_new_release: fl & FLAG_NEW_RELEASE != 0,
+        is_sleeper: fl & FLAG_SLEEPER != 0,
+        image_url: img_front,
+        back_image_url: img_back,
+        oracle: pack.oracles.get(i).to_string(),
+        functional_tags: top_tags,
+        rrf_score: None,
+        sim: None,
+        relevance: None,
+        channel_groups: None,
+    }
+}
+
+fn build_mask(
+    pack: &Pack,
+    req: &QueryRequest,
+    ci_override: Option<u8>,
+    extra_excl: &HashSet<usize>,
+    js_mask: Option<&[u8]>,
+    include_structured_tags: bool,
+) -> Result<Vec<bool>, String> {
+    let n = pack.n_cards;
+    let mut mask = vec![true; n];
+
+    let allowed_ci = match (&req.ci, ci_override) {
+        (Some(raw), _) if !raw.trim().is_empty() => Some(parse_color_identity_bits(raw)?),
+        (_, Some(ov)) => Some(ov),
+        _ => None,
+    };
+    let rel_floor = match &req.released_after {
+        Some(d) if !d.trim().is_empty() => Some(parse_date_floor(d)?),
+        _ => None,
+    };
+
+    let mut excl_set = extra_excl.clone();
+    if let Some(names) = &req.exclude_names {
+        for nm in names {
+            if let Some(i) = pack.lookup_card(nm) {
+                excl_set.insert(i);
+            }
+        }
+    }
+
+    let resolve_tag = |raw: &str| -> Result<u32, String> {
+        pack.resolve_tag(raw)
+            .ok_or_else(|| format!("Unknown Scryfall oracle tag: '{raw}'"))
+    };
+
+    let not_tag_docs: HashSet<usize> = if let Some(nt) = &req.not_tags {
+        let mut s = HashSet::new();
+        for t in nt {
+            s.extend(pack.docs_for_tag(resolve_tag(t)?, true));
+        }
+        s
+    } else {
+        HashSet::new()
+    };
+
+    let req_tag_sets: Vec<HashSet<usize>> = if include_structured_tags {
+        let mut out = Vec::new();
+        if let Some(ts) = &req.tags {
+            for t in ts {
+                out.push(pack.docs_for_tag(resolve_tag(t)?, true));
+            }
+        }
+        out
+    } else {
+        vec![]
+    };
+
+    let any_tag_sets: Vec<HashSet<usize>> = if include_structured_tags {
+        let mut out = Vec::new();
+        if let Some(grps) = &req.any_tags {
+            for grp in grps {
+                if grp.is_empty() {
+                    continue;
+                }
+                let mut u = HashSet::new();
+                for t in grp {
+                    u.extend(pack.docs_for_tag(resolve_tag(t)?, true));
+                }
+                out.push(u);
+            }
+        }
+        out
+    } else {
+        vec![]
+    };
+
+    let trig_req_bit = if include_structured_tags {
+        match req.trigger_subject.as_deref() {
+            Some("you") => Some(TRIG_YOU),
+            Some("opponent") => Some(TRIG_OPPONENT),
+            Some("any") => Some(TRIG_ANY),
+            Some("") | None => None,
+            Some(other) => return Err(format!("Unknown trigger_subject: '{other}'")),
+        }
+    } else {
+        None
+    };
+
+    let no_gc = req.no_gc.unwrap_or(false);
+    let excl_lands = req.exclude_lands.unwrap_or(false);
+    let new_only = req.new_only.unwrap_or(false);
+    let name_sub = req
+        .name_contains
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let use_js = req.use_js_mask.unwrap_or(false);
+
+    for i in 0..n {
+        if use_js {
+            if let Some(jm) = js_mask {
+                let byte_i = i >> 3;
+                let bit = 1u8 << (i & 7);
+                if byte_i >= jm.len() || (jm[byte_i] & bit) == 0 {
+                    mask[i] = false;
+                    continue;
+                }
+            }
+        }
+        if excl_set.contains(&i) || not_tag_docs.contains(&i) {
+            mask[i] = false;
+            continue;
+        }
+        if let Some(ci_b) = allowed_ci {
+            if (pack.ci_bits[i] & !ci_b) != 0 {
+                mask[i] = false;
+                continue;
+            }
+        }
+        let fl = pack.flags[i];
+        if no_gc && (fl & FLAG_GC != 0) {
+            mask[i] = false;
+            continue;
+        }
+        if excl_lands && (fl & FLAG_IS_LAND != 0) {
+            mask[i] = false;
+            continue;
+        }
+        if new_only && (fl & FLAG_REPRINT != 0) {
+            mask[i] = false;
+            continue;
+        }
+        let mv = (pack.cmc_x2[i] as f32) * 0.5;
+        if let Some(lo) = req.mv_min {
+            if mv < lo {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(hi) = req.mv_max {
+            if mv > hi {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(rf) = rel_floor {
+            if pack.released_u32[i] < rf {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if req.power_min.is_some() || req.power_max.is_some() {
+            let px = pack.power_x2[i];
+            if px == i16::MIN {
+                mask[i] = false;
+                continue;
+            }
+            let pv = (px as f32) * 0.5;
+            if req.power_min.is_some_and(|lo| pv < lo) || req.power_max.is_some_and(|hi| pv > hi) {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(tmin) = req.toughness_min {
+            let tx = pack.toughness_x2[i];
+            if tx == i16::MIN || (tx as f32) * 0.5 < tmin {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(wt) = &req.card_types {
+            if !wt.is_empty() && !matches_type(pack.type_lines.get(i), wt) {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(bt) = &req.not_types {
+            if !bt.is_empty() && matches_type(pack.type_lines.get(i), bt) {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(sub) = &name_sub {
+            if !pack.names.get(i).to_ascii_lowercase().contains(sub) {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(tb) = trig_req_bit {
+            if (pack.trig_bits[i] & tb) == 0 {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if req_tag_sets.iter().any(|s| !s.contains(&i)) {
+            mask[i] = false;
+            continue;
+        }
+        if any_tag_sets.iter().any(|s| !s.contains(&i)) {
+            mask[i] = false;
+            continue;
+        }
+    }
+    Ok(mask)
+}
+
+pub fn run_find(pack: &Pack, idx_opt: Option<&SearchIndex>, req: &QueryRequest, js_mask: Option<&[u8]>) -> Result<SearchResponse, String> {
+    let empty_excl = HashSet::new();
+    let mask = build_mask(pack, req, None, &empty_excl, js_mask, true)?;
+    let mut idxs: Vec<usize> = (0..pack.n_cards).filter(|&i| mask[i]).collect();
+
+    let mut rel_scores: Option<Vec<f32>> = None;
+    if let (Some(concept), Some(sidx)) = (req.concept.as_deref().filter(|s| !s.trim().is_empty()), idx_opt) {
+        let bm = sidx.score_bm25(concept);
+        let tf = sidx.score_tfidf_text(concept);
+        let max_b = bm.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+        let max_t = tf.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+        let rel: Vec<f32> = (0..pack.n_cards)
+            .map(|i| 0.65 * (bm[i] / max_b) + 0.35 * (tf[i] / max_t))
+            .collect();
+        rel_scores = Some(rel);
+    }
+
+    let sort_mode = req.sort.as_deref().unwrap_or(if rel_scores.is_some() { "relevance" } else { "edhrec" });
+    let rk_of = |i: usize| if pack.edhrec_rank[i] > 0 { pack.edhrec_rank[i] } else { u32::MAX };
+    let rel_of = |i: usize| rel_scores.as_ref().map_or(0.0, |v| v[i]);
+
+    match sort_mode {
+        "relevance" if rel_scores.is_some() => idxs.sort_by(|&a, &b| {
+            rel_of(b).total_cmp(&rel_of(a))
+                .then_with(|| rk_of(a).cmp(&rk_of(b)))
+                .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
+        }),
+        "sleeper" => idxs.sort_by(|&a, &b| {
+            let sa = if pack.flags[a] & FLAG_SLEEPER != 0 { 0u8 } else { 1 };
+            let sb = if pack.flags[b] & FLAG_SLEEPER != 0 { 0u8 } else { 1 };
+            sa.cmp(&sb)
+                .then_with(|| rel_of(b).total_cmp(&rel_of(a)))
+                .then_with(|| rk_of(a).cmp(&rk_of(b)))
+                .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
+        }),
+        "newest" => idxs.sort_by(|&a, &b| {
+            let na = if pack.flags[a] & FLAG_NEW_RELEASE != 0 { 0u8 } else { 1 };
+            let nb = if pack.flags[b] & FLAG_NEW_RELEASE != 0 { 0u8 } else { 1 };
+            na.cmp(&nb)
+                .then_with(|| pack.released_u32[b].cmp(&pack.released_u32[a]))
+                .then_with(|| rk_of(a).cmp(&rk_of(b)))
+                .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
+        }),
+        "mv" => idxs.sort_by(|&a, &b| {
+            pack.cmc_x2[a].cmp(&pack.cmc_x2[b])
+                .then_with(|| rk_of(a).cmp(&rk_of(b)))
+                .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
+        }),
+        "name" => idxs.sort_by(|&a, &b| pack.names.get(a).cmp(pack.names.get(b))),
+        _ => idxs.sort_by(|&a, &b| {
+            rk_of(a).cmp(&rk_of(b))
+                .then_with(|| pack.cmc_x2[a].cmp(&pack.cmc_x2[b]))
+                .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
+        }),
+    }
+
+    let total = idxs.len();
+    let lim = req.top.unwrap_or(50);
+    let slice = if lim == 0 || idxs.len() <= lim { &idxs[..] } else { &idxs[..lim] };
+    let top: Vec<CardHitOut> = slice
+        .iter()
+        .map(|&i| {
+            let mut hit = format_hit(pack, idx_opt, i);
+            if let Some(ref rs) = rel_scores {
+                hit.relevance = Some((rs[i] * 10000.0).round() / 10000.0);
+            }
+            hit
+        })
+        .collect();
+
+    Ok(SearchResponse {
+        total_matches: total,
+        shown: top.len(),
+        channel_groups: vec!["structured".into()],
+        inferred_tags: vec![],
+        top,
+    })
+}
+
+pub fn run_similar(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask: Option<&[u8]>) -> Result<SearchResponse, String> {
+    let raw_seeds = req.like.as_deref().unwrap_or(&[]);
+    if raw_seeds.is_empty() {
+        return Err("Provide at least one seed card in `like`.".into());
+    }
+    let mut seed_idxs = Vec::with_capacity(raw_seeds.len());
+    for nm in raw_seeds {
+        let i = pack
+            .lookup_card(nm)
+            .ok_or_else(|| format!("Card not found in Commander-legal DB: '{nm}'"))?;
+        seed_idxs.push(i);
+    }
+    let seed_set: HashSet<usize> = seed_idxs.iter().copied().collect();
+    let mask = build_mask(pack, req, None, &seed_set, js_mask, false)?;
+    let scores = sidx.score_seed_blend(&seed_idxs);
+    let lim = req.top.unwrap_or(24);
+    let cands = top_indices(&scores, Some(&mask), if lim == 0 { 200 } else { lim }, Some(&seed_set));
+    let top: Vec<CardHitOut> = cands
+        .iter()
+        .map(|&i| {
+            let mut hit = format_hit(pack, Some(sidx), i);
+            hit.sim = Some((scores[i] * 10000.0).round() / 10000.0);
+            hit
+        })
+        .collect();
+
+    Ok(SearchResponse {
+        total_matches: top.len(),
+        shown: top.len(),
+        channel_groups: vec!["like".into()],
+        inferred_tags: vec![],
+        top,
+    })
+}
+
+pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask: Option<&[u8]>) -> Result<SearchResponse, String> {
+    let mut excl_set = HashSet::new();
+    let mut deck_seeds = Vec::new();
+    let mut ci_auto: Option<u8> = None;
+
+    if let Some(dtext) = req.for_deck_text.as_deref().filter(|s| !s.trim().is_empty()) {
+        let parsed = parse_decklist_text(dtext)?;
+        let mut cmdr_idxs = Vec::new();
+        let mut ci_b = 0u8;
+        for nm in &parsed.commanders {
+            if let Some(i) = pack.lookup_card(nm) {
+                excl_set.insert(i);
+                cmdr_idxs.push(i);
+                ci_b |= pack.ci_bits[i];
+            }
+        }
+        if ci_b != 0 || !cmdr_idxs.is_empty() {
+            ci_auto = Some(ci_b);
+        }
+        let mut nonlands = Vec::new();
+        let mut seen: HashSet<usize> = cmdr_idxs.iter().copied().collect();
+        for (nm, _) in &parsed.mainboard {
+            if let Some(i) = pack.lookup_card(nm) {
+                excl_set.insert(i);
+                if seen.insert(i) && (pack.flags[i] & FLAG_IS_LAND == 0) {
+                    nonlands.push(i);
+                }
+            }
+        }
+        let non_staples: Vec<usize> = nonlands
+            .iter()
+            .copied()
+            .filter(|&i| pack.edhrec_rank[i] == 0 || pack.edhrec_rank[i] > 250)
+            .collect();
+        deck_seeds.extend(cmdr_idxs);
+        if non_staples.len() >= 5 {
+            deck_seeds.extend(non_staples);
+        } else {
+            deck_seeds.extend(nonlands);
+        }
+    }
+
+    let mut seed_idxs = Vec::new();
+    if let Some(likes) = &req.like {
+        for nm in likes {
+            if nm.trim().is_empty() {
+                continue;
+            }
+            let i = pack
+                .lookup_card(nm)
+                .ok_or_else(|| format!("Seed card not found: '{nm}'"))?;
+            seed_idxs.push(i);
+            excl_set.insert(i);
+        }
+    }
+
+    let mut eff_req_excl_lands = req.exclude_lands;
+    if !deck_seeds.is_empty() && eff_req_excl_lands.is_none() {
+        let wants_land = req
+            .card_types
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("land"));
+        if !wants_land {
+            eff_req_excl_lands = Some(true);
+        }
+    }
+    let mut adj_req = QueryRequest {
+        concept: req.concept.clone(),
+        tags: req.tags.clone(),
+        any_tags: req.any_tags.clone(),
+        not_tags: req.not_tags.clone(),
+        like: req.like.clone(),
+        for_deck_text: None,
+        ci: req.ci.clone(),
+        mv_min: req.mv_min,
+        mv_max: req.mv_max,
+        power_min: req.power_min,
+        power_max: req.power_max,
+        toughness_min: req.toughness_min,
+        card_types: req.card_types.clone(),
+        not_types: req.not_types.clone(),
+        trigger_subject: req.trigger_subject.clone(),
+        released_after: req.released_after.clone(),
+        new_only: req.new_only,
+        no_gc: req.no_gc,
+        exclude_lands: eff_req_excl_lands,
+        exclude_names: req.exclude_names.clone(),
+        strict_structured: req.strict_structured,
+        no_pop_tiebreak: req.no_pop_tiebreak,
+        sort: req.sort.clone(),
+        top: req.top,
+        name_contains: req.name_contains.clone(),
+        use_js_mask: req.use_js_mask,
+    };
+
+    let has_structured = adj_req.tags.as_ref().is_some_and(|v| !v.is_empty())
+        || adj_req.any_tags.as_ref().is_some_and(|v| !v.is_empty())
+        || adj_req.trigger_subject.as_deref().is_some_and(|s| !s.is_empty())
+        || adj_req.use_js_mask.unwrap_or(false)
+        || adj_req.name_contains.as_deref().is_some_and(|s| !s.trim().is_empty());
+
+    let mut vmask = build_mask(pack, &adj_req, ci_auto, &excl_set, None, false)?;
+    let struct_idxs: Vec<usize> = if has_structured {
+        let smask = build_mask(pack, &adj_req, ci_auto, &excl_set, js_mask, true)?;
+        let list: Vec<usize> = (0..pack.n_cards).filter(|&i| smask[i] && vmask[i]).collect();
+        if adj_req.strict_structured.unwrap_or(false) {
+            vmask = smask;
+        }
+        list
+    } else {
+        vec![]
+    };
+
+    let mut channels: Vec<(String, Vec<usize>, f32)> = Vec::new();
+    let mut inferred_tags = Vec::new();
+    let mut rel_score = vec![0.0f32; pack.n_cards];
+    let mut has_rel = false;
+    let per_ch_k = 150usize;
+
+    if let Some(qt) = adj_req.concept.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let s_bm = sidx.score_bm25(qt);
+        let s_tf = sidx.score_tfidf_text(qt);
+        let (s_prf, inf) = sidx.score_tag_prf(pack, &s_bm, &vmask, 8);
+        inferred_tags = inf;
+
+        let bm_max = s_bm
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| vmask[i])
+            .map(|(_, &v)| v)
+            .fold(0.0f32, f32::max);
+        for i in 0..pack.n_cards {
+            if bm_max > 0.0 {
+                rel_score[i] += 0.55 * s_bm[i].max(0.0) / bm_max;
+            }
+            rel_score[i] += 0.30 * s_tf[i].max(0.0) + 0.15 * s_prf[i].max(0.0);
+        }
+        has_rel = true;
+
+        for (cname, arr, w) in [
+            ("concept_bm25", &s_bm, 1.5f32),
+            ("concept_tfidf", &s_tf, 0.90f32),
+            ("concept_tag_prf", &s_prf, 0.40f32),
+        ] {
+            let top_c = top_indices(arr, Some(&vmask), per_ch_k, Some(&excl_set));
+            if !top_c.is_empty() {
+                channels.push((cname.to_string(), top_c, w));
+            }
+        }
+    }
+
+    if !seed_idxs.is_empty() {
+        let s_l = sidx.score_seed_blend(&seed_idxs);
+        for i in 0..pack.n_cards {
+            rel_score[i] += s_l[i].max(0.0);
+        }
+        has_rel = true;
+        let top_l = top_indices(&s_l, Some(&vmask), 200, Some(&excl_set));
+        if !top_l.is_empty() {
+            channels.push(("like_blend".into(), top_l, 2.2));
+        }
+    }
+
+    if !deck_seeds.is_empty() {
+        let s_d = sidx.score_seed_blend(&deck_seeds);
+        for i in 0..pack.n_cards {
+            rel_score[i] += s_d[i].max(0.0);
+        }
+        has_rel = true;
+        let top_d = top_indices(&s_d, Some(&vmask), 200, Some(&excl_set));
+        if !top_d.is_empty() {
+            channels.push(("deck_synergy".into(), top_d, 2.2));
+        }
+    }
+
+    let pop_w = if adj_req.no_pop_tiebreak.unwrap_or(false) {
+        0.0
+    } else {
+        DEFAULT_POP_TIEBREAK_WEIGHT
+    };
+
+    if has_structured && !struct_idxs.is_empty() {
+        let mut ordered = struct_idxs.clone();
+        if has_rel {
+            ordered.sort_by(|&a, &b| {
+                rel_score[b]
+                    .total_cmp(&rel_score[a])
+                    .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
+            });
+        } else if pop_w > 0.0 {
+            ordered = sidx.quality_tiebreak_order(pack, &ordered);
+        } else {
+            ordered.sort_by(|&a, &b| {
+                pack.cmc_x2[a]
+                    .cmp(&pack.cmc_x2[b])
+                    .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
+            });
+        }
+        if !adj_req.strict_structured.unwrap_or(false) && ordered.len() > 200 {
+            ordered.truncate(200);
+        }
+        channels.push(("structured".into(), ordered, 1.6));
+    }
+
+    let only_structured = channels.len() == 1 && channels[0].0 == "structured";
+    if pop_w > 0.0 && !channels.is_empty() && !only_structured {
+        let pre: Vec<usize> = rrf_fuse(&channels, DEFAULT_RRF_K)
+            .into_iter()
+            .take(100)
+            .map(|(i, _, _)| i)
+            .collect();
+        if !pre.is_empty() {
+            channels.push(("playability_tiebreak".into(), sidx.quality_tiebreak_order(pack, &pre), pop_w));
+        }
+    }
+
+    let fused = rrf_fuse(&channels, DEFAULT_RRF_K);
+    let group_of = |ch: &str| -> &'static str {
+        if ch == "structured" {
+            "structured"
+        } else if ch.starts_with("concept_") {
+            "concept"
+        } else if ch.starts_with("like_") {
+            "like"
+        } else if ch == "deck_synergy" {
+            "for_deck"
+        } else {
+            ""
+        }
+    };
+
+    let mut groups_used: Vec<String> = channels
+        .iter()
+        .map(|(ch, _, _)| group_of(ch))
+        .filter(|g| !g.is_empty())
+        .map(str::to_string)
+        .collect();
+    groups_used.sort();
+    groups_used.dedup();
+
+    let mut rows: Vec<CardHitOut> = fused
+        .into_iter()
+        .map(|(i, sc, ch_ranks)| {
+            let mut hit = format_hit(pack, Some(sidx), i);
+            let mut grps: Vec<String> = ch_ranks
+                .keys()
+                .map(|ch| group_of(ch))
+                .filter(|g| !g.is_empty())
+                .map(str::to_string)
+                .collect();
+            grps.sort();
+            grps.dedup();
+            hit.rrf_score = Some((sc * 100000.0).round() / 100000.0);
+            hit.channel_groups = Some(grps);
+            hit
+        })
+        .collect();
+
+    match adj_req.sort.take().as_deref().unwrap_or("rrf") {
+        "sleeper" => rows.sort_by(|a, b| {
+            let sa = if a.is_sleeper { 0u8 } else { 1 };
+            let sb = if b.is_sleeper { 0u8 } else { 1 };
+            sa.cmp(&sb)
+                .then_with(|| b.rrf_score.unwrap_or(0.0).total_cmp(&a.rrf_score.unwrap_or(0.0)))
+                .then_with(|| a.name.cmp(&b.name))
+        }),
+        "newest" => rows.sort_by(|a, b| {
+            let na = if a.is_new_release { 0u8 } else { 1 };
+            let nb = if b.is_new_release { 0u8 } else { 1 };
+            na.cmp(&nb)
+                .then_with(|| pack.released_u32[b.idx].cmp(&pack.released_u32[a.idx]))
+                .then_with(|| b.rrf_score.unwrap_or(0.0).total_cmp(&a.rrf_score.unwrap_or(0.0)))
+                .then_with(|| a.name.cmp(&b.name))
+        }),
+        "agreement" => rows.sort_by(|a, b| {
+            let ca = a.channel_groups.as_ref().map_or(0, Vec::len);
+            let cb = b.channel_groups.as_ref().map_or(0, Vec::len);
+            cb.cmp(&ca)
+                .then_with(|| b.rrf_score.unwrap_or(0.0).total_cmp(&a.rrf_score.unwrap_or(0.0)))
+                .then_with(|| a.name.cmp(&b.name))
+        }),
+        "mv" => rows.sort_by(|a, b| {
+            a.cmc
+                .total_cmp(&b.cmc)
+                .then_with(|| b.rrf_score.unwrap_or(0.0).total_cmp(&a.rrf_score.unwrap_or(0.0)))
+                .then_with(|| a.name.cmp(&b.name))
+        }),
+        _ => {}
+    }
+
+    let total = rows.len().max(struct_idxs.len());
+    let lim = adj_req.top.unwrap_or(30);
+    if lim > 0 && rows.len() > lim {
+        rows.truncate(lim);
+    }
+    Ok(SearchResponse {
+        total_matches: total,
+        shown: rows.len(),
+        channel_groups: groups_used,
+        inferred_tags,
+        top: rows,
+    })
+}
+
+pub fn run_tags(pack: &Pack, query: &str, limit: usize) -> Vec<TagSearchItem> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut hits: Vec<TagSearchItem> = Vec::new();
+    let n_tags = pack.tag_slugs.len();
+    for tid in 0..n_tags {
+        let slug = pack.tag_slugs.get(tid);
+        let desc = pack.tag_descs.get(tid);
+        if q.is_empty() || slug.contains(&q) || desc.to_ascii_lowercase().contains(&q) {
+            let cards = pack.docs_for_tag(tid as u32, true).len();
+            hits.push(TagSearchItem {
+                slug: slug.to_string(),
+                cards,
+                description: desc.to_string(),
+            });
+        }
+    }
+    hits.sort_by(|a, b| b.cards.cmp(&a.cards).then_with(|| a.slug.cmp(&b.slug)));
+    if limit > 0 && hits.len() > limit {
+        hits.truncate(limit);
+    }
+    hits
+}
+
+pub fn card_detail(pack: &Pack, idx_opt: Option<&SearchIndex>, name_or_idx: &str) -> Result<CardHitOut, String> {
+    if let Ok(i) = name_or_idx.trim().parse::<usize>() {
+        if i < pack.n_cards {
+            return Ok(format_hit(pack, idx_opt, i));
+        }
+    }
+    let i = pack
+        .lookup_card(name_or_idx)
+        .or_else(|| pack.lookup_card(base_name(name_or_idx)))
+        .ok_or_else(|| format!("Card not found: '{name_or_idx}'"))?;
+    Ok(format_hit(pack, idx_opt, i))
+}

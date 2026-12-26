@@ -8,6 +8,7 @@ from .cards import (
     canonical_cid,
     card_cmc,
     card_colors,
+    card_image_urls,
     card_is_new_release,
     card_is_sleeper,
     card_layout_label,
@@ -17,14 +18,47 @@ from .cards import (
     check_cache_freshness,
     load_oracle,
     parse_color_identity,
+    scryfall_card_url,
     validate_iso_date,
 )
+from .client import Scrylens, TriageHandle
+from .colors import COLOR_IDENTITY_ALIASES, resolve_color_identity_alias
 from .config import ENV_CACHE_DIR, CachePaths, default_cache_dir
+from .deck_sources import (
+    Deck,
+    decode_deck_fragment,
+    encode_deck_fragment,
+    fetch_remote_deck,
+    is_deck_url,
+    resolve_deck,
+)
 from .decklist import parse_decklist, parse_decklist_text, validate_commander_pairing
 from .discovery import RERANK_ONLY_CHANNELS, find_similar_cards, has_same_ability_fit, run_discovery
+from .engine import ScrylensEngine
 from .find import query_cards
 from .gaps import analyze_deck_gaps
 from .index import CardSearchIndex, rrf_fuse, tokenize_mtg
+from .models import (
+    CardHit,
+    CheckResult,
+    DeckComposition,
+    DiscoveryResult,
+    FindResult,
+    GapItem,
+    GapReport,
+    Record,
+    ScreenResult,
+    SimBreakdown,
+    SimilarResult,
+    SleeperSpotlightItem,
+    SpellbookCombo,
+    SpellbookSummary,
+    StatusResult,
+    TagCount,
+    TagMatch,
+    UpgradeGap,
+    UpgradeResult,
+)
 from .refresh import has_fastembed, has_model2vec, rebuild_embeddings, refresh_all
 from .screen import (
     canonicalize_spellbook_name,
@@ -54,9 +88,34 @@ find_cards = query_cards
 
 __all__ = [
     "__version__",
+    "Scrylens",
+    "ScrylensEngine",
+    "TriageHandle",
+    "Deck",
+    "Record",
+    "CardHit",
+    "SimBreakdown",
+    "SleeperSpotlightItem",
+    "SpellbookCombo",
+    "SpellbookSummary",
+    "DiscoveryResult",
+    "FindResult",
+    "SimilarResult",
+    "DeckComposition",
+    "TagCount",
+    "GapItem",
+    "GapReport",
+    "CheckResult",
+    "UpgradeGap",
+    "UpgradeResult",
+    "ScreenResult",
+    "TagMatch",
+    "StatusResult",
     "ENV_CACHE_DIR",
     "CachePaths",
     "default_cache_dir",
+    "COLOR_IDENTITY_ALIASES",
+    "resolve_color_identity_alias",
     "CardSearchIndex",
     "OracleTagIndex",
     "RERANK_ONLY_CHANNELS",
@@ -73,6 +132,11 @@ __all__ = [
     "fetch_edhrec_candidates",
     "query_spellbook",
     "canonicalize_spellbook_name",
+    "resolve_deck",
+    "fetch_remote_deck",
+    "is_deck_url",
+    "encode_deck_fragment",
+    "decode_deck_fragment",
     "parse_decklist",
     "parse_decklist_text",
     "validate_commander_pairing",
@@ -95,6 +159,8 @@ __all__ = [
     "card_oracle_text",
     "card_pt_loyalty",
     "card_layout_label",
+    "card_image_urls",
+    "scryfall_card_url",
     "card_is_new_release",
     "card_is_sleeper",
     "build_card_search_texts",

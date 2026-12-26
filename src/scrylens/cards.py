@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .colors import resolve_color_identity_alias
 from .config import CachePaths
 
 EXCLUDED_LAYOUTS: frozenset[str] = frozenset({
@@ -30,15 +31,16 @@ _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def parse_color_identity(ci: str) -> set[str]:
-    """Validate and parse a color identity string (e.g. `WUB`, `BG`, `C`) into a color set."""
-    cleaned = ci.strip().upper()
+    """Validate and parse a color identity string or alias (e.g. `WUB`, `esper`, `sultai`, `C`) into a color set."""
+    resolved = resolve_color_identity_alias(ci)
+    cleaned = resolved.strip().upper()
     if not cleaned:
-        raise ValueError("Color identity cannot be empty; use letters from W, U, B, R, G, or C.")
+        raise ValueError("Color identity cannot be empty; use W/U/B/R/G/C or a color name like 'esper', 'sultai', or 'colorless'.")
     bad = sorted(set(cleaned) - _VALID_CI_CHARS)
     if bad:
         raise ValueError(
             f"Invalid color identity {ci!r} (unexpected character(s): {', '.join(bad)}). "
-            "Use letters from W, U, B, R, G, or C (e.g. WUB, BG, C)."
+            "Use letters from W, U, B, R, G, or C, or an MTG color name like 'esper', 'dimir', 'sultai', or 'colorless'."
         )
     return set(cleaned) - {"C"}
 
@@ -187,6 +189,44 @@ def card_layout_label(card: dict[str, Any]) -> str:
     """Return non-normal Scryfall layout label (e.g. `modal_dfc`, `transform`, `adventure`) or empty string."""
     lay = str(card.get("layout") or "normal").strip()
     return "" if lay in ("", "normal") else lay
+
+
+def card_image_urls(card: dict[str, Any], *, size: str = "normal") -> tuple[str | None, str | None]:
+    """Return `(front_image_url, back_image_url)` from Scryfall UUID or explicit `image_uris`."""
+    uris = card.get("image_uris")
+    if isinstance(uris, dict) and uris.get(size):
+        return str(uris[size]), None
+    faces = card.get("card_faces") or []
+    face_urls = [
+        str(f["image_uris"][size])
+        for f in faces
+        if isinstance(f, dict) and isinstance(f.get("image_uris"), dict) and f["image_uris"].get(size)
+    ]
+    if face_urls:
+        return face_urls[0], (face_urls[1] if len(face_urls) >= 2 else None)
+    cid = str(card.get("id") or "").strip().lower()
+    if len(cid) >= 32 and "-" in cid:
+        front = f"https://cards.scryfall.io/{size}/front/{cid[0]}/{cid[1]}/{cid}.jpg"
+        lay = str(card.get("layout") or "")
+        back = (
+            f"https://cards.scryfall.io/{size}/back/{cid[0]}/{cid[1]}/{cid}.jpg"
+            if lay in ("transform", "modal_dfc")
+            else None
+        )
+        return front, back
+    return None, None
+
+
+def scryfall_card_url(card: dict[str, Any]) -> str:
+    """Return a stable clickable Scryfall web URL for a card."""
+    cid = str(card.get("id") or "").strip()
+    if cid:
+        return f"https://scryfall.com/card/{cid}"
+    oid = str(card.get("oracle_id") or "").strip()
+    if oid:
+        return f"https://scryfall.com/search?q=oracleid%3A{oid}"
+    name = str(card.get("name") or "").strip()
+    return f"https://scryfall.com/search?q=%21%22{name}%22"
 
 
 def card_text_hash(card: dict[str, Any]) -> str:

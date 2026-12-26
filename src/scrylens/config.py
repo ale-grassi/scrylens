@@ -50,6 +50,10 @@ class CachePaths:
         return self.root / "search_cards_slim.json"
 
     @property
+    def nonlegal_slim_json(self) -> Path:
+        return self.root / "search_nonlegal_slim.json"
+
+    @property
     def index_meta_json(self) -> Path:
         return self.root / "search_index_meta.json"
 
@@ -108,6 +112,10 @@ class CachePaths:
     @property
     def edhrec_dir(self) -> Path:
         return self.root / "edhrec"
+
+    @property
+    def decks_dir(self) -> Path:
+        return self.root / "decks"
 
 
 def atomic_write_bytes(dest: Path, data: bytes) -> None:

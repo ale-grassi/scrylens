@@ -59,9 +59,13 @@ def test_normalize_self_name_legendary_vs_nonlegendary():
 
 def test_validation_helpers():
     assert parse_color_identity("wub") == {"W", "U", "B"}
+    assert parse_color_identity("esper") == {"W", "U", "B"}
+    assert parse_color_identity("sultai") == {"U", "B", "G"}
+    assert parse_color_identity("five-color") == {"W", "U", "B", "R", "G"}
+    assert parse_color_identity("colorless") == set()
     assert parse_color_identity("C") == set()
     with pytest.raises(ValueError, match="Invalid color identity"):
-        parse_color_identity("esper")
+        parse_color_identity("notacolor")
     assert validate_iso_date("2025-01-01") == "2025-01-01"
     with pytest.raises(ValueError, match="Invalid date"):
         validate_iso_date("01/01/2025")

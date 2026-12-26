@@ -14,7 +14,9 @@ from .cards import (
     card_oracle_text,
     load_oracle,
 )
-from .decklist import parse_decklist, validate_commander_pairing
+from .deck_sources import Deck, resolve_deck
+from .decklist import validate_commander_pairing
+from .find import matches_trigger_subject
 from .tags import OracleTagIndex, load_oracle_tags
 
 OWN_DRAW_TRIGGER_RE = re.compile(r"\bwhenever\s+you\s+draw\b", re.IGNORECASE)
@@ -73,12 +75,68 @@ def _is_effective_sorcery_four_drop(card: dict[str, Any]) -> bool:
     return not COST_REDUCER_OR_ALT_RE.search(card_oracle_text(card))
 
 
+# Bitmask constants shared with `web/pack_builder.py` and the Rust WASM engine
+ROLE_BIT_OWN_DRAW_DAMAGE = 1 << 0
+ROLE_BIT_OWN_DRAW_BOARD = 1 << 1
+ROLE_BIT_OPP_DRAW_TRIGGER = 1 << 2
+ROLE_BIT_PHASING = 1 << 3
+ROLE_BIT_STACK_COUNTER = 1 << 4
+ROLE_BIT_SELF_LIFE_LOSS = 1 << 5
+ROLE_BIT_EFF_FOUR_DROP = 1 << 6
+ROLE_BIT_RELENTLESS = 1 << 7
+
+TRIG_BIT_YOU = 1 << 0
+TRIG_BIT_OPPONENT = 1 << 1
+TRIG_BIT_ANY = 1 << 2
+
+
+def card_role_bitmask(card: dict[str, Any]) -> int:
+    """Precompute regex-based role & legality flags for a card (shared with WASM pack builder)."""
+    ot = card_oracle_text(card)
+    lines = [ln.strip() for ln in ot.splitlines() if ln.strip()]
+    bits = 0
+    if any(OWN_DRAW_TRIGGER_RE.search(ln) and DAMAGE_OR_DRAIN_RE.search(ln) for ln in lines):
+        bits |= ROLE_BIT_OWN_DRAW_DAMAGE
+    if any(OWN_DRAW_TRIGGER_RE.search(ln) and BOARD_OR_TOKEN_RE.search(ln) for ln in lines) or (
+        any(OWN_DRAW_TRIGGER_RE.search(ln) and COUNTER_ON_DRAW_RE.search(ln) for ln in lines)
+        and CREATURE_TOKEN_ANYWHERE_RE.search(ot)
+    ):
+        bits |= ROLE_BIT_OWN_DRAW_BOARD
+    if any(OPP_DRAW_TRIGGER_RE.search(ln) for ln in lines):
+        bits |= ROLE_BIT_OPP_DRAW_TRIGGER
+    if PHASING_RE.search(ot):
+        bits |= ROLE_BIT_PHASING
+    if COUNTER_RE.search(ot):
+        bits |= ROLE_BIT_STACK_COUNTER
+    if SELF_LIFE_LOSS_RE.search(ot):
+        bits |= ROLE_BIT_SELF_LIFE_LOSS
+    if _is_effective_sorcery_four_drop(card):
+        bits |= ROLE_BIT_EFF_FOUR_DROP
+    if _is_basic_or_relentless(card):
+        bits |= ROLE_BIT_RELENTLESS
+    return bits
+
+
+def card_trigger_bitmask(card: dict[str, Any]) -> int:
+    """Precompute trigger-subject flags (`you` / `opponent` / `any`) for a card."""
+    ot = card_oracle_text(card)
+    bits = 0
+    if matches_trigger_subject(ot, "you"):
+        bits |= TRIG_BIT_YOU
+    if matches_trigger_subject(ot, "opponent"):
+        bits |= TRIG_BIT_OPPONENT
+    if matches_trigger_subject(ot, "any"):
+        bits |= TRIG_BIT_ANY
+    return bits
+
+
 def analyze_deck_gaps(
-    deck_path: Path | str,
+    deck_path: Deck | Path | str,
     *,
     cache_dir: Path | str | None = None,
     by_name: dict[str, dict[str, Any]] | None = None,
     tag_idx: OracleTagIndex | None = None,
+    refresh_deck: bool = False,
 ) -> dict[str, Any]:
     """Analyze composition, legality, roles, functional tags, and upgrade gaps for any Commander decklist."""
     if by_name is None:
@@ -87,7 +145,8 @@ def analyze_deck_gaps(
         tag_idx = load_oracle_tags(cache_dir=cache_dir)
 
     by_name_lower = {k.lower(): v for k, v in by_name.items()}
-    cmdrs, main_pairs = parse_decklist(deck_path)
+    deck = resolve_deck(deck_path, cache_dir=cache_dir, refresh=refresh_deck)
+    cmdrs, main_pairs = deck.commanders, deck.mainboard
     missing: list[str] = []
 
     def _resolve_card(name: str) -> dict[str, Any] | None:
@@ -248,7 +307,9 @@ def analyze_deck_gaps(
         if _has_tag(tag_idx, oid, "life-payment") or SELF_LIFE_LOSS_RE.search(ot):
             roles["self_life_loss"].append(nm)
 
-    deck_arg = shlex.quote(str(deck_path))
+    is_virtual_deck = deck.source in ("<stdin>", "<text>")
+    deck_arg = "" if is_virtual_deck else shlex.quote(deck.source)
+    excl_suffix = "" if is_virtual_deck else f" --exclude-deck {deck_arg}"
     gaps: list[dict[str, Any]] = []
 
     if len(roles["draw_engine"]) >= 10 and (
@@ -262,9 +323,18 @@ def analyze_deck_gaps(
                 f"but thin own-draw payoffs ({len(roles['draw_matters'])} draw-matters, {len(roles['second_draw_matters'])} second-draw-matters, "
                 f"{len(roles['own_draw_damage'])} own-draw damage, {len(roles['own_draw_board'])} own-draw board makers)."
             ),
+            "query": {
+                "mode": "discover",
+                "tags_all": ["draw-matters"],
+                "any_tag_groups": [["opponent-loses-life", "repeatable-creature-tokens"]],
+                "card_types": ["permanent"],
+                "mv_max": 4,
+                "ci": ci_str,
+                "no_gc": True,
+            },
             "suggested_command": (
                 f"scrylens discover --tag draw-matters --any-tag opponent-loses-life repeatable-creature-tokens "
-                f"--type permanent --mv-max 4 --ci {ci_str} --no-gc --exclude-deck {deck_arg}"
+                f"--type permanent --mv-max 4 --ci {ci_str} --no-gc{excl_suffix}"
             ),
         })
 
@@ -273,9 +343,18 @@ def analyze_deck_gaps(
             "id": "draw_engine_with_damage",
             "severity": "medium",
             "summary": "Consider dual-purpose draw engines that also deal damage/drain or build board presence standalone.",
+            "query": {
+                "mode": "find",
+                "tags_all": ["draw-engine"],
+                "any_tag_groups": [["opponent-loses-life", "repeatable-creature-tokens"]],
+                "card_types": ["permanent"],
+                "mv_max": 4,
+                "ci": ci_str,
+                "no_gc": True,
+            },
             "suggested_command": (
                 f"scrylens find --tag draw-engine --any-tag opponent-loses-life repeatable-creature-tokens "
-                f"--type permanent --mv-max 4 --ci {ci_str} --no-gc --exclude-deck {deck_arg}"
+                f"--type permanent --mv-max 4 --ci {ci_str} --no-gc{excl_suffix}"
             ),
         })
 
@@ -284,9 +363,17 @@ def analyze_deck_gaps(
             "id": "token_payoffs",
             "severity": "medium",
             "summary": f"High token generation ({len(roles['token_producer'])}) with relatively few token payoffs ({len(roles['token_payoff'])}).",
+            "query": {
+                "mode": "find",
+                "any_tag_groups": [["tokenfall", "synergy-token"], ["opponent-loses-life", "draw-engine"]],
+                "card_types": ["permanent"],
+                "mv_max": 4,
+                "ci": ci_str,
+                "no_gc": True,
+            },
             "suggested_command": (
                 f"scrylens find --any-tag tokenfall synergy-token --any-tag opponent-loses-life draw-engine "
-                f"--type permanent --mv-max 4 --ci {ci_str} --no-gc --exclude-deck {deck_arg}"
+                f"--type permanent --mv-max 4 --ci {ci_str} --no-gc{excl_suffix}"
             ),
         })
 
@@ -295,8 +382,15 @@ def analyze_deck_gaps(
             "id": "board_wipes",
             "severity": "medium",
             "summary": f"Only {len(roles['board_wipe'])} board wipes; consider asymmetric or modal wipes.",
+            "query": {
+                "mode": "find",
+                "tags_all": ["sweeper"],
+                "mv_max": 5,
+                "ci": ci_str,
+                "no_gc": True,
+            },
             "suggested_command": (
-                f"scrylens find --tag sweeper --mv-max 5 --ci {ci_str} --no-gc --exclude-deck {deck_arg}"
+                f"scrylens find --tag sweeper --mv-max 5 --ci {ci_str} --no-gc{excl_suffix}"
             ),
         })
 
@@ -305,8 +399,15 @@ def analyze_deck_gaps(
             "id": "graveyard_hate",
             "severity": "low",
             "summary": f"Only {len(roles['graveyard_hate'])} graveyard-hate pieces.",
+            "query": {
+                "mode": "find",
+                "any_tag_groups": [["hate-graveyard", "sweeper-graveyard"]],
+                "mv_max": 3,
+                "ci": ci_str,
+                "no_gc": True,
+            },
             "suggested_command": (
-                f"scrylens find --any-tag hate-graveyard sweeper-graveyard --mv-max 3 --ci {ci_str} --no-gc --exclude-deck {deck_arg}"
+                f"scrylens find --any-tag hate-graveyard sweeper-graveyard --mv-max 3 --ci {ci_str} --no-gc{excl_suffix}"
             ),
         })
 
@@ -318,8 +419,16 @@ def analyze_deck_gaps(
                 f"Heavy 4-MV cluster ({mv_buckets['4']} mainboard 4-drops; {effective_four_drops} effective sorcery-speed 4-drops, "
                 f"plus {sum(1 for c in cmdr_cards if card_cmc(c) == 4)} 4-MV commander(s)). Prefer MV <= 3 upgrades."
             ),
+            "query": {
+                "mode": "discover",
+                "for_deck": True,
+                "mv_max": 3,
+                "ci": ci_str,
+                "no_gc": True,
+            },
             "suggested_command": (
-                f"scrylens discover --for-deck {deck_arg} --mv-max 3 --no-gc"
+                f"scrylens discover --mv-max 3 --ci {ci_str} --no-gc"
+                + ("" if is_virtual_deck else f" --for-deck {deck_arg}")
             ),
         })
 
@@ -328,8 +437,16 @@ def analyze_deck_gaps(
             "id": "ramp",
             "severity": "medium",
             "summary": f"Only {len(roles['ramp'])} ramp pieces detected (typical Commander baseline is 8-12).",
+            "query": {
+                "mode": "find",
+                "tags_all": ["ramp"],
+                "mv_max": 3,
+                "ci": ci_str,
+                "no_gc": True,
+                "exclude_lands": True,
+            },
             "suggested_command": (
-                f"scrylens find --tag ramp --mv-max 3 --ci {ci_str} --no-gc --exclude-lands --exclude-deck {deck_arg}"
+                f"scrylens find --tag ramp --mv-max 3 --ci {ci_str} --no-gc --exclude-lands{excl_suffix}"
             ),
         })
 
@@ -338,8 +455,15 @@ def analyze_deck_gaps(
             "id": "spot_removal",
             "severity": "medium",
             "summary": f"Only {len(roles['spot_removal'])} spot-removal spells detected (typical Commander baseline is 6-10).",
+            "query": {
+                "mode": "find",
+                "tags_all": ["spot-removal"],
+                "mv_max": 3,
+                "ci": ci_str,
+                "no_gc": True,
+            },
             "suggested_command": (
-                f"scrylens find --tag spot-removal --mv-max 3 --ci {ci_str} --no-gc --exclude-deck {deck_arg}"
+                f"scrylens find --tag spot-removal --mv-max 3 --ci {ci_str} --no-gc{excl_suffix}"
             ),
         })
 
@@ -348,8 +472,15 @@ def analyze_deck_gaps(
             "id": "stack_counters",
             "severity": "low",
             "summary": f"Blue deck with only {len(roles['stack_counters'])} stack counterspell(s).",
+            "query": {
+                "mode": "find",
+                "tags_all": ["counterspell"],
+                "mv_max": 3,
+                "ci": ci_str,
+                "no_gc": True,
+            },
             "suggested_command": (
-                f"scrylens find --tag counterspell --mv-max 3 --ci {ci_str} --no-gc --exclude-deck {deck_arg}"
+                f"scrylens find --tag counterspell --mv-max 3 --ci {ci_str} --no-gc{excl_suffix}"
             ),
         })
 
@@ -358,8 +489,16 @@ def analyze_deck_gaps(
             "id": "lifegain_offset",
             "severity": "low",
             "summary": f"High self-life-loss density ({len(roles['self_life_loss'])}) with only {len(roles['lifegain'])} lifegain/drain offset(s).",
+            "query": {
+                "mode": "find",
+                "any_tag_groups": [["repeatable-lifegain", "drain-life"]],
+                "card_types": ["permanent"],
+                "mv_max": 4,
+                "ci": ci_str,
+                "no_gc": True,
+            },
             "suggested_command": (
-                f"scrylens find --any-tag repeatable-lifegain drain-life --type permanent --mv-max 4 --ci {ci_str} --no-gc --exclude-deck {deck_arg}"
+                f"scrylens find --any-tag repeatable-lifegain drain-life --type permanent --mv-max 4 --ci {ci_str} --no-gc{excl_suffix}"
             ),
         })
 
@@ -368,11 +507,13 @@ def analyze_deck_gaps(
             "id": "game_changers_over_cap",
             "severity": "high",
             "summary": f"Deck has {len(gcs)} Game Changers ({', '.join(gcs)}), exceeding Bracket 3's max of 3.",
+            "query": None,
             "suggested_command": None,
         })
 
     return {
-        "deck": str(deck_path),
+        "deck": deck.source,
+        "title": deck.title,
         "commanders": cmdrs,
         "color_identity": ci_str,
         "missing_from_oracle": missing,

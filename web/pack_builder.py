@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""Build the compact `SLPK` v1 binary data pack + static GitHub Pages bundle for scrylens WASM."""
+from __future__ import annotations
+
+import argparse
+import datetime
+import gzip
+import hashlib
+import json
+import shutil
+import struct
+import uuid
+from pathlib import Path
+from typing import Any
+
+from scrylens.cards import (
+    EXCLUDED_LAYOUTS,
+    card_cmc,
+    card_colors,
+    card_is_new_release,
+    card_is_sleeper,
+    card_layout_label,
+    card_mana_cost,
+    card_oracle_text,
+    card_pt_loyalty,
+    filter_commander_paper_cards,
+)
+from scrylens.config import CachePaths
+from scrylens.decklist import _can_be_single_commander, _is_the_doctor, _partner_profile
+from scrylens.find import front_stat
+from scrylens.gaps import card_role_bitmask, card_trigger_bitmask
+from scrylens.tags import load_oracle_tags
+
+PACK_MAGIC = b"SLPK"
+PACK_VERSION = 1
+
+SECTION_META = 1
+SECTION_FIXED = 2
+SECTION_STRINGS = 3
+SECTION_TAGS = 4
+SECTION_NONLEGAL = 5
+
+_CI_BITS = {"W": 1, "U": 2, "B": 4, "R": 8, "G": 16}
+
+
+def _encode_varint(n: int, out: bytearray) -> None:
+    while n >= 0x80:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    out.append(n)
+
+
+def _pack_string_column(values: list[str]) -> bytes:
+    """Pack strings as `[u32 n][u32 total_bytes][u32 offsets[n+1]][utf8_bytes]`."""
+    buf = bytearray()
+    offsets = [0]
+    for s in values:
+        b = s.encode("utf-8")
+        buf.extend(b)
+        offsets.append(len(buf))
+    header = struct.pack(f"<II{len(offsets)}I", len(values), len(buf), *offsets)
+    return header + bytes(buf)
+
+
+def _uuid_bytes(raw_id: str) -> bytes:
+    try:
+        return uuid.UUID(str(raw_id)).bytes
+    except Exception:
+        return b"\x00" * 16
+
+
+def _date_to_u32(rel: str) -> int:
+    digits = "".join(ch for ch in str(rel or "")[:10] if ch.isdigit())
+    if len(digits) == 8:
+        return int(digits)
+    return 0
+
+
+def _stat_x2(val: float | None) -> int:
+    if val is None:
+        return -32768
+    scaled = int(round(val * 2.0))
+    return max(-32767, min(32767, scaled))
+
+
+def build_pack_bytes(
+    *,
+    cache_dir: Path | str | None = None,
+    oracle_path: Path | None = None,
+    tags_path: Path | None = None,
+) -> tuple[bytes, dict[str, Any]]:
+    """Build uncompressed `SLPK` v1 bytes + metadata dict from local Scryfall caches."""
+    paths = CachePaths.from_dir(cache_dir)
+    op = Path(oracle_path) if oracle_path is not None else paths.oracle_json
+    tp = Path(tags_path) if tags_path is not None else paths.oracle_tags_json
+    if not op.exists():
+        raise FileNotFoundError(f"Missing oracle cache at {op}. Run: scrylens refresh")
+
+    raw_cards = json.loads(op.read_text(encoding="utf-8"))
+    cards = filter_commander_paper_cards(raw_cards)
+    n_cards = len(cards)
+
+    # Collect non-Commander-legal paper card names + CI bits so WASM `gaps` flags banned cards & commander CI accurately
+    legal_names_low = {c["name"].lower() for c in cards}
+    nonlegal_entries: list[list[Any]] = []
+    seen_nl: set[str] = set()
+    for c in raw_cards:
+        if not isinstance(c, dict) or not c.get("name"):
+            continue
+        if c.get("layout") in EXCLUDED_LAYOUTS:
+            continue
+        tl_low = (c.get("type_line") or "").lower()
+        if tl_low.startswith("token ") or tl_low in ("emblem", "card"):
+            continue
+        if c.get("legalities", {}).get("commander") == "legal":
+            continue
+        nm = str(c["name"])
+        if nm.lower() not in legal_names_low and nm.lower() not in seen_nl:
+            seen_nl.add(nm.lower())
+            cb = 0
+            for col in c.get("color_identity") or []:
+                cb |= _CI_BITS.get(col, 0)
+            nonlegal_entries.append([nm, cb])
+    nonlegal_entries.sort(key=lambda pair: pair[0])
+
+    tag_idx = load_oracle_tags(tp) if tp.exists() else None
+    oid_to_idxs: dict[str, list[int]] = {}
+    for i, c in enumerate(cards):
+        oid_to_idxs.setdefault(c.get("oracle_id") or c["name"], []).append(i)
+
+    # 1. Fixed columnar arrays
+    uuids = bytearray()
+    cmc_x2: list[int] = []
+    edhrec_ranks: list[int] = []
+    released_u32: list[int] = []
+    ci_bits_arr = bytearray()
+    color_bits_arr = bytearray()
+    flags_arr = bytearray()
+    role_bits_arr = bytearray()
+    trig_bits_arr = bytearray()
+    pow_x2: list[int] = []
+    tou_x2: list[int] = []
+
+    names: list[str] = []
+    mana_costs: list[str] = []
+    type_lines: list[str] = []
+    stats_col: list[str] = []
+    layout_labels: list[str] = []
+    sets_col: list[str] = []
+    keywords_col: list[str] = []
+    oracles: list[str] = []
+    gc_count = 0
+
+    for c in cards:
+        uuids.extend(_uuid_bytes(c.get("id") or ""))
+        cmc_x2.append(max(0, min(65535, int(round(card_cmc(c) * 2.0)))))
+        rk = c.get("edhrec_rank")
+        edhrec_ranks.append(int(rk) if rk is not None and int(rk) > 0 else 0)
+        released_u32.append(_date_to_u32(c.get("released_at") or ""))
+
+        cb = 0
+        for col in c.get("color_identity") or []:
+            cb |= _CI_BITS.get(col, 0)
+        ci_bits_arr.append(cb)
+
+        hb = 0
+        for col in card_colors(c):
+            hb |= _CI_BITS.get(col, 0)
+        color_bits_arr.append(hb)
+
+        tl_full = str(c.get("type_line") or "")
+        tl_front = tl_full.split(" // ")[0]
+        lay = str(c.get("layout") or "normal")
+        is_gc = bool(c.get("game_changer", False))
+        if is_gc:
+            gc_count += 1
+        is_mdfc_land = lay == "modal_dfc" and " // " in tl_full and "Land" in tl_full.split(" // ", 1)[1]
+        fl = 0
+        if is_gc:
+            fl |= 1 << 0
+        if card_is_new_release(c):
+            fl |= 1 << 1
+        if card_is_sleeper(c):
+            fl |= 1 << 2
+        if bool(c.get("reprint", False)):
+            fl |= 1 << 3
+        if lay in ("transform", "modal_dfc"):
+            fl |= 1 << 4
+        if is_mdfc_land:
+            fl |= 1 << 5
+        if "Land" in tl_front:
+            fl |= 1 << 6
+        if _can_be_single_commander(c):
+            fl |= 1 << 7
+        flags_arr.append(fl)
+
+        role_bits_arr.append(card_role_bitmask(c))
+
+        tbits = card_trigger_bitmask(c)
+        prof = _partner_profile(c)
+        if _is_the_doctor(c):
+            tbits |= 1 << 3
+        if prof["generic"]:
+            tbits |= 1 << 4
+        if prof["choose_background"]:
+            tbits |= 1 << 5
+        if prof["doctors_companion"]:
+            tbits |= 1 << 6
+        if "Legendary" in tl_front and "Background" in tl_front:
+            tbits |= 1 << 7
+        trig_bits_arr.append(tbits)
+
+        pow_x2.append(_stat_x2(front_stat(c, "power")))
+        tou_x2.append(_stat_x2(front_stat(c, "toughness")))
+
+        names.append(str(c["name"]))
+        mana_costs.append(card_mana_cost(c))
+        type_lines.append(tl_full)
+        stats_col.append(card_pt_loyalty(c))
+        layout_labels.append(card_layout_label(c))
+        sets_col.append(str(c.get("set") or ""))
+        keywords_col.append(" ".join(str(k) for k in (c.get("keywords") or [])))
+        oracles.append(card_oracle_text(c))
+
+    fixed_sec = (
+        bytes(uuids)
+        + struct.pack(f"<{n_cards}H", *cmc_x2)
+        + struct.pack(f"<{n_cards}I", *edhrec_ranks)
+        + struct.pack(f"<{n_cards}I", *released_u32)
+        + bytes(ci_bits_arr)
+        + bytes(color_bits_arr)
+        + bytes(flags_arr)
+        + bytes(role_bits_arr)
+        + bytes(trig_bits_arr)
+        + struct.pack(f"<{n_cards}h", *pow_x2)
+        + struct.pack(f"<{n_cards}h", *tou_x2)
+    )
+
+    # 2. String columns
+    strings_sec = b"".join([
+        _pack_string_column(names),
+        _pack_string_column(mana_costs),
+        _pack_string_column(type_lines),
+        _pack_string_column(stats_col),
+        _pack_string_column(layout_labels),
+        _pack_string_column(sets_col),
+        _pack_string_column(keywords_col),
+        _pack_string_column(oracles),
+    ])
+
+    # 3. Functional tags + DAG parent edges + delta-varint postings
+    if tag_idx is not None:
+        bad_slugs = tag_idx.non_functional_slugs()
+        func_slugs = sorted(s for s in tag_idx.by_slug if s not in bad_slugs)
+        slug_to_tid = {s: i for i, s in enumerate(func_slugs)}
+        descs = [str((tag_idx.by_slug[s] or {}).get("description") or "") for s in func_slugs]
+
+        edges: list[int] = []
+        for child_slug, cid in slug_to_tid.items():
+            rec = tag_idx.by_slug[child_slug]
+            for pid_raw in rec.get("parent_ids") or []:
+                par = tag_idx.by_id.get(pid_raw)
+                if not par:
+                    continue
+                pslug = (par.get("slug") or par.get("label") or "").strip().lower()
+                if pslug in slug_to_tid and slug_to_tid[pslug] != cid:
+                    edges.extend((cid, slug_to_tid[pslug]))
+
+        postings_buf = bytearray()
+        for slug in func_slugs:
+            doc_idxs: set[int] = set()
+            for oid in tag_idx.direct_oids_by_slug.get(slug, set()):
+                for di in oid_to_idxs.get(oid, ()):
+                    doc_idxs.add(di)
+            sorted_docs = sorted(doc_idxs)
+            _encode_varint(len(sorted_docs), postings_buf)
+            prev = 0
+            for d in sorted_docs:
+                _encode_varint(d - prev, postings_buf)
+                prev = d
+
+        aliases_map: dict[str, int] = {}
+        for al, sl in tag_idx.alias_to_slug.items():
+            if sl in slug_to_tid and al != sl:
+                aliases_map[al] = slug_to_tid[sl]
+        aliases_bytes = json.dumps(aliases_map, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+        tags_sec = (
+            struct.pack("<I", len(func_slugs))
+            + _pack_string_column(func_slugs)
+            + _pack_string_column(descs)
+            + struct.pack(f"<I{len(edges)}I", len(edges) // 2, *edges)
+            + struct.pack("<I", len(postings_buf))
+            + bytes(postings_buf)
+            + struct.pack("<I", len(aliases_bytes))
+            + aliases_bytes
+        )
+        n_tags = len(func_slugs)
+    else:
+        tags_sec = struct.pack("<IIII", 0, 0, 0, 0)
+        n_tags = 0
+
+    oracle_updated_at = None
+    if paths.manifest_json.exists():
+        try:
+            m = json.loads(paths.manifest_json.read_text(encoding="utf-8"))
+            oracle_updated_at = m.get("oracle_cards_updated_at") or m.get("refreshed_at")
+        except Exception:
+            pass
+
+    meta = {
+        "format": "SLPK",
+        "version": PACK_VERSION,
+        "built_at": datetime.datetime.now(datetime.UTC).isoformat(),
+        "oracle_updated_at": oracle_updated_at,
+        "n_cards": n_cards,
+        "n_tags": n_tags,
+        "n_game_changers": gc_count,
+        "n_nonlegal": len(nonlegal_entries),
+    }
+    meta_sec = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    nonlegal_sec = json.dumps(nonlegal_entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    sections = [
+        (SECTION_META, meta_sec),
+        (SECTION_FIXED, fixed_sec),
+        (SECTION_STRINGS, strings_sec),
+        (SECTION_TAGS, tags_sec),
+        (SECTION_NONLEGAL, nonlegal_sec),
+    ]
+
+    # Assemble 8-byte-aligned SLPK file
+    header_size = 16 + len(sections) * 16
+    offset = (header_size + 7) & ~7
+    table = bytearray()
+    body = bytearray()
+    if offset > header_size:
+        body.extend(b"\x00" * (offset - header_size))
+    for sid, sbytes in sections:
+        table.extend(struct.pack("<IIII", sid, offset, len(sbytes), 0))
+        body.extend(sbytes)
+        offset += len(sbytes)
+        pad = (-offset) & 7
+        if pad:
+            body.extend(b"\x00" * pad)
+            offset += pad
+
+    header = struct.pack("<4sIII", PACK_MAGIC, PACK_VERSION, n_cards, len(sections))
+    return header + bytes(table) + bytes(body), meta
+
+
+def build_site_bundle(
+    out_dir: Path | str,
+    *,
+    cache_dir: Path | str | None = None,
+    wasm_path: Path | str | None = None,
+    web_src_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Build gzipped content-addressed `pack-<sha12>.bin.gz`, `manifest.json`, and copy static web + WASM assets."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    raw_pack, meta = build_pack_bytes(cache_dir=cache_dir)
+    gz_pack = gzip.compress(raw_pack, compresslevel=9, mtime=0)
+    sha12 = hashlib.sha256(gz_pack).hexdigest()[:12]
+    pack_filename = f"pack-{sha12}.bin.gz"
+
+    # Remove old packs in out_dir before writing new content-addressed pack
+    for old in out.glob("pack-*.bin.gz"):
+        old.unlink()
+    (out / pack_filename).write_bytes(gz_pack)
+
+    # Copy static web assets if present
+    src_web = Path(web_src_dir) if web_src_dir is not None else Path(__file__).resolve().parent
+    for fname in ("index.html", "style.css", "app.js", "worker.js"):
+        src_f = src_web / fname
+        if src_f.exists():
+            shutil.copy2(src_f, out / fname)
+
+    # Copy compiled WASM binary if provided or discoverable
+    wasm_file: Path | None = None
+    if wasm_path is not None:
+        wasm_file = Path(wasm_path)
+    else:
+        default_wasm = src_web.parent / "wasm" / "target" / "wasm32-unknown-unknown" / "release" / "scrylens_wasm.wasm"
+        if default_wasm.exists():
+            wasm_file = default_wasm
+
+    wasm_filename: str | None = None
+    wasm_bytes_len = 0
+    if wasm_file and wasm_file.exists():
+        wbytes = wasm_file.read_bytes()
+        wsha = hashlib.sha256(wbytes).hexdigest()[:10]
+        wasm_filename = f"scrylens-{wsha}.wasm"
+        for old_w in out.glob("scrylens-*.wasm"):
+            old_w.unlink()
+        (out / wasm_filename).write_bytes(wbytes)
+        wasm_bytes_len = len(wbytes)
+
+    manifest = {
+        **meta,
+        "pack_file": pack_filename,
+        "pack_raw_bytes": len(raw_pack),
+        "pack_gzip_bytes": len(gz_pack),
+        "pack_sha256_12": sha12,
+        "wasm_file": wasm_filename,
+        "wasm_bytes": wasm_bytes_len,
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return manifest
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Build scrylens static WASM data pack and web bundle.")
+    ap.add_argument("--out", type=Path, default=Path("web/dist"), help="Output directory (default: web/dist).")
+    ap.add_argument("--cache-dir", default=None, help="Scryfall cache directory override.")
+    ap.add_argument("--wasm", type=Path, default=None, help="Path to compiled scrylens_wasm.wasm.")
+    args = ap.parse_args()
+
+    manifest = build_site_bundle(args.out, cache_dir=args.cache_dir, wasm_path=args.wasm)
+    print(
+        f"Built {manifest['pack_file']}: {manifest['n_cards']:,} cards, {manifest['n_tags']:,} tags | "
+        f"raw={manifest['pack_raw_bytes'] / 1e6:.2f} MB, gzip={manifest['pack_gzip_bytes'] / 1e6:.2f} MB | "
+        f"wasm={manifest['wasm_file']} ({manifest['wasm_bytes'] / 1e3:.1f} KB)"
+    )
+
+
+if __name__ == "__main__":
+    main()

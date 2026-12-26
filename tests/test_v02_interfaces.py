@@ -1,0 +1,678 @@
+"""Comprehensive offline tests for scrylens v0.2.0 interfaces: Engine, Models, SDK, Deck URLs, Render, CLI, MCP, and SLPK Pack."""
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import subprocess
+import sys
+import urllib.error
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from scrylens import (
+    CardHit,
+    CheckResult,
+    DiscoveryResult,
+    FindResult,
+    GapReport,
+    Record,
+    ScreenResult,
+    Scrylens,
+    ScrylensEngine,
+    SimilarResult,
+    StatusResult,
+    TagMatch,
+    UpgradeResult,
+    decode_deck_fragment,
+    encode_deck_fragment,
+    is_deck_url,
+    resolve_color_identity_alias,
+    resolve_deck,
+)
+from scrylens import deck_sources as ds_mod
+from scrylens import mcp_server as mcp_mod
+from scrylens import render as render_mod
+from scrylens.cli import main
+
+
+# ------------------------------------------------------------------ Color identity aliases
+def test_color_identity_aliases():
+    assert resolve_color_identity_alias("esper") == "WUB"
+    assert resolve_color_identity_alias("Dimir") == "UB"
+    assert resolve_color_identity_alias("sultai") == "UBG"
+    assert resolve_color_identity_alias("five-color") == "WUBRG"
+    assert resolve_color_identity_alias("5c") == "WUBRG"
+    assert resolve_color_identity_alias("colorless") == "C"
+    assert resolve_color_identity_alias("wub") == "wub"
+
+
+# ------------------------------------------------------------------ Record models & key-drift check
+def test_record_model_semantics_and_collision_guard():
+    class Sample(Record):
+        name: str
+        score: float | None
+
+    rec = Sample.from_dict({"name": "Sol Ring"})
+    assert rec.name == "Sol Ring"
+    assert rec["name"] == "Sol Ring"
+    assert rec.score is None
+    rec.score = 0.75
+    assert rec["score"] == 0.75
+    assert json.loads(json.dumps(rec)) == {"name": "Sol Ring", "score": 0.75}
+    assert copy.deepcopy(rec) == rec
+
+    with pytest.raises(AttributeError):
+        _ = rec.not_a_field
+
+    with pytest.raises(TypeError, match="collides"):
+        class BadRecord(Record):
+            items: list[str]
+
+
+def test_model_key_drift_against_all_client_outputs(sample_cache: Path, sample_deck: Path):
+    """Every key emitted by Scrylens methods must be declared on its Record model (zero schema drift)."""
+    client = Scrylens(cache_dir=sample_cache, load_dense=False)
+
+    st = client.status()
+    assert isinstance(st, StatusResult)
+    assert set(st.keys()) <= StatusResult._declared_fields
+
+    fn = client.find(tags=["draw-matters"], ci="esper")
+    assert isinstance(fn, FindResult)
+    assert set(fn.keys()) <= FindResult._declared_fields
+    assert fn.top is fn["top"]
+    assert len(fn.top) > 0
+    for hit in fn.top:
+        assert isinstance(hit, CardHit)
+        assert set(hit.keys()) <= CardHit._declared_fields
+
+    dc = client.ask("whenever you draw your second card each turn each opponent loses life", ci="esper")
+    assert isinstance(dc, DiscoveryResult)
+    assert set(dc.keys()) <= DiscoveryResult._declared_fields
+    for hit in dc.top:
+        assert isinstance(hit, CardHit)
+        assert set(hit.keys()) <= CardHit._declared_fields
+
+    sm = client.similar("Gixian Puppeteer", ci="esper", top=3)
+    assert isinstance(sm, SimilarResult)
+    assert set(sm.keys()) <= SimilarResult._declared_fields
+    for hit in sm.top:
+        assert isinstance(hit, CardHit)
+        assert set(hit.keys()) <= CardHit._declared_fields
+
+    gp = client.gaps(sample_deck)
+    assert isinstance(gp, GapReport)
+    assert set(gp.keys()) <= GapReport._declared_fields
+
+    ck = client.check(sample_deck)
+    assert isinstance(ck, CheckResult)
+    assert set(ck.keys()) <= CheckResult._declared_fields
+    assert ck.ok is True
+
+    up = client.upgrade(sample_deck, per_gap=3, top_synergy=5)
+    assert isinstance(up, UpgradeResult)
+    assert set(up.keys()) <= UpgradeResult._declared_fields
+    assert len(up.synergy_picks) > 0
+
+    sc = client.screen(["Ominous Seas", "Black Lotus"])
+    assert isinstance(sc, ScreenResult)
+    assert set(sc.keys()) <= ScreenResult._declared_fields
+    for hit in sc.candidates:
+        assert isinstance(hit, CardHit)
+        assert set(hit.keys()) <= CardHit._declared_fields
+
+    tgs = client.tags("draw")
+    assert all(isinstance(t, TagMatch) and set(t.keys()) <= TagMatch._declared_fields for t in tgs)
+    exp = client.expand_tag("draw-matters")
+    assert "second-draw-matters" in exp["descendants"]
+
+
+# ------------------------------------------------------------------ Engine warmup, non-legal cards & auto-reload
+def test_engine_warm_reuse_nonlegal_lookup_and_auto_reload(sample_cache: Path):
+    eng = ScrylensEngine(cache_dir=sample_cache, load_dense=False)
+    sidx1, by_name1, _ = eng.ensure_ready()
+    sidx2, by_name2, _ = eng.ensure_ready()
+    assert sidx1 is sidx2
+    assert by_name1 is by_name2
+
+    # Non-Commander-legal card (Black Lotus) is present in all_by_name, NOT treated as missing
+    assert "Black Lotus" in by_name1
+    assert by_name1["Black Lotus"]["legalities"]["commander"] == "banned"
+
+    client = Scrylens(cache_dir=sample_cache, load_dense=False).warm()
+    banned_deck = "Commander\n1 Tymna the Weaver\n1 Sakashima of a Thousand Faces\n\nDeck\n1 Black Lotus\n97 Island\n"
+    chk = client.check(banned_deck)
+    assert chk.ok is False
+    assert chk.missing_from_oracle == []
+    assert any("not Commander-legal" in iss and "Black Lotus" in iss for iss in chk.legality_issues)
+
+    # Touch manifest.json with different size -> engine auto-reloads
+    mp = sample_cache / "manifest.json"
+    mp.write_text(mp.read_text(encoding="utf-8") + "\n   ", encoding="utf-8")
+    sidx3, _, _ = eng.ensure_ready()
+    assert sidx3 is not sidx1
+
+
+def test_triage_handle_roundtrip(sample_cache: Path):
+    client = Scrylens(cache_dir=sample_cache, load_dense=False)
+    ledger = sample_cache / "sdk_triage.json"
+    th = client.triage(ledger)
+
+    res = client.find(tags=["second-draw-matters"], ci="esper")
+    ing = th.ingest(res, gap="draw_payoff", source="find:second_draw")
+    assert ing["added"] > 0
+    pend = th.pending(gap="draw_payoff")
+    assert len(pend) == ing["added"]
+
+    dec = th.decide("Gixian Puppeteer", "keep", reason="Drain + recursion", gap="draw_payoff")
+    assert dec["decision"] == "keep"
+    aud = th.audit()
+    assert "clean" in aud
+    md = th.render()
+    assert "Gixian Puppeteer" in md
+
+
+# ------------------------------------------------------------------ Universal deck sources, SSRF, caching & fragments
+def test_deck_url_validation_and_ssrf_guards():
+    assert is_deck_url("https://archidekt.com/decks/12345/my-deck")
+    assert is_deck_url("https://www.moxfield.com/decks/AbCdEf1234")
+    assert not is_deck_url("decklist.txt")
+
+    prov, did, api = ds_mod._parse_remote_deck_url("https://archidekt.com/decks/12345/some-slug")
+    assert (prov, did, api) == ("archidekt", "12345", "https://archidekt.com/api/decks/12345/")
+
+    prov2, did2, api2 = ds_mod._parse_remote_deck_url("https://www.moxfield.com/decks/AbCd_1234")
+    assert (prov2, did2, api2) == ("moxfield", "AbCd_1234", "https://api2.moxfield.com/v3/decks/all/AbCd_1234")
+
+    # Reject non-HTTPS, unknown hosts, bad paths
+    with pytest.raises(ValueError, match="HTTPS"):
+        ds_mod._parse_remote_deck_url("http://archidekt.com/decks/12345")
+    with pytest.raises(ValueError, match="Unsupported deck URL host"):
+        ds_mod._parse_remote_deck_url("https://169.254.169.254/latest/meta-data")
+    with pytest.raises(ValueError, match="Unrecognized Archidekt"):
+        ds_mod._parse_remote_deck_url("https://archidekt.com/users/12345")
+
+    # Cross-host redirect refused
+    handler = ds_mod._SameHostRedirectHandler("archidekt.com")
+    with pytest.raises(ValueError, match="cross-host redirect"):
+        handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/steal")
+
+
+def test_archidekt_moxfield_parsing_cache_and_403(sample_cache: Path, monkeypatch: pytest.MonkeyPatch):
+    arch_payload = {
+        "name": "Esper Draw",
+        "categories": [
+            {"name": "Commander", "includedInDeck": True},
+            {"name": "Maybeboard", "includedInDeck": False},
+            {"name": "CustomCut", "includedInDeck": False},
+        ],
+        "cards": [
+            {"quantity": 1, "categories": ["Commander"], "card": {"oracleCard": {"name": "Tymna the Weaver"}}},
+            {"quantity": 1, "categories": ["Commander"], "card": {"oracleCard": {"name": "Sakashima of a Thousand Faces"}}},
+            {"quantity": 1, "categories": ["Ramp"], "card": {"oracleCard": {"name": "Sol Ring"}}},
+            {"quantity": 1, "categories": ["CustomCut"], "card": {"oracleCard": {"name": "Black Lotus"}}},
+            {"quantity": 1, "deletedAt": "2026-01-01T00:00:00Z", "categories": ["Draw"], "card": {"oracleCard": {"name": "Ominous Seas"}}},
+            {"quantity": 3, "categories": ["Land"], "card": {"oracleCard": {"name": "Island"}}},
+        ],
+    }
+    calls = {"n": 0}
+
+    def fake_fetch(url: str, *, provider: str) -> dict[str, Any]:
+        calls["n"] += 1
+        assert provider == "archidekt"
+        return arch_payload
+
+    monkeypatch.setattr(ds_mod, "_fetch_bounded_json", fake_fetch)
+    ds_mod._DECK_MEMO.clear()
+
+    d1 = resolve_deck("https://archidekt.com/decks/999001/esper", cache_dir=sample_cache)
+    assert d1.title == "Esper Draw"
+    assert d1.commanders == ["Tymna the Weaver", "Sakashima of a Thousand Faces"]
+    assert len(d1.mainboard) == 4  # Sol Ring + 3 Islands (CustomCut & deletedAt excluded!)
+    assert calls["n"] == 1
+
+    # Second call hits cache (no extra network call)
+    d2 = resolve_deck("https://archidekt.com/decks/999001/esper", cache_dir=sample_cache)
+    assert d2.commanders == d1.commanders
+    assert calls["n"] == 1
+
+    # refresh=True bypasses cache
+    _ = resolve_deck("https://archidekt.com/decks/999001/esper", cache_dir=sample_cache, refresh=True)
+    assert calls["n"] == 2
+
+    # Moxfield parser
+    mox_payload = {
+        "name": "Mox Esper",
+        "boards": {
+            "commanders": {"cards": {"a": {"quantity": 1, "card": {"name": "Tymna the Weaver"}}}},
+            "mainboard": {"cards": {"b": {"quantity": 2, "card": {"name": "Island"}}}},
+        },
+    }
+    dm = ds_mod._parse_moxfield_json(mox_payload, url="https://www.moxfield.com/decks/AbCdEf12")
+    assert dm.commanders == ["Tymna the Weaver"]
+    assert len(dm.mainboard) == 2
+
+
+def test_fetch_bounded_json_403_and_size_cap(monkeypatch: pytest.MonkeyPatch):
+    # Moxfield 403 gives friendly stdin fallback message
+    class _FakeOpener:
+        def open(self, req, timeout=15):
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(ds_mod.urllib.request, "build_opener", lambda *a: _FakeOpener())
+    with pytest.raises(RuntimeError, match="scrylens check -"):
+        ds_mod._fetch_bounded_json("https://api2.moxfield.com/v3/decks/all/AbCdEf12", provider="moxfield")
+
+    # >10 MB payload cap enforced
+    class _HugeResp:
+        def __init__(self):
+            self.sent = 0
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self, n):
+            if self.sent > ds_mod.MAX_REMOTE_DECK_BYTES + 1024:
+                return b""
+            self.sent += n
+            return b"a" * n
+
+    class _HugeOpener:
+        def open(self, req, timeout=15):
+            return _HugeResp()
+
+    monkeypatch.setattr(ds_mod.urllib.request, "build_opener", lambda *a: _HugeOpener())
+    with pytest.raises(RuntimeError, match="10 MB cap"):
+        ds_mod._fetch_bounded_json("https://archidekt.com/api/decks/12345/", provider="archidekt")
+
+
+def test_stdin_and_deck_fragment_roundtrip():
+    txt = "Commander\n1 Tymna the Weaver\n\nDeck\n1 Sol Ring\n2 Island\n"
+    d = resolve_deck("-", stdin_text=txt)
+    assert d.source == "<stdin>"
+    assert d.commanders == ["Tymna the Weaver"]
+    assert len(d.mainboard) == 3
+
+    frag = encode_deck_fragment(d)
+    decoded = decode_deck_fragment(frag)
+    d_back = resolve_deck(decoded)
+    assert d_back.commanders == d.commanders
+    assert d_back.mainboard == d.mainboard
+
+
+def test_decklist_security_and_category_edge_cases(sample_cache: Path):
+    # Excessive card quantity rejected immediately (no OOM/hang)
+    with pytest.raises(ValueError, match="Invalid card quantity"):
+        resolve_deck("Commander\n1 Tymna the Weaver\n\nDeck\n999999999 Sol Ring\n")
+    with pytest.raises(ValueError, match="Invalid card quantity"):
+        resolve_deck("Commander\n1 Tymna the Weaver\n\nDeck\n0 Sol Ring\n")
+
+    # `[Commander Protection]` MUST NOT be treated as a Commander
+    d = resolve_deck(
+        "1x Tymna the Weaver [Commander{top}]\n"
+        "1x Teferi's Protection [Commander Protection]\n"
+        "1x Sol Ring [Ramp]\n"
+    )
+    assert d.commanders == ["Tymna the Weaver"]
+    assert [nm for nm, _ in d.mainboard] == ["Teferi's Protection", "Sol Ring"]
+
+    # Archidekt JSON also does not treat "Commander Protection" as a commander
+    arch = {
+        "name": "Cat Test",
+        "categories": [],
+        "cards": [
+            {"quantity": 1, "categories": ["Commander"], "card": {"oracleCard": {"name": "Tymna the Weaver"}}},
+            {"quantity": 1, "categories": ["Commander Protection"], "card": {"oracleCard": {"name": "Teferi's Protection"}}},
+        ],
+    }
+    da = ds_mod._parse_archidekt_json(arch, url="https://archidekt.com/decks/1")
+    assert da.commanders == ["Tymna the Weaver"]
+    assert [nm for nm, _ in da.mainboard] == ["Teferi's Protection"]
+
+    # Pasted text deck omits `<text>` from suggested_command
+    client = Scrylens(cache_dir=sample_cache, load_dense=False)
+    gp = client.gaps("Commander\n1 Tymna the Weaver\n\nDeck\n99 Island\n")
+    for g in gp.gaps:
+        if g.get("suggested_command"):
+            assert "<text>" not in g["suggested_command"]
+            assert "<stdin>" not in g["suggested_command"]
+
+    # `--per-gap 0` returns empty candidates rather than dumping entire card DB
+    up = client.upgrade("Commander\n1 Tymna the Weaver\n\nDeck\n99 Island\n", per_gap=0, top_synergy=0)
+    assert all(len(g["candidates"]) == 0 for g in up.gap_upgrades)
+    assert up.synergy_picks == []
+    assert up.sleeper_picks == []
+    assert up.new_release_picks == []
+
+
+# ------------------------------------------------------------------ Rich & Plain terminal rendering + new CLI commands
+def test_render_modes_and_rich_markup_escaping(sample_cache: Path, sample_deck: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    assert render_mod.use_rich_output() is False
+
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    assert render_mod.use_rich_output() is True
+    assert render_mod.use_rich_output(force_plain=True) is False
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert render_mod.use_rich_output() is False
+    monkeypatch.delenv("NO_COLOR", raising=False)
+
+    # Exercise rich renderers with [bracketed] text to verify markup escaping never crashes
+    client = Scrylens(cache_dir=sample_cache, load_dense=False)
+    fn = client.find(tags=["draw-matters"], ci="esper")
+    rows = [dict(r) for r in fn.top]
+    rows[0]["oracle"] = "Draw [a card] and [bold]don't crash[/bold]"
+    render_mod.render_card_rows_rich("Test [title]", rows, mode="find", show_tags=True)
+    render_mod.render_gaps_rich(dict(client.gaps(sample_deck)))
+    render_mod.render_check(dict(client.check(sample_deck)), plain=False)
+    render_mod.render_upgrade(dict(client.upgrade(sample_deck, per_gap=2, top_synergy=3)), plain=False)
+    out = capsys.readouterr().out
+    assert "Test [title]" in out
+
+
+def test_cli_v02_shortcuts_ask_check_upgrade_open(
+    sample_cache: Path,
+    sample_deck: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    # ask with color alias 'esper'
+    main(["ask", "second card each turn loses life", "--ci", "esper", "--cache-dir", str(sample_cache), "--json"])
+    ask_out = json.loads(capsys.readouterr().out)
+    assert ask_out["shown"] > 0
+
+    # check passing deck (exit 0)
+    main(["check", str(sample_deck), "--cache-dir", str(sample_cache), "--json"])
+    chk_out = json.loads(capsys.readouterr().out)
+    assert chk_out["ok"] is True
+
+    # check banned deck (exit 1)
+    bad_deck = sample_cache / "bad_deck.txt"
+    bad_deck.write_text("Commander\n1 Tymna the Weaver\n\nDeck\n1 Black Lotus\n98 Island\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        main(["check", str(bad_deck), "--cache-dir", str(sample_cache), "--json"])
+    assert exc.value.code == 1
+    bad_out = json.loads(capsys.readouterr().out)
+    assert bad_out["ok"] is False
+
+    # upgrade shortcut
+    main(["upgrade", str(sample_deck), "--per-gap", "2", "--top", "4", "--cache-dir", str(sample_cache), "--json"])
+    upg_out = json.loads(capsys.readouterr().out)
+    assert upg_out["color_identity"] == "WUB"
+    assert len(upg_out["synergy_picks"]) > 0
+
+    # open --no-browser produces valid #deck= URL
+    main(["open", str(sample_deck), "--no-browser", "--json"])
+    op_out = json.loads(capsys.readouterr().out)
+    assert "#deck=" in op_out["url"]
+    frag = op_out["url"].split("#deck=", 1)[1]
+    assert "Tymna the Weaver" in decode_deck_fragment(frag)
+
+
+# ------------------------------------------------------------------ MCP Server tests
+@pytest.mark.skipif(not mcp_mod.has_mcp(), reason="optional `mcp` extra not installed")
+def test_mcp_server_tools_and_regex_guard(sample_cache: Path, sample_deck: Path):
+    ledger = sample_cache / "mcp_ledger.json"
+    server = mcp_mod.build_mcp_server(
+        cache_dir=sample_cache,
+        ledger_path=ledger,
+        load_dense=False,
+        warm_in_background=False,
+    )
+
+    async def _exercise():
+        tools = await server.list_tools()
+        names = {t.name for t in tools}
+        expected = {
+            "scrylens_status",
+            "scrylens_tags",
+            "scrylens_discover",
+            "scrylens_find",
+            "scrylens_similar",
+            "scrylens_gaps",
+            "scrylens_upgrade",
+            "scrylens_screen",
+            "scrylens_triage_read",
+            "scrylens_triage_decide",
+        }
+        assert expected <= names
+
+        def _extract(res: Any) -> dict[str, Any]:
+            assert not getattr(res, "isError", False), f"Tool returned error: {res}"
+            if getattr(res, "structuredContent", None) is not None:
+                return res.structuredContent
+            return json.loads(res.content[0].text)
+
+        st = _extract(await server.call_tool("scrylens_status", {}))
+        assert st["files"]["oracle_cards"] is True
+
+        tg = _extract(await server.call_tool("scrylens_tags", {"query": "draw"}))
+        assert any(t["slug"] == "draw-matters" for t in tg["tags"])
+
+        dc = _extract(
+            await server.call_tool(
+                "scrylens_discover",
+                {"concept": "whenever you draw your second card each turn", "ci": "esper", "top": 5},
+            )
+        )
+        assert dc["shown"] > 0
+
+        fn = _extract(await server.call_tool("scrylens_find", {"tags": ["draw-matters"], "ci": "esper", "top": 5}))
+        assert fn["total_matches"] > 0
+
+        sm = _extract(await server.call_tool("scrylens_similar", {"cards": ["Gixian Puppeteer"], "ci": "esper", "top": 3}))
+        assert len(sm["top"]) == 3
+
+        gp = _extract(await server.call_tool("scrylens_gaps", {"deck": sample_deck.read_text(encoding="utf-8")}))
+        assert gp["color_identity"] == "WUB"
+
+        dec = _extract(
+            await server.call_tool(
+                "scrylens_triage_decide",
+                {"card": "Ominous Seas", "decision": "keep", "reason": "Kraken payoff"},
+            )
+        )
+        assert dec["decision"] == "keep"
+
+        # Safe regexes ending in quantified groups or unquantified alternations MUST succeed
+        for safe_rx in (r"loses (\d+)", r"(create .*token)", r"(?:draw|discard) a card"):
+            ok_fn = _extract(await server.call_tool("scrylens_find", {"oracle_regex": safe_rx, "ci": "esper", "top": 5}))
+            assert "total_matches" in ok_fn
+
+        # Regex >200 chars, nested quantifiers, AND quantified alternations blocked cleanly via ToolError
+        for bad_rx, msg_frag in [
+            ("a" * 201, "200-character"),
+            (r"(\w+)+$", "Unsafe regex"),
+            (r"(?:\w|\w)+!!", "Unsafe regex"),
+        ]:
+            try:
+                bad = await server.call_tool("scrylens_find", {"oracle_regex": bad_rx})
+                assert getattr(bad, "isError", False) is True
+                assert msg_frag in bad.content[0].text
+            except Exception as exc:  # noqa: BLE001
+                assert msg_frag in str(exc)
+
+        # Local file paths and '-' stdin MUST be blocked over MCP (never read host files!)
+        secret_file = sample_cache / "secret.env"
+        secret_file.write_text("API_KEY=super_secret_token_123\n", encoding="utf-8")
+        for forbidden_deck in (str(secret_file), "-"):
+            try:
+                bad_d = await server.call_tool("scrylens_gaps", {"deck": forbidden_deck})
+                assert getattr(bad_d, "isError", False) is True
+                assert "super_secret_token_123" not in bad_d.content[0].text
+            except Exception as exc:  # noqa: BLE001
+                assert "super_secret_token_123" not in str(exc)
+
+        # Invalid enum sort rejected by schema validation
+        try:
+            bad_sort = await server.call_tool("scrylens_discover", {"concept": "draw", "sort": "banana"})
+            assert getattr(bad_sort, "isError", False) is True
+        except Exception as exc:  # noqa: BLE001
+            assert "banana" in str(exc) or "validation" in str(exc).lower() or "Error" in str(exc)
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.skipif(not mcp_mod.has_mcp(), reason="optional `mcp` extra not installed")
+def test_mcp_stdio_stdout_purity(sample_cache: Path):
+    """Real subprocess stdio JSON-RPC initialize check: stdout MUST contain pure JSON-RPC only."""
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "scrylens", "mcp", "--cache-dir", str(sample_cache), "--no-dense"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "pytest", "version": "0.1"},
+        },
+    }
+    try:
+        proc.stdin.write(json.dumps(req) + "\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    resp = json.loads(line)
+    assert resp["jsonrpc"] == "2.0"
+    assert resp["id"] == 1
+    assert resp["result"]["serverInfo"]["name"] == "scrylens"
+
+
+# ------------------------------------------------------------------ Binary SLPK pack builder
+def test_slpk_pack_builder_and_bundle(sample_cache: Path, tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(repo_root / "web"))
+    try:
+        import pack_builder  # type: ignore[import-not-found]
+    finally:
+        sys.path.pop(0)
+
+    raw, meta = pack_builder.build_pack_bytes(cache_dir=sample_cache)
+    assert raw[:4] == b"SLPK"
+    assert meta["n_cards"] >= 15
+    assert meta["n_tags"] >= 8
+    assert meta["n_nonlegal"] >= 1  # Black Lotus is recorded in nonlegal list
+
+    out_dir = tmp_path / "dist"
+    manifest = pack_builder.build_site_bundle(out_dir, cache_dir=sample_cache, web_src_dir=repo_root / "web")
+    assert (out_dir / manifest["pack_file"]).exists()
+    assert (out_dir / "manifest.json").exists()
+    assert (out_dir / "index.html").exists()
+    assert (out_dir / "worker.js").exists()
+    assert (out_dir / "app.js").exists()
+
+
+def test_python_to_rust_wasm_golden_parity(sample_cache: Path, sample_deck: Path, tmp_path: Path):
+    """If scrylens_wasm.wasm and node are present, verify Python SLPK -> Rust WASM round-trip parity."""
+    import shutil
+
+    repo_root = Path(__file__).resolve().parents[1]
+    wasm_path = repo_root / "wasm" / "target" / "wasm32-unknown-unknown" / "release" / "scrylens_wasm.wasm"
+    node_bin = shutil.which("node")
+    if not wasm_path.exists() or not node_bin:
+        pytest.skip("compiled scrylens_wasm.wasm or node not available in this environment")
+
+    sys.path.insert(0, str(repo_root / "web"))
+    try:
+        import pack_builder  # type: ignore[import-not-found]
+    finally:
+        sys.path.pop(0)
+
+    raw_pack, py_meta = pack_builder.build_pack_bytes(cache_dir=sample_cache)
+    pack_file = tmp_path / "sample.slpk"
+    pack_file.write_bytes(raw_pack)
+
+    py_client = Scrylens(cache_dir=sample_cache, load_dense=False)
+    py_disc = py_client.ask("whenever you draw your second card each turn each opponent loses life", ci="esper", top=5)
+    py_gaps = py_client.gaps(sample_deck)
+
+    js_probe = r"""
+const fs = require("fs");
+(async () => {
+  const wasmBytes = fs.readFileSync(process.argv[1]);
+  const packBytes = fs.readFileSync(process.argv[2]);
+  const deckText = fs.readFileSync(process.argv[3], "utf8");
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  const w = instance.exports;
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  function callRaw(fnName, buf) {
+    const ptr = w.alloc(buf.length);
+    new Uint8Array(w.memory.buffer, ptr, buf.length).set(buf);
+    const rc = w[fnName](ptr, buf.length);
+    w.dealloc(ptr, buf.length);
+    const out = new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice();
+    return { rc, data: JSON.parse(dec.decode(out)) };
+  }
+  function callJson(fnName, obj) {
+    return callRaw(fnName, enc.encode(JSON.stringify(obj)));
+  }
+
+  const meta = callRaw("load_pack", packBytes);
+  const idxRc = w.build_index();
+  const idx = JSON.parse(dec.decode(new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice()));
+  const disc = callJson("discover", { concept: "whenever you draw your second card each turn each opponent loses life", ci: "esper", top: 5 });
+  const sim = callJson("similar", { like: ["Gixian Puppeteer"], ci: "esper", top: 3 });
+  const gaps = callJson("gaps", { deck: deckText });
+  const bannedGaps = callJson("gaps", { deck: "Commander\n1 Tymna the Weaver\n\nDeck\n1 Black Lotus\n98 Island\n" });
+  const accentedFoil = callJson("gaps", { deck: "Commander\n1 Tymna the Weaver\n\nDeck\n1 Nazgûl *F*\n1 Dandân *F*\n97 Island\n" });
+  const tags = callJson("tags", { query: "draw", limit: 20 });
+  console.log(JSON.stringify({ meta, idxRc, idx, disc, sim, gaps, bannedGaps, accentedFoil, tags }));
+})();
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", js_probe, str(wasm_path), str(pack_file), str(sample_deck)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    out = json.loads(proc.stdout)
+    assert out["meta"]["rc"] == 0
+    assert out["meta"]["data"]["n_cards"] == py_meta["n_cards"]
+    assert out["meta"]["data"]["n_tags"] == py_meta["n_tags"]
+    assert out["idxRc"] == 0
+    assert out["disc"]["rc"] == 0
+    wasm_top_names = [r["name"] for r in out["disc"]["data"]["top"]]
+    py_top_names = [r.name for r in py_disc.top]
+    assert "Gixian Puppeteer" in wasm_top_names[:3]
+    assert set(wasm_top_names[:3]) & set(py_top_names[:3])
+
+    assert out["sim"]["rc"] == 0
+    assert len(out["sim"]["data"]["top"]) == 3
+
+    assert out["gaps"]["rc"] == 0
+    assert out["gaps"]["data"]["color_identity"] == py_gaps.color_identity
+    assert out["gaps"]["data"]["legality_issues"] == []
+    assert out["gaps"]["data"]["composition"]["mdfc_lands"] == py_gaps.composition.mdfc_lands
+    # Gap ID parity between Python and Rust
+    assert {g["id"] for g in out["gaps"]["data"]["gaps"]} == {g["id"] for g in py_gaps.gaps}
+
+    assert out["bannedGaps"]["rc"] == 0
+    assert out["bannedGaps"]["data"]["missing_from_oracle"] == []
+    assert any("not Commander-legal" in s for s in out["bannedGaps"]["data"]["legality_issues"])
+
+    # Accented foil names must NOT panic WASM!
+    assert out["accentedFoil"]["rc"] == 0
+    assert "Nazgûl" in out["accentedFoil"]["data"]["missing_from_oracle"]
+
+    assert out["tags"]["rc"] == 0
+    assert any(t["slug"] == "draw-matters" for t in out["tags"]["data"])

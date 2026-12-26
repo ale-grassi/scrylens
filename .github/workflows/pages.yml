@@ -1,0 +1,80 @@
+name: Deploy GitHub Pages (WASM UI)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "wasm/**"
+      - "web/**"
+      - "src/**"
+      - ".github/workflows/pages.yml"
+  schedule:
+    # Refresh Scryfall data & redeploy static pack daily at 11:23 UTC
+    - cron: "23 11 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      SCRYLENS_CACHE_DIR: ${{ github.workspace }}/.scry_cache
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install scrylens
+        run: uv sync
+
+      - name: Cache daily Scryfall bulk snapshot (pushes only)
+        if: github.event_name == 'push'
+        id: scry
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        if: github.event_name == 'push'
+        id: scry-cache
+        with:
+          path: .scry_cache
+          key: scry-bulk-${{ env.day }}
+
+      - name: Refresh Scryfall Oracle Cards, Tags & live Game Changers
+        if: github.event_name != 'push' || steps.scry-cache.outputs.cache-hit != 'true'
+        run: uv run scrylens refresh --skip-embeddings
+
+      - name: Setup Rust wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Run Rust unit tests
+        run: cargo test --locked --release --manifest-path wasm/Cargo.toml
+
+      - name: Compile Rust WASM engine
+        run: cargo build --locked --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
+
+      - name: Build static pack & GitHub Pages bundle
+        run: uv run python web/pack_builder.py --out web/dist
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist
+
+      - name: Deploy to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4

@@ -118,10 +118,12 @@ def parse_decklist_text(text: str, *, source_label: str = "<string>") -> tuple[l
         m_arch = _ARCHIDEKT_LINE_RE.match(line)
         if m_arch:
             qty = int(m_arch.group(1))
+            if qty <= 0 or qty > 100:
+                raise ValueError(f"Invalid card quantity {qty} in {source_label} (must be between 1 and 100)")
             name, inline_cmdr = _clean_card_name(m_arch.group(2))
             cat = m_arch.group(3).strip()
             cat_parts = [p.strip().lower() for p in cat.split(",") if p.strip()]
-            is_cmdr_cat = any(p.startswith("commander") for p in cat_parts)
+            is_cmdr_cat = any(p in ("commander", "commanders") or p.startswith("commander{") for p in cat_parts)
             is_skip_cat = any(("maybeboard" in p or "sideboard" in p) for p in cat_parts)
             if is_skip_cat and not is_cmdr_cat:
                 continue
@@ -138,6 +140,8 @@ def parse_decklist_text(text: str, *, source_label: str = "<string>") -> tuple[l
         m_plain = _PLAIN_CARD_LINE_RE.match(line)
         if m_plain:
             qty = int(m_plain.group(1))
+            if qty <= 0 or qty > 100:
+                raise ValueError(f"Invalid card quantity {qty} in {source_label} (must be between 1 and 100)")
             name, inline_cmdr = _clean_card_name(m_plain.group(2))
             for _ in range(qty):
                 if inline_cmdr or section == "commander":

@@ -1,0 +1,808 @@
+//! Universal Commander decklist parser, CR 702.124 commander validator, and role/gap analyzer.
+
+use crate::pack::{
+    base_name, format_ci, Pack, FLAG_GC, FLAG_IS_LAND, FLAG_MDFC_LAND, FLAG_SINGLE_CMDR,
+    ROLE_EFF_FOUR_DROP, ROLE_OPP_DRAW_TRIGGER, ROLE_OWN_DRAW_BOARD, ROLE_OWN_DRAW_DAMAGE,
+    ROLE_PHASING, ROLE_RELENTLESS, ROLE_SELF_LIFE_LOSS, ROLE_STACK_COUNTER, TRIG_CHOOSE_BG,
+    TRIG_DOCTORS_COMPANION, TRIG_GENERIC_PARTNER, TRIG_IS_DOCTOR, TRIG_LEGENDARY_BG,
+};
+
+const MAX_CARD_QTY: usize = 100;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub struct ParsedDeck {
+    pub commanders: Vec<String>,
+    pub mainboard: Vec<(String, String)>,
+}
+
+fn clean_card_name(raw: &str) -> (String, bool) {
+    let mut s = raw.trim();
+    if let Some(pos) = s.find(" #") {
+        s = s[..pos].trim();
+    }
+    let mut is_cmdr = false;
+    if let Some(tail) = s.get(s.len().saturating_sub(6)..) {
+        if tail.eq_ignore_ascii_case("*cmdr*") {
+            is_cmdr = true;
+            s = s[..s.len() - 6].trim();
+        }
+    }
+    if let Some((before, _)) = s.split_once('|') {
+        s = before.trim();
+        if let Some(stripped) = s.strip_suffix('+') {
+            s = stripped.trim();
+        }
+    }
+    // Strip trailing foil markers (*F*, *E*) and MTGA `(SET) 123` or `(SET)`
+    loop {
+        let trimmed = s.trim_end();
+        if trimmed.ends_with('*') {
+            if let Some(open) = trimmed[..trimmed.len() - 1].rfind(" *") {
+                s = trimmed[..open].trim_end();
+                continue;
+            }
+        }
+        break;
+    }
+    // Strip `(SET) [collector]` at end
+    if let Some(open) = s.rfind(" (") {
+        let tail = &s[open + 2..];
+        if let Some(close) = tail.find(')') {
+            let set_code = &tail[..close];
+            let after = tail[close + 1..].trim();
+            let set_ok = (2..=6).contains(&set_code.len()) && set_code.chars().all(|c| c.is_ascii_alphanumeric());
+            let after_ok = after.is_empty()
+                || after.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '★' | '†'));
+            if set_ok && after_ok {
+                s = s[..open].trim();
+            }
+        }
+    }
+    (s.to_string(), is_cmdr)
+}
+
+fn parse_qty_prefix(line: &str) -> Option<(usize, &str)> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    let qty: usize = line[..i].parse().ok()?;
+    let mut rest = &line[i..];
+    if rest.starts_with('x') || rest.starts_with('X') {
+        rest = &rest[1..];
+    }
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some((qty, rest.trim()))
+}
+
+fn is_section_header(line: &str) -> Option<&'static str> {
+    let s = line.strip_prefix("//").unwrap_or(line).trim();
+    let s = s.trim_end_matches(':').trim();
+    let base = if let Some(p) = s.find('(') {
+        if s.ends_with(')') {
+            s[..p].trim()
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    match base.to_ascii_lowercase().as_str() {
+        "commander" | "commanders" => Some("commander"),
+        "deck" | "main" | "mainboard" | "maindeck" => Some("main"),
+        "about" | "sideboard" | "maybeboard" | "companion" | "metadata" => Some("skip"),
+        _ => None,
+    }
+}
+
+pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
+    let cleaned = text.trim_start_matches('\u{feff}');
+    let mut commanders = Vec::new();
+    let mut mainboard = Vec::new();
+    let mut section = "main";
+    let mut saw_forge = false;
+    let mut cmdr_in_sec = false;
+
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if section == "commander" && cmdr_in_sec && !saw_forge {
+                section = "main";
+                cmdr_in_sec = false;
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') && line.len() > 2 {
+            let sec = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            saw_forge = true;
+            cmdr_in_sec = false;
+            section = match sec.as_str() {
+                "commander" | "commanders" => "commander",
+                "main" | "mainboard" | "deck" => "main",
+                _ => "skip",
+            };
+            continue;
+        }
+        if let Some(sec) = is_section_header(line) {
+            section = sec;
+            cmdr_in_sec = false;
+            continue;
+        }
+        if line.starts_with("//") || section == "skip" {
+            continue;
+        }
+        let low_start = line.to_ascii_lowercase();
+        if low_start.starts_with("sb:") || low_start.starts_with("sideboard:") {
+            continue;
+        }
+        if saw_forge && line.contains('=') && parse_qty_prefix(line).is_none() {
+            continue;
+        }
+
+        if let Some((qty, rest)) = parse_qty_prefix(line) {
+            if qty == 0 || qty > MAX_CARD_QTY {
+                return Err(format!("Invalid card quantity {qty} (must be between 1 and {MAX_CARD_QTY})"));
+            }
+            // Check Archidekt `[Category] (^label^)? (#tag)?`
+            let mut rest_no_hash = rest;
+            if let Some(hpos) = rest.rfind(" #") {
+                // Ensure `#` is not inside `^...^`
+                let after_h = &rest[hpos..];
+                if !after_h.contains('^') {
+                    rest_no_hash = rest[..hpos].trim_end();
+                }
+            }
+            let rest_no_caret = if rest_no_hash.ends_with('^') {
+                if let Some(cpos) = rest_no_hash[..rest_no_hash.len() - 1].rfind(" ^") {
+                    rest_no_hash[..cpos].trim_end()
+                } else {
+                    rest_no_hash
+                }
+            } else {
+                rest_no_hash
+            };
+
+            if rest_no_caret.ends_with(']') {
+                if let Some(bpos) = rest_no_caret.rfind(" [") {
+                    let card_part = &rest_no_caret[..bpos];
+                    let cat = rest_no_caret[bpos + 2..rest_no_caret.len() - 1].trim();
+                    let (name, inline_cmdr) = clean_card_name(card_part);
+                    let parts: Vec<String> = cat.split(',').map(|p| p.trim().to_ascii_lowercase()).collect();
+                    let is_cmdr_cat = parts
+                        .iter()
+                        .any(|p| p == "commander" || p == "commanders" || p.starts_with("commander{"));
+                    let is_skip_cat = parts.iter().any(|p| p.contains("maybeboard") || p.contains("sideboard"));
+                    if is_skip_cat && !is_cmdr_cat {
+                        continue;
+                    }
+                    for _ in 0..qty {
+                        if inline_cmdr || is_cmdr_cat || section == "commander" {
+                            commanders.push(name.clone());
+                            if section == "commander" {
+                                cmdr_in_sec = true;
+                            }
+                        } else {
+                            mainboard.push((name.clone(), cat.to_string()));
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            let (name, inline_cmdr) = clean_card_name(rest);
+            for _ in 0..qty {
+                if inline_cmdr || section == "commander" {
+                    commanders.push(name.clone());
+                    if section == "commander" {
+                        cmdr_in_sec = true;
+                    }
+                } else {
+                    mainboard.push((name.clone(), "Main".to_string()));
+                }
+            }
+            continue;
+        }
+        return Err(format!("Unparseable decklist line: '{line}'"));
+    }
+
+    Ok(ParsedDeck { commanders, mainboard })
+}
+
+fn partner_variants_from_oracle(oracle: &str) -> (Vec<String>, Vec<String>) {
+    let mut variants = Vec::new();
+    let mut partner_with = Vec::new();
+    for raw_ln in oracle.lines() {
+        // Strip parenthetical reminder text
+        let mut clean = String::with_capacity(raw_ln.len());
+        let mut depth = 0u32;
+        for ch in raw_ln.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => clean.push(ch),
+                _ => {}
+            }
+        }
+        for seg in clean.split(',').map(str::trim) {
+            let low = seg.to_ascii_lowercase();
+            if low == "friends forever" {
+                variants.push("friends forever".to_string());
+            } else if let Some(rest) = low.strip_prefix("partner with ") {
+                partner_with.push(rest.trim().trim_end_matches('.').to_string());
+            } else if let Some(rest) = low
+                .strip_prefix("partner—")
+                .or_else(|| low.strip_prefix("partner–"))
+                .or_else(|| low.strip_prefix("partner-"))
+                .or_else(|| low.strip_prefix("partner -"))
+            {
+                let v = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !v.is_empty() {
+                    variants.push(v);
+                }
+            }
+        }
+    }
+    (variants, partner_with)
+}
+
+pub fn validate_commanders(pack: &Pack, cmdr_idxs: &[usize], raw_cmdrs: &[String]) -> Vec<String> {
+    if raw_cmdrs.is_empty() {
+        return vec!["no commander found".to_string()];
+    }
+    if raw_cmdrs.len() > 2 {
+        return vec![format!("too many commanders ({})", raw_cmdrs.len())];
+    }
+    if cmdr_idxs.len() != raw_cmdrs.len() {
+        return vec![];
+    }
+    if cmdr_idxs.len() == 1 {
+        let i = cmdr_idxs[0];
+        if pack.flags[i] & FLAG_SINGLE_CMDR == 0 {
+            return vec![format!("ineligible commander: {}", pack.names.get(i))];
+        }
+        return vec![];
+    }
+
+    let a = cmdr_idxs[0];
+    let b = cmdr_idxs[1];
+    if a == b {
+        return vec![format!("duplicate commander: {}", pack.names.get(a))];
+    }
+    let ea = pack.flags[a] & FLAG_SINGLE_CMDR != 0;
+    let eb = pack.flags[b] & FLAG_SINGLE_CMDR != 0;
+    let ta = pack.trig_bits[a];
+    let tb = pack.trig_bits[b];
+
+    if ea && eb && (ta & TRIG_GENERIC_PARTNER != 0) && (tb & TRIG_GENERIC_PARTNER != 0) {
+        return vec![];
+    }
+    let (va, pwa) = partner_variants_from_oracle(pack.oracles.get(a));
+    let (vb, pwb) = partner_variants_from_oracle(pack.oracles.get(b));
+    if ea && eb && va.iter().any(|x| vb.contains(x)) {
+        return vec![];
+    }
+    let na = pack.names.get(a).to_ascii_lowercase();
+    let nb = pack.names.get(b).to_ascii_lowercase();
+    if ea && eb && pwa.contains(&nb) && pwb.contains(&na) {
+        return vec![];
+    }
+    if (ea && (ta & TRIG_CHOOSE_BG != 0) && (tb & TRIG_LEGENDARY_BG != 0))
+        || (eb && (tb & TRIG_CHOOSE_BG != 0) && (ta & TRIG_LEGENDARY_BG != 0))
+    {
+        return vec![];
+    }
+    if (ea && (ta & TRIG_DOCTORS_COMPANION != 0) && (tb & TRIG_IS_DOCTOR != 0))
+        || (eb && (tb & TRIG_DOCTORS_COMPANION != 0) && (ta & TRIG_IS_DOCTOR != 0))
+    {
+        return vec![];
+    }
+
+    vec![format!(
+        "invalid commander pairing: {} + {}",
+        pack.names.get(a),
+        pack.names.get(b)
+    )]
+}
+
+#[derive(Debug, Serialize)]
+pub struct GapComposition {
+    pub total: usize,
+    pub resolved: usize,
+    pub lands: usize,
+    pub mdfc_lands: usize,
+    pub creatures: usize,
+    pub noncreatures: usize,
+    pub effective_four_drops: usize,
+    pub color_counts: BTreeMap<String, usize>,
+    pub avg_mv_nonland: f64,
+    pub curve: BTreeMap<String, usize>,
+    pub game_changers_count: usize,
+    pub game_changers: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GapQuerySpec {
+    pub mode: String,
+    pub tags_all: Option<Vec<String>>,
+    pub any_tag_groups: Option<Vec<Vec<String>>>,
+    pub card_types: Option<Vec<String>>,
+    pub mv_max: Option<f32>,
+    pub ci: String,
+    pub no_gc: bool,
+    pub exclude_lands: bool,
+    pub for_deck: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GapFinding {
+    pub id: String,
+    pub severity: String,
+    pub summary: String,
+    pub query: Option<GapQuerySpec>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TagCount {
+    pub tag: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GapReportOut {
+    pub commanders: Vec<String>,
+    pub color_identity: String,
+    pub missing_from_oracle: Vec<String>,
+    pub legality_issues: Vec<String>,
+    pub composition: GapComposition,
+    pub role_counts: BTreeMap<String, usize>,
+    pub roles: BTreeMap<String, Vec<String>>,
+    pub top_functional_tags: Vec<TagCount>,
+    pub gaps: Vec<GapFinding>,
+}
+
+pub fn analyze_gaps(pack: &Pack, deck_text: &str) -> Result<GapReportOut, String> {
+    let parsed = parse_decklist_text(deck_text)?;
+    let mut missing = Vec::new();
+    let mut legality = Vec::new();
+    let mut add_issue = |msg: String| {
+        if !legality.contains(&msg) {
+            legality.push(msg);
+        }
+    };
+
+    let lookup_nonlegal_ci = |nm: &str| -> Option<u8> {
+        pack.nonlegal_ci
+            .get(&nm.trim().to_lowercase())
+            .or_else(|| pack.nonlegal_ci.get(&base_name(nm).to_lowercase()))
+            .copied()
+    };
+
+    let mut cmdr_idxs = Vec::new();
+    let mut ci_mask = 0u8;
+    let mut had_any_cmdr_card = false;
+    for nm in &parsed.commanders {
+        if let Some(i) = pack.lookup_card(nm) {
+            cmdr_idxs.push(i);
+            ci_mask |= pack.ci_bits[i];
+            had_any_cmdr_card = true;
+        } else if let Some(cb) = lookup_nonlegal_ci(nm) {
+            ci_mask |= cb;
+            had_any_cmdr_card = true;
+            add_issue(format!("not Commander-legal: {nm}"));
+        } else {
+            missing.push(nm.clone());
+        }
+    }
+    let ci_str = format_ci(ci_mask);
+
+    let mut main_idxs = Vec::new();
+    for (nm, _cat) in &parsed.mainboard {
+        if let Some(i) = pack.lookup_card(nm) {
+            main_idxs.push(i);
+        } else if lookup_nonlegal_ci(nm).is_some() {
+            add_issue(format!("not Commander-legal: {nm}"));
+        } else {
+            missing.push(nm.clone());
+        }
+    }
+
+    for iss in validate_commanders(pack, &cmdr_idxs, &parsed.commanders) {
+        add_issue(iss);
+    }
+    let total_submitted = parsed.commanders.len() + parsed.mainboard.len();
+    if total_submitted != 100 {
+        add_issue(format!("deck has {total_submitted} cards (Commander requires 100)"));
+    }
+
+    let mut all_idxs = cmdr_idxs.clone();
+    all_idxs.extend_from_slice(&main_idxs);
+
+    let mut counts: HashMap<usize, usize> = HashMap::new();
+    for &i in &all_idxs {
+        *counts.entry(i).or_insert(0) += 1;
+        if had_any_cmdr_card && (pack.ci_bits[i] & !ci_mask) != 0 {
+            add_issue(format!("outside commander color identity ({ci_str}): {}", pack.names.get(i)));
+        }
+    }
+    let mut dup_list: Vec<(String, usize)> = counts
+        .iter()
+        .filter(|&(&i, &cnt)| cnt > 1 && (pack.role_bits[i] & ROLE_RELENTLESS == 0))
+        .map(|(&i, &cnt)| (pack.names.get(i).to_string(), cnt))
+        .collect();
+    dup_list.sort_by(|a, b| a.0.cmp(&b.0));
+    for (nm, cnt) in dup_list {
+        add_issue(format!("duplicate non-basic card ({cnt}x): {nm}"));
+    }
+
+    // Composition & curve
+    let mut lands = 0usize;
+    let mut mdfc_lands = 0usize;
+    let mut creatures = 0usize;
+    let mut noncreatures = 0usize;
+    let mut eff_4 = 0usize;
+    let mut mvs: Vec<f64> = Vec::new();
+    let mut curve: BTreeMap<String, usize> = ["0-1", "2", "3", "4", "5", "6+"]
+        .into_iter()
+        .map(|k| (k.to_string(), 0))
+        .collect();
+    let mut color_counts: BTreeMap<String, usize> = ["W", "U", "B", "R", "G"]
+        .into_iter()
+        .map(|k| (k.to_string(), 0))
+        .collect();
+    let mut gcs = Vec::new();
+
+    for &i in &all_idxs {
+        if pack.flags[i] & FLAG_GC != 0 {
+            gcs.push(pack.names.get(i).to_string());
+        }
+    }
+    for &i in &main_idxs {
+        if pack.flags[i] & FLAG_IS_LAND != 0 {
+            lands += 1;
+            continue;
+        }
+        if pack.flags[i] & FLAG_MDFC_LAND != 0 {
+            mdfc_lands += 1;
+        }
+        let mv = (pack.cmc_x2[i] as f64) * 0.5;
+        mvs.push(mv);
+        let bkey = if mv <= 1.0 {
+            "0-1".to_string()
+        } else if mv >= 6.0 {
+            "6+".to_string()
+        } else {
+            format!("{}", mv as u32)
+        };
+        *curve.entry(bkey).or_insert(0) += 1;
+        if pack.role_bits[i] & ROLE_EFF_FOUR_DROP != 0 {
+            eff_4 += 1;
+        }
+        let tl_front = pack.type_lines.get(i).split(" // ").next().unwrap_or("");
+        if tl_front.contains("Creature") {
+            creatures += 1;
+        } else {
+            noncreatures += 1;
+        }
+        let cb = pack.color_bits[i];
+        for (bit, label) in [(1u8, "W"), (2, "U"), (4, "B"), (8, "R"), (16, "G")] {
+            if cb & bit != 0 {
+                *color_counts.entry(label.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // Expanded tag lookup helpers
+    let tag_docs = |slug: &str| -> HashSet<usize> {
+        pack.resolve_tag(slug)
+            .map(|tid| pack.docs_for_tag(tid, true))
+            .unwrap_or_default()
+    };
+    let t_draw_eng = tag_docs("draw-engine");
+    let t_rep_draw = tag_docs("repeatable-draw");
+    let t_draw_mat = tag_docs("draw-matters");
+    let t_sec_draw = tag_docs("second-draw-matters");
+    let t_draw_hate = tag_docs("draw-hate");
+    let t_rep_cre = tag_docs("repeatable-creature-tokens");
+    let t_rep_tok = tag_docs("repeatable-token-generator");
+    let t_tokfall = tag_docs("tokenfall");
+    let t_syn_tok = tag_docs("synergy-token");
+    let t_sweeper = tag_docs("sweeper");
+    let t_spot = tag_docs("spot-removal");
+    let t_rem_cre = tag_docs("removal-creature");
+    let t_phasing = tag_docs("phasing");
+    let t_counter = tag_docs("counterspell");
+    let t_hate_gy = tag_docs("hate-graveyard");
+    let t_sweep_gy = tag_docs("sweeper-graveyard");
+    let t_ramp = tag_docs("ramp");
+    let t_life = tag_docs("lifegain");
+    let t_drain = tag_docs("drain-life");
+    let t_lpay = tag_docs("life-payment");
+
+    let role_names = [
+        "draw_engine", "draw_matters", "second_draw_matters", "own_draw_damage", "own_draw_board",
+        "opponent_draw_trigger", "token_producer", "token_payoff", "board_wipe", "spot_removal",
+        "phasing_protection", "stack_counters", "graveyard_hate", "ramp", "lifegain", "self_life_loss",
+    ];
+    let mut roles: BTreeMap<String, Vec<String>> = role_names
+        .iter()
+        .map(|&r| (r.to_string(), Vec::new()))
+        .collect();
+    let mut ftag_counts: HashMap<u32, usize> = HashMap::new();
+
+    for &i in &all_idxs {
+        let nm = pack.names.get(i).to_string();
+        let rb = pack.role_bits[i];
+        for &tid in &pack.card_direct_tags[i] {
+            *ftag_counts.entry(tid).or_insert(0) += 1;
+        }
+        if t_draw_eng.contains(&i) || t_rep_draw.contains(&i) { roles.get_mut("draw_engine").unwrap().push(nm.clone()); }
+        if t_draw_mat.contains(&i) { roles.get_mut("draw_matters").unwrap().push(nm.clone()); }
+        if t_sec_draw.contains(&i) { roles.get_mut("second_draw_matters").unwrap().push(nm.clone()); }
+        if rb & ROLE_OWN_DRAW_DAMAGE != 0 { roles.get_mut("own_draw_damage").unwrap().push(nm.clone()); }
+        if rb & ROLE_OWN_DRAW_BOARD != 0 { roles.get_mut("own_draw_board").unwrap().push(nm.clone()); }
+        if rb & ROLE_OPP_DRAW_TRIGGER != 0 || t_draw_hate.contains(&i) { roles.get_mut("opponent_draw_trigger").unwrap().push(nm.clone()); }
+        if t_rep_cre.contains(&i) || t_rep_tok.contains(&i) { roles.get_mut("token_producer").unwrap().push(nm.clone()); }
+        if t_tokfall.contains(&i) || t_syn_tok.contains(&i) { roles.get_mut("token_payoff").unwrap().push(nm.clone()); }
+        let is_sw = t_sweeper.contains(&i);
+        if is_sw { roles.get_mut("board_wipe").unwrap().push(nm.clone()); }
+        if (t_spot.contains(&i) || t_rem_cre.contains(&i)) && !is_sw { roles.get_mut("spot_removal").unwrap().push(nm.clone()); }
+        if t_phasing.contains(&i) || rb & ROLE_PHASING != 0 { roles.get_mut("phasing_protection").unwrap().push(nm.clone()); }
+        if t_counter.contains(&i) || rb & ROLE_STACK_COUNTER != 0 { roles.get_mut("stack_counters").unwrap().push(nm.clone()); }
+        if t_hate_gy.contains(&i) || t_sweep_gy.contains(&i) { roles.get_mut("graveyard_hate").unwrap().push(nm.clone()); }
+        if t_ramp.contains(&i) { roles.get_mut("ramp").unwrap().push(nm.clone()); }
+        if t_life.contains(&i) || t_drain.contains(&i) { roles.get_mut("lifegain").unwrap().push(nm.clone()); }
+        if t_lpay.contains(&i) || rb & ROLE_SELF_LIFE_LOSS != 0 { roles.get_mut("self_life_loss").unwrap().push(nm.clone()); }
+    }
+
+    let role_counts: BTreeMap<String, usize> = roles.iter().map(|(k, v)| (k.clone(), v.len())).collect();
+    let mut top_tags_vec: Vec<(String, usize)> = ftag_counts
+        .into_iter()
+        .map(|(tid, cnt)| (pack.tag_slugs.get(tid as usize).to_string(), cnt))
+        .collect();
+    top_tags_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let top_functional_tags: Vec<TagCount> = top_tags_vec
+        .into_iter()
+        .take(15)
+        .map(|(tag, count)| TagCount { tag, count })
+        .collect();
+
+    let rc = |k: &str| *role_counts.get(k).unwrap_or(&0);
+    let mut gaps = Vec::new();
+    if rc("draw_engine") >= 10 && (rc("own_draw_damage") <= 3 || rc("own_draw_board") == 0 || rc("second_draw_matters") <= 1) {
+        gaps.push(GapFinding {
+            id: "own_draw_payoffs".into(),
+            severity: "high".into(),
+            summary: format!("High draw density ({} engines) with thin own-draw payoffs ({} damage, {} board).", rc("draw_engine"), rc("own_draw_damage"), rc("own_draw_board")),
+            query: Some(GapQuerySpec {
+                mode: "discover".into(),
+                tags_all: Some(vec!["draw-matters".into()]),
+                any_tag_groups: Some(vec![vec!["opponent-loses-life".into(), "repeatable-creature-tokens".into()]]),
+                card_types: Some(vec!["permanent".into()]),
+                mv_max: Some(4.0),
+                ci: ci_str.clone(),
+                no_gc: true,
+                exclude_lands: false,
+                for_deck: true,
+            }),
+        });
+    }
+    if rc("draw_engine") >= 10 && rc("own_draw_damage") <= 4 {
+        gaps.push(GapFinding {
+            id: "draw_engine_with_damage".into(),
+            severity: "medium".into(),
+            summary: "Consider dual-purpose draw engines that also deal damage/drain or build board presence standalone.".into(),
+            query: Some(GapQuerySpec {
+                mode: "find".into(),
+                tags_all: Some(vec!["draw-engine".into()]),
+                any_tag_groups: Some(vec![vec!["opponent-loses-life".into(), "repeatable-creature-tokens".into()]]),
+                card_types: Some(vec!["permanent".into()]),
+                mv_max: Some(4.0),
+                ci: ci_str.clone(),
+                no_gc: true,
+                exclude_lands: false,
+                for_deck: false,
+            }),
+        });
+    }
+    if rc("token_producer") >= 8 && rc("token_payoff") <= 5 {
+        gaps.push(GapFinding {
+            id: "token_payoffs".into(),
+            severity: "medium".into(),
+            summary: format!("High token generation ({}) with relatively few token payoffs ({}).", rc("token_producer"), rc("token_payoff")),
+            query: Some(GapQuerySpec {
+                mode: "find".into(),
+                tags_all: None,
+                any_tag_groups: Some(vec![
+                    vec!["tokenfall".into(), "synergy-token".into()],
+                    vec!["opponent-loses-life".into(), "draw-engine".into()],
+                ]),
+                card_types: Some(vec!["permanent".into()]),
+                mv_max: Some(4.0),
+                ci: ci_str.clone(),
+                no_gc: true,
+                exclude_lands: false,
+                for_deck: false,
+            }),
+        });
+    }
+    if rc("board_wipe") < 3 {
+        gaps.push(GapFinding {
+            id: "board_wipes".into(),
+            severity: "medium".into(),
+            summary: format!("Only {} board wipes; consider asymmetric or modal wipes.", rc("board_wipe")),
+            query: Some(GapQuerySpec {
+                mode: "find".into(),
+                tags_all: Some(vec!["sweeper".into()]),
+                any_tag_groups: None,
+                card_types: None,
+                mv_max: Some(5.0),
+                ci: ci_str.clone(),
+                no_gc: true,
+                exclude_lands: false,
+                for_deck: false,
+            }),
+        });
+    }
+    if rc("ramp") < 8 {
+        gaps.push(GapFinding {
+            id: "ramp".into(),
+            severity: "medium".into(),
+            summary: format!("Only {} ramp pieces detected (typical Commander baseline is 8-12).", rc("ramp")),
+            query: Some(GapQuerySpec {
+                mode: "find".into(),
+                tags_all: Some(vec!["ramp".into()]),
+                any_tag_groups: None,
+                card_types: None,
+                mv_max: Some(3.0),
+                ci: ci_str.clone(),
+                no_gc: true,
+                exclude_lands: true,
+                for_deck: false,
+            }),
+        });
+    }
+    if rc("spot_removal") < 6 {
+        gaps.push(GapFinding {
+            id: "spot_removal".into(),
+            severity: "medium".into(),
+            summary: format!("Only {} spot-removal spells detected (typical Commander baseline is 6-10).", rc("spot_removal")),
+            query: Some(GapQuerySpec {
+                mode: "find".into(),
+                tags_all: Some(vec!["spot-removal".into()]),
+                any_tag_groups: None,
+                card_types: None,
+                mv_max: Some(3.0),
+                ci: ci_str.clone(),
+                no_gc: true,
+                exclude_lands: false,
+                for_deck: false,
+            }),
+        });
+    }
+    if rc("graveyard_hate") < 2 {
+        gaps.push(GapFinding {
+            id: "graveyard_hate".into(),
+            severity: "low".into(),
+            summary: format!("Only {} graveyard-hate pieces.", rc("graveyard_hate")),
+            query: Some(GapQuerySpec {
+                mode: "find".into(),
+                tags_all: None,
+                any_tag_groups: Some(vec![vec!["hate-graveyard".into(), "sweeper-graveyard".into()]]),
+                card_types: None,
+                mv_max: Some(3.0),
+                ci: ci_str.clone(),
+                no_gc: true,
+                exclude_lands: false,
+                for_deck: false,
+            }),
+        });
+    }
+    if *curve.get("4").unwrap_or(&0) >= 16 && eff_4 >= 12 {
+        gaps.push(GapFinding {
+            id: "four_drop_crowding".into(),
+            severity: "medium".into(),
+            summary: format!("Heavy 4-MV cluster ({} total, {} effective sorcery-speed). Prefer MV <= 3 upgrades.", curve["4"], eff_4),
+            query: Some(GapQuerySpec {
+                mode: "discover".into(),
+                tags_all: None,
+                any_tag_groups: None,
+                card_types: None,
+                mv_max: Some(3.0),
+                ci: ci_str.clone(),
+                no_gc: true,
+                exclude_lands: true,
+                for_deck: true,
+            }),
+        });
+    }
+    if (ci_mask & 2 != 0) && rc("stack_counters") < 3 {
+        gaps.push(GapFinding {
+            id: "stack_counters".into(),
+            severity: "low".into(),
+            summary: format!("Blue deck with only {} stack counterspell(s).", rc("stack_counters")),
+            query: Some(GapQuerySpec {
+                mode: "find".into(),
+                tags_all: Some(vec!["counterspell".into()]),
+                any_tag_groups: None,
+                card_types: None,
+                mv_max: Some(3.0),
+                ci: ci_str.clone(),
+                no_gc: true,
+                exclude_lands: false,
+                for_deck: false,
+            }),
+        });
+    }
+    if rc("self_life_loss") >= 15 && rc("lifegain") < 3 {
+        gaps.push(GapFinding {
+            id: "lifegain_offset".into(),
+            severity: "low".into(),
+            summary: format!(
+                "High self-life-loss density ({}) with only {} lifegain/drain offset(s).",
+                rc("self_life_loss"),
+                rc("lifegain")
+            ),
+            query: Some(GapQuerySpec {
+                mode: "find".into(),
+                tags_all: None,
+                any_tag_groups: Some(vec![vec!["repeatable-lifegain".into(), "drain-life".into()]]),
+                card_types: Some(vec!["permanent".into()]),
+                mv_max: Some(4.0),
+                ci: ci_str.clone(),
+                no_gc: true,
+                exclude_lands: false,
+                for_deck: false,
+            }),
+        });
+    }
+    if gcs.len() > 3 {
+        gaps.push(GapFinding {
+            id: "game_changers_over_cap".into(),
+            severity: "high".into(),
+            summary: format!("Deck has {} Game Changers ({}), exceeding Bracket 3's max of 3.", gcs.len(), gcs.join(", ")),
+            query: None,
+        });
+    }
+
+    let avg_mv = if mvs.is_empty() {
+        0.0
+    } else {
+        (mvs.iter().sum::<f64>() / (mvs.len() as f64) * 100.0).round() / 100.0
+    };
+
+    Ok(GapReportOut {
+        commanders: parsed.commanders,
+        color_identity: ci_str,
+        missing_from_oracle: missing,
+        legality_issues: legality,
+        composition: GapComposition {
+            total: total_submitted,
+            resolved: all_idxs.len(),
+            lands,
+            mdfc_lands,
+            creatures,
+            noncreatures,
+            effective_four_drops: eff_4,
+            color_counts,
+            avg_mv_nonland: avg_mv,
+            curve,
+            game_changers_count: gcs.len(),
+            game_changers: gcs,
+        },
+        role_counts,
+        roles,
+        top_functional_tags,
+        gaps,
+    })
+}

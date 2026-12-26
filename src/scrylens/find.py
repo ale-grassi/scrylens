@@ -9,6 +9,7 @@ from typing import Any
 from .cards import (
     base_name,
     card_cmc,
+    card_image_urls,
     card_is_new_release,
     card_is_sleeper,
     card_layout_label,
@@ -16,6 +17,7 @@ from .cards import (
     card_oracle_text,
     card_pt_loyalty,
     parse_color_identity,
+    scryfall_card_url,
     validate_iso_date,
 )
 from .tags import OracleTagIndex
@@ -139,6 +141,7 @@ def query_cards(
     concept: str | None = None,
     sort_by: str | None = None,
     cache_dir: Path | str | None = None,
+    sidx: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Run deterministic structured filtering over Commander-legal paper cards."""
     req_oid_sets: list[set[str]] = []
@@ -234,7 +237,9 @@ def query_cards(
             continue
 
         faces = c.get("card_faces") or [{}]
+        img_front, img_back = card_image_urls(c)
         hits.append({
+            "id": c.get("id") or "",
             "name": cname,
             "oracle_id": oid,
             "mana_cost": card_mana_cost(c),
@@ -255,6 +260,9 @@ def query_cards(
             "edhrec_rank": c.get("edhrec_rank"),
             "game_changer": is_gc,
             "keywords": list(c.get("keywords") or []),
+            "image_url": img_front,
+            "back_image_url": img_back,
+            "scryfall_url": scryfall_card_url(c),
             "tags": sorted(tag_idx.tags_for_oid(oid)),
             "functional_tags": sorted(tag_idx.functional_tags_for_oid(oid)),
             "oracle": ot,
@@ -262,9 +270,10 @@ def query_cards(
 
     eff_sort = sort_by or ("relevance" if concept else "edhrec")
     if concept and hits:
-        from .index import CardSearchIndex
+        if sidx is None:
+            from .index import CardSearchIndex
 
-        sidx = CardSearchIndex(cache_dir=cache_dir, load_dense=False, quiet=True)
+            sidx = CardSearchIndex(cache_dir=cache_dir, load_dense=False, quiet=True)
         s_bm25 = sidx.score_bm25(concept)
         s_tf = sidx.score_tfidf_text(concept)
         max_b = float(s_bm25.max()) if len(s_bm25) else 1.0

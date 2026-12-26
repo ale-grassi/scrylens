@@ -1,0 +1,493 @@
+//! `scrylens_wasm` — Compact Rust -> WASM search & deck analysis engine (`extern "C"` linear-memory bridge).
+
+pub mod gaps;
+pub mod index;
+pub mod pack;
+pub mod query;
+pub mod text;
+
+use index::SearchIndex;
+use pack::Pack;
+use query::QueryRequest;
+use serde::Deserialize;
+use serde_json::json;
+use std::cell::RefCell;
+
+struct EngineState {
+    pack: Option<Pack>,
+    index: Option<SearchIndex>,
+    js_mask: Option<Vec<u8>>,
+    out_buf: Vec<u8>,
+}
+
+impl EngineState {
+    const fn new() -> Self {
+        Self {
+            pack: None,
+            index: None,
+            js_mask: None,
+            out_buf: Vec::new(),
+        }
+    }
+
+    fn set_ok<T: serde::Serialize>(&mut self, val: &T) -> i32 {
+        self.out_buf = serde_json::to_vec(val).unwrap_or_else(|e| {
+            format!("{{\"error\":\"serialize failed: {e}\"}}").into_bytes()
+        });
+        0
+    }
+
+    fn set_err(&mut self, msg: &str) -> i32 {
+        self.out_buf = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
+        1
+    }
+}
+
+thread_local! {
+    static STATE: RefCell<EngineState> = const { RefCell::new(EngineState::new()) };
+}
+
+fn read_input_slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn alloc(len: usize) -> *mut u8 {
+    let mut buf = Vec::<u8>::with_capacity(len.max(1));
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr
+}
+
+#[no_mangle]
+pub extern "C" fn dealloc(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() {
+        unsafe {
+            drop(Vec::from_raw_parts(ptr, 0, len.max(1)));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn out_ptr() -> *const u8 {
+    STATE.with(|st| st.borrow().out_buf.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn out_len() -> usize {
+    STATE.with(|st| st.borrow().out_buf.len())
+}
+
+#[no_mangle]
+pub extern "C" fn load_pack(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        match Pack::parse(bytes) {
+            Ok(p) => {
+                let meta = p.meta.clone();
+                s.pack = Some(p);
+                s.index = None;
+                s.js_mask = None;
+                s.set_ok(&meta)
+            }
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn build_index() -> i32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(ref p) = s.pack else {
+            return s.set_err("Pack not loaded");
+        };
+        let idx = SearchIndex::build(p);
+        let summary = json!({
+            "n_cards": idx.n_cards,
+            "tfidf_vocab": idx.tf_post.idf.len(),
+            "bm25_vocab": idx.bm_post.idf.len(),
+            "tag_vocab": idx.tag_idf.len(),
+        });
+        s.index = Some(idx);
+        s.set_ok(&summary)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn set_mask(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        if bytes.is_empty() {
+            s.js_mask = None;
+        } else {
+            s.js_mask = Some(bytes.to_vec());
+        }
+        s.set_ok(&json!({ "ok": true }))
+    })
+}
+
+/// Export all card oracle texts separated by `\x1e` so JS worker can run fast native `RegExp` filters.
+#[no_mangle]
+pub extern "C" fn get_oracles() -> i32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(ref p) = s.pack else {
+            return s.set_err("Pack not loaded");
+        };
+        let mut out = Vec::with_capacity(p.oracles.data.len() + p.n_cards);
+        for i in 0..p.n_cards {
+            if i > 0 {
+                out.push(0x1e);
+            }
+            out.extend_from_slice(p.oracles.get(i).as_bytes());
+        }
+        s.out_buf = out;
+        0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn find(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let req: QueryRequest = match serde_json::from_slice(bytes) {
+            Ok(r) => r,
+            Err(e) => return s.set_err(&format!("Invalid query JSON: {e}")),
+        };
+        let Some(ref p) = s.pack else {
+            return s.set_err("Pack not loaded");
+        };
+        let res = query::run_find(p, s.index.as_ref(), &req, s.js_mask.as_deref());
+        match res {
+            Ok(val) => s.set_ok(&val),
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn discover(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let req: QueryRequest = match serde_json::from_slice(bytes) {
+            Ok(r) => r,
+            Err(e) => return s.set_err(&format!("Invalid query JSON: {e}")),
+        };
+        let (Some(ref p), Some(ref idx)) = (&s.pack, &s.index) else {
+            return s.set_err("Index not ready yet");
+        };
+        let res = query::run_discover(p, idx, &req, s.js_mask.as_deref());
+        match res {
+            Ok(val) => s.set_ok(&val),
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn similar(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let req: QueryRequest = match serde_json::from_slice(bytes) {
+            Ok(r) => r,
+            Err(e) => return s.set_err(&format!("Invalid query JSON: {e}")),
+        };
+        let (Some(ref p), Some(ref idx)) = (&s.pack, &s.index) else {
+            return s.set_err("Index not ready yet");
+        };
+        let res = query::run_similar(p, idx, &req, s.js_mask.as_deref());
+        match res {
+            Ok(val) => s.set_ok(&val),
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct GapsReq {
+    deck: String,
+}
+
+#[no_mangle]
+pub extern "C" fn gaps(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let req: GapsReq = match serde_json::from_slice(bytes) {
+            Ok(r) => r,
+            Err(e) => return s.set_err(&format!("Invalid gaps JSON: {e}")),
+        };
+        let Some(ref p) = s.pack else {
+            return s.set_err("Pack not loaded");
+        };
+        match gaps::analyze_gaps(p, &req.deck) {
+            Ok(val) => s.set_ok(&val),
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct TagsReq {
+    query: Option<String>,
+    limit: Option<usize>,
+}
+
+#[no_mangle]
+pub extern "C" fn tags(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let req: TagsReq = match serde_json::from_slice(bytes) {
+            Ok(r) => r,
+            Err(e) => return s.set_err(&format!("Invalid tags JSON: {e}")),
+        };
+        let Some(ref p) = s.pack else {
+            return s.set_err("Pack not loaded");
+        };
+        let list = query::run_tags(p, req.query.as_deref().unwrap_or(""), req.limit.unwrap_or(50));
+        s.set_ok(&list)
+    })
+}
+
+#[derive(Deserialize)]
+struct DetailReq {
+    card: String,
+}
+
+#[no_mangle]
+pub extern "C" fn card_detail(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let req: DetailReq = match serde_json::from_slice(bytes) {
+            Ok(r) => r,
+            Err(e) => return s.set_err(&format!("Invalid card_detail JSON: {e}")),
+        };
+        let Some(ref p) = s.pack else {
+            return s.set_err("Pack not loaded");
+        };
+        match query::card_detail(p, s.index.as_ref(), &req.card) {
+            Ok(val) => s.set_ok(&val),
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_self_name_and_color_aliases() {
+        assert_eq!(
+            text::normalize_self_name("Sheoldred, the Apocalypse", "When Sheoldred enters, draw.", true),
+            "When CARDNAME enters, draw."
+        );
+        assert_eq!(
+            text::normalize_self_name("Destroy the Evidence", "Destroy target land.", false),
+            "Destroy target land."
+        );
+        assert_eq!(text::parse_color_identity_bits("esper").unwrap(), 1 | 2 | 4);
+        assert_eq!(text::parse_color_identity_bits("sultai").unwrap(), 2 | 4 | 16);
+        assert_eq!(text::parse_color_identity_bits("colorless").unwrap(), 0);
+        assert!(text::parse_color_identity_bits("notacolor").is_err());
+    }
+
+    #[test]
+    fn test_decklist_parser_edge_cases() {
+        let raw = "\u{feff}Commander (1)\n1 Atraxa, Praetors' Voice (CMM)\n\n1 Sol Ring (CMM) 123 *F*\n1 Arcane Signet #ramp\nSB: 1 Swan Song\n";
+        let d = gaps::parse_decklist_text(raw).unwrap();
+        assert_eq!(d.commanders, vec!["Atraxa, Praetors' Voice"]);
+        assert_eq!(d.mainboard.len(), 2);
+        assert_eq!(d.mainboard[0].0, "Sol Ring");
+        assert_eq!(d.mainboard[1].0, "Arcane Signet");
+    }
+
+    #[test]
+    fn test_archidekt_multi_tag_and_spaces_in_label() {
+        let raw = "1x Tymna the Weaver [Legends,Commander{top}] ^Have,#37d67a^\n1x Black Lotus [Maybeboard] ^Dont Have,#f47373^\n1x Teferi's Protection [Commander Protection]\n1X Sol Ring [Ramp] #fast\n";
+        let d = gaps::parse_decklist_text(raw).unwrap();
+        assert_eq!(d.commanders, vec!["Tymna the Weaver"]);
+        assert_eq!(
+            d.mainboard,
+            vec![
+                ("Teferi's Protection".to_string(), "Commander Protection".to_string()),
+                ("Sol Ring".to_string(), "Ramp".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_accented_foil_names_and_qty_cap() {
+        let raw = "Commander\n1 Lord of the Nazgûl *F*\n\nDeck\n1 Nazgûl *F*\n1 Dandân *F*\n1 Séance *F*\n";
+        let d = gaps::parse_decklist_text(raw).unwrap();
+        assert_eq!(d.commanders, vec!["Lord of the Nazgûl"]);
+        assert_eq!(d.mainboard.len(), 3);
+        assert_eq!(d.mainboard[0].0, "Nazgûl");
+        assert_eq!(d.mainboard[1].0, "Dandân");
+        assert_eq!(d.mainboard[2].0, "Séance");
+
+        assert!(gaps::parse_decklist_text("999999999 Sol Ring\n").is_err());
+        assert!(gaps::parse_decklist_text("0 Sol Ring\n").is_err());
+    }
+
+    fn write_str_col(vals: &[&str]) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut offsets = vec![0u32];
+        for s in vals {
+            data.extend_from_slice(s.as_bytes());
+            offsets.push(data.len() as u32);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        for o in offsets {
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        out.extend_from_slice(&data);
+        out
+    }
+
+    #[test]
+    fn test_slpk_pack_parse_index_discover_similar_and_gaps() {
+        let n = 3usize;
+        let meta = serde_json::to_vec(&json!({
+            "format": "SLPK",
+            "version": 1,
+            "built_at": "2026-12-27T00:00:00Z",
+            "oracle_updated_at": "2026-12-27",
+            "n_cards": n,
+            "n_tags": 1,
+            "n_game_changers": 0,
+            "n_nonlegal": 1
+        }))
+        .unwrap();
+
+        let mut fixed = Vec::new();
+        for i in 0..n {
+            let mut u = [0u8; 16];
+            u[0] = (i as u8) + 1;
+            fixed.extend_from_slice(&u);
+        }
+        for v in [6u16, 8, 4] {
+            fixed.extend_from_slice(&v.to_le_bytes()); // cmc_x2: 3, 4, 2
+        }
+        for v in [350u32, 4600, 1900] {
+            fixed.extend_from_slice(&v.to_le_bytes()); // edhrec_rank
+        }
+        for v in [20161111u32, 20221118, 20200424] {
+            fixed.extend_from_slice(&v.to_le_bytes()); // released
+        }
+        fixed.extend_from_slice(&[1 | 4, 4, 2]); // ci_bits: WB, B, U
+        fixed.extend_from_slice(&[1 | 4, 4, 2]); // color_bits
+        fixed.extend_from_slice(&[pack::FLAG_SINGLE_CMDR, pack::FLAG_SLEEPER, 0]); // flags
+        fixed.extend_from_slice(&[0, pack::ROLE_OWN_DRAW_DAMAGE, pack::ROLE_OWN_DRAW_BOARD]); // role_bits
+        fixed.extend_from_slice(&[pack::TRIG_YOU, pack::TRIG_YOU, pack::TRIG_YOU]); // trig_bits
+        for v in [4i16, 8, i16::MIN] {
+            fixed.extend_from_slice(&v.to_le_bytes()); // power_x2
+        }
+        for v in [4i16, 6, i16::MIN] {
+            fixed.extend_from_slice(&v.to_le_bytes()); // toughness_x2
+        }
+
+        let mut strings = Vec::new();
+        strings.extend(write_str_col(&["Tymna the Weaver", "Gixian Puppeteer", "Ominous Seas"]));
+        strings.extend(write_str_col(&["{1}{W}{B}", "{3}{B}", "{1}{U}"]));
+        strings.extend(write_str_col(&[
+            "Legendary Creature — Human Cleric",
+            "Creature — Phyrexian Warlock",
+            "Enchantment",
+        ]));
+        strings.extend(write_str_col(&["2/2", "4/3", ""]));
+        strings.extend(write_str_col(&["", "", ""]));
+        strings.extend(write_str_col(&["c16", "bro", "iko"]));
+        strings.extend(write_str_col(&["Lifelink Partner", "", "Cycling"]));
+        strings.extend(write_str_col(&[
+            "Lifelink\nPay X life and draw X cards.",
+            "Whenever you draw your second card each turn, each opponent loses 2 life and you gain 2 life.",
+            "Whenever you draw a card, put a foreshadow counter on Ominous Seas.",
+        ]));
+
+        // Tags section: 1 tag ("draw-matters") matching cards 1 and 2
+        let mut tags = Vec::new();
+        tags.extend_from_slice(&1u32.to_le_bytes());
+        tags.extend(write_str_col(&["draw-matters"]));
+        tags.extend(write_str_col(&["Triggers on card draw."]));
+        tags.extend_from_slice(&0u32.to_le_bytes()); // 0 edges
+        let postings = vec![2u8, 1u8, 1u8]; // count=2, delta1=1 (doc 1), delta2=1 (doc 2)
+        tags.extend_from_slice(&(postings.len() as u32).to_le_bytes());
+        tags.extend_from_slice(&postings);
+        let aliases = b"{}";
+        tags.extend_from_slice(&(aliases.len() as u32).to_le_bytes());
+        tags.extend_from_slice(aliases);
+
+        let nonlegal = serde_json::to_vec(&vec!["Black Lotus"]).unwrap();
+
+        let secs: Vec<(u32, Vec<u8>)> = vec![
+            (pack::SECTION_META, meta),
+            (pack::SECTION_FIXED, fixed),
+            (pack::SECTION_STRINGS, strings),
+            (pack::SECTION_TAGS, tags),
+            (pack::SECTION_NONLEGAL, nonlegal),
+        ];
+
+        let mut offset = 16 + secs.len() * 16;
+        offset = (offset + 7) & !7;
+        let mut table = Vec::new();
+        let mut body = Vec::new();
+        for (sid, sbytes) in secs {
+            table.extend_from_slice(&sid.to_le_bytes());
+            table.extend_from_slice(&(offset as u32).to_le_bytes());
+            table.extend_from_slice(&(sbytes.len() as u32).to_le_bytes());
+            table.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&sbytes);
+            offset += sbytes.len();
+            while offset & 7 != 0 {
+                body.push(0);
+                offset += 1;
+            }
+        }
+        let mut slpk = Vec::new();
+        slpk.extend_from_slice(pack::PACK_MAGIC);
+        slpk.extend_from_slice(&pack::PACK_VERSION.to_le_bytes());
+        slpk.extend_from_slice(&(n as u32).to_le_bytes());
+        slpk.extend_from_slice(&5u32.to_le_bytes());
+        slpk.extend_from_slice(&table);
+        slpk.extend_from_slice(&body);
+
+        let p = Pack::parse(&slpk).expect("parse valid SLPK");
+        assert_eq!(p.n_cards, 3);
+        let sidx = SearchIndex::build(&p);
+        let req = QueryRequest {
+            concept: Some("whenever you draw your second card each turn each opponent loses life".into()),
+            ci: Some("esper".into()),
+            top: Some(3),
+            ..Default::default()
+        };
+        let disc = query::run_discover(&p, &sidx, &req, None).expect("discover ok");
+        assert_eq!(disc.top[0].name, "Gixian Puppeteer");
+
+        let sim_req = QueryRequest {
+            like: Some(vec!["Gixian Puppeteer".into()]),
+            top: Some(2),
+            ..Default::default()
+        };
+        let sim = query::run_similar(&p, &sidx, &sim_req, None).expect("similar ok");
+        assert!(!sim.top.is_empty());
+
+        let rep = gaps::analyze_gaps(&p, "Commander\n1 Tymna the Weaver\n\nDeck\n1 Black Lotus\n").expect("gaps ok");
+        assert!(rep.missing_from_oracle.is_empty());
+        assert!(rep.legality_issues.iter().any(|s| s.contains("not Commander-legal")));
+    }
+}

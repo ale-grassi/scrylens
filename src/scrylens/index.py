@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 from collections import Counter
@@ -29,6 +30,7 @@ from .cards import (
     canonical_cid,
     card_cache_key,
     card_cmc,
+    card_image_urls,
     card_is_new_release,
     card_is_sleeper,
     card_layout_label,
@@ -37,10 +39,10 @@ from .cards import (
     card_pt_loyalty,
     embedding_code_hash,
     parse_color_identity,
+    scryfall_card_url,
     validate_iso_date,
 )
 from .config import CachePaths, atomic_write_text
-from .find import matches_type_filter
 from .refresh import full_embedding_code_hash, has_fastembed, has_model2vec
 from .tags import NON_FUNCTIONAL_TAG_EXTRA, NON_FUNCTIONAL_TAG_ROOTS, OracleTagIndex, load_oracle_tags
 
@@ -57,13 +59,14 @@ MTG_STOPWORDS = frozenset({
     "this", "that", "from", "or", "an", "if", "are", "was", "has", "have", "its", "their",
 })
 
-SLIM_SCHEMA_VERSION = 3
+SLIM_SCHEMA_VERSION = 4
 SLIM_CARD_FIELDS = (
-    "name", "oracle_id", "mana_cost", "cmc", "color_identity", "colors",
+    "id", "name", "oracle_id", "mana_cost", "cmc", "color_identity", "colors",
     "type_line", "oracle_text", "keywords", "power", "toughness", "loyalty", "defense",
     "set", "released_at", "reprint", "edhrec_rank", "game_changer",
     "legalities", "layout", "games", "set_type",
 )
+_CI_BIT_MAP = {"W": 1, "U": 2, "B": 4, "R": 8, "G": 16}
 
 
 def _atomic_save_npz(dest: Path, matrix: sparse.csr_matrix) -> None:
@@ -279,12 +282,15 @@ class CardSearchIndex:
             self.cids.append(canonical_cid(c.get("color_identity") or []))
 
         self._load_or_build_sparse_indices()
+        self.X_bm25_csc = self.X_bm25_tf.tocsc()
+        self._build_filter_arrays()
 
         self.emb_potion: np.ndarray | None = None
         self.emb_svd: np.ndarray | None = None
         self._potion_model = None
         self.bge_map: dict[str, np.ndarray] = {}
         self._bge_model = None
+        self._dense_lock = threading.Lock()
 
         if load_dense and self.use_disk_cache:
             self._load_dense_caches()
@@ -586,6 +592,82 @@ class CardSearchIndex:
         hint = f" Did you mean: {', '.join(close)}?" if close else ""
         raise ValueError(f"Card not found in Commander-legal DB: {name!r}.{hint}")
 
+    def _build_filter_arrays(self) -> None:
+        """Precompute compact numpy vectors once at load so `build_valid_mask` runs in ~1ms."""
+        n = self.n_cards
+        ci_bits = np.zeros(n, dtype=np.uint8)
+        cmc_arr = np.zeros(n, dtype=np.float32)
+        gc_arr = np.zeros(n, dtype=bool)
+        land_arr = np.zeros(n, dtype=bool)
+        perm_arr = np.zeros(n, dtype=bool)
+        noncre_arr = np.zeros(n, dtype=bool)
+        nonland_arr = np.zeros(n, dtype=bool)
+        reprint_arr = np.zeros(n, dtype=bool)
+        rel_arr = np.empty(n, dtype="<U10")
+        tl_front_low: list[str] = []
+        oid_to_idxs: dict[str, list[int]] = {}
+        perm_types = ("creature", "artifact", "enchantment", "planeswalker", "battle")
+
+        for i, c in enumerate(self.cards):
+            bits = 0
+            for col in c.get("color_identity") or []:
+                bits |= _CI_BIT_MAP.get(col, 0)
+            ci_bits[i] = bits
+            cmc_arr[i] = card_cmc(c)
+            gc_arr[i] = bool(c.get("game_changer", False))
+            reprint_arr[i] = bool(c.get("reprint", False))
+            rel_arr[i] = str(c.get("released_at") or "")[:10]
+            tl = (c.get("type_line") or "").split(" // ")[0].lower()
+            tl_front_low.append(tl)
+            is_land = "land" in tl
+            land_arr[i] = is_land
+            nonland_arr[i] = not is_land
+            perm_arr[i] = any(pt in tl for pt in perm_types)
+            noncre_arr[i] = ("creature" not in tl) and (not is_land)
+            oid_to_idxs.setdefault(self.oracle_ids[i], []).append(i)
+
+        self._ci_bits = ci_bits
+        self._cmc_arr = cmc_arr
+        self._gc_arr = gc_arr
+        self._land_arr = land_arr
+        self._perm_arr = perm_arr
+        self._noncre_arr = noncre_arr
+        self._nonland_arr = nonland_arr
+        self._reprint_arr = reprint_arr
+        self._rel_arr = rel_arr
+        self._tl_front_low = tl_front_low
+        self._oid_to_idxs = oid_to_idxs
+
+    def _type_mask(self, types: list[str]) -> np.ndarray:
+        """Vectorized mask matching any of `types` (identical semantics to `find.matches_type_filter`)."""
+        m = np.zeros(self.n_cards, dtype=bool)
+        for raw_t in types:
+            t = raw_t.strip().lower()
+            if not t:
+                continue
+            if t == "permanent":
+                m |= self._perm_arr
+            elif t == "noncreature":
+                m |= self._noncre_arr
+            elif t == "nonland":
+                m |= self._nonland_arr
+            else:
+                hits = [i for i, tl in enumerate(self._tl_front_low) if t in tl]
+                if hits:
+                    m[hits] = True
+        return m
+
+    def _oids_to_mask(self, oids: set[str]) -> np.ndarray:
+        m = np.zeros(self.n_cards, dtype=bool)
+        idxs: list[int] = []
+        for oid in oids:
+            found = self._oid_to_idxs.get(oid)
+            if found:
+                idxs.extend(found)
+        if idxs:
+            m[idxs] = True
+        return m
+
     def build_valid_mask(
         self,
         *,
@@ -604,75 +686,69 @@ class CardSearchIndex:
         new_only: bool = False,
     ) -> np.ndarray:
         mask = np.ones(self.n_cards, dtype=bool)
-        allowed_ci = parse_color_identity(ci) if ci is not None else None
-        rel_floor = validate_iso_date(released_after) if released_after else None
-        excl_low = {x.lower() for x in (exclude_names or set())}
-        excl_low |= {base_name(x).lower() for x in (exclude_names or set())}
-
-        def _resolve_or_raise(tag_name: str) -> str:
-            slug = self.tag_idx.resolve_slug(tag_name)
-            if slug:
-                return slug
-            close = difflib.get_close_matches(tag_name.lower(), list(self.tag_idx.by_slug.keys()), n=5, cutoff=0.55)
-            hint = f" Closest tags: {', '.join(close)}" if close else ""
-            raise ValueError(f"Unknown Scryfall oracle tag: {tag_name!r}.{hint}")
-
-        req_sets = [self.tag_idx.oids_for_tag(_resolve_or_raise(t), include_children=True) for t in (tags_all or [])]
-        any_sets = [
-            set().union(*(self.tag_idx.oids_for_tag(_resolve_or_raise(t), include_children=True) for t in grp))
-            for grp in (any_tag_groups or [])
-            if grp
-        ]
-        not_set: set[str] = set()
-        for t in tags_not or []:
-            not_set.update(self.tag_idx.oids_for_tag(_resolve_or_raise(t), include_children=True))
+        if ci is not None:
+            allowed_ci = parse_color_identity(ci)
+            allowed_bits = 0
+            for col in allowed_ci:
+                allowed_bits |= _CI_BIT_MAP.get(col, 0)
+            mask &= (self._ci_bits & np.uint8(~allowed_bits & 0x1F)) == 0
+        if no_gc:
+            mask &= ~self._gc_arr
+        if exclude_lands:
+            mask &= ~self._land_arr
+        if mv_min is not None:
+            mask &= self._cmc_arr >= float(mv_min)
+        if mv_max is not None:
+            mask &= self._cmc_arr <= float(mv_max)
+        if new_only:
+            mask &= ~self._reprint_arr
+        if released_after:
+            rel_floor = validate_iso_date(released_after)
+            mask &= self._rel_arr >= rel_floor
 
         want_types = [t.strip() for t in (card_types or []) if t.strip()]
+        if want_types:
+            mask &= self._type_mask(want_types)
         ban_types = [t.strip() for t in (not_types or []) if t.strip()]
+        if ban_types:
+            mask &= ~self._type_mask(ban_types)
 
-        for i, c in enumerate(self.cards):
-            if allowed_ci is not None and not set(c.get("color_identity") or []).issubset(allowed_ci):
-                mask[i] = False
-                continue
-            if no_gc and c.get("game_changer", False):
-                mask[i] = False
-                continue
-            tl_front = (c.get("type_line") or "").split(" // ")[0].lower()
-            if exclude_lands and "land" in tl_front:
-                mask[i] = False
-                continue
-            if excl_low and (c["name"].lower() in excl_low or base_name(c["name"]).lower() in excl_low):
-                mask[i] = False
-                continue
-            mv = card_cmc(c)
-            if mv_min is not None and mv < mv_min:
-                mask[i] = False
-                continue
-            if mv_max is not None and mv > mv_max:
-                mask[i] = False
-                continue
-            if want_types and not matches_type_filter(c, want_types):
-                mask[i] = False
-                continue
-            if ban_types and matches_type_filter(c, ban_types):
-                mask[i] = False
-                continue
-            if rel_floor and str(c.get("released_at") or "") < rel_floor:
-                mask[i] = False
-                continue
-            if new_only and bool(c.get("reprint", False)):
-                mask[i] = False
-                continue
-            oid = self.oracle_ids[i]
-            if req_sets and any(oid not in s for s in req_sets):
-                mask[i] = False
-                continue
-            if any_sets and any(oid not in s for s in any_sets):
-                mask[i] = False
-                continue
-            if not_set and oid in not_set:
-                mask[i] = False
-                continue
+        if exclude_names:
+            excl_idxs: list[int] = []
+            for nm in exclude_names:
+                i1 = self.lower_name_to_idx.get(nm.lower())
+                if i1 is not None:
+                    excl_idxs.append(i1)
+                i2 = self.lower_name_to_idx.get(base_name(nm).lower())
+                if i2 is not None:
+                    excl_idxs.append(i2)
+            if excl_idxs:
+                mask[excl_idxs] = False
+
+        if tags_all or any_tag_groups or tags_not:
+            def _resolve_or_raise(tag_name: str) -> str:
+                slug = self.tag_idx.resolve_slug(tag_name)
+                if slug:
+                    return slug
+                close = difflib.get_close_matches(tag_name.lower(), list(self.tag_idx.by_slug.keys()), n=5, cutoff=0.55)
+                hint = f" Closest tags: {', '.join(close)}" if close else ""
+                raise ValueError(f"Unknown Scryfall oracle tag: {tag_name!r}.{hint}")
+
+            for t in tags_all or []:
+                mask &= self._oids_to_mask(self.tag_idx.oids_for_tag(_resolve_or_raise(t), include_children=True))
+            for grp in any_tag_groups or []:
+                if not grp:
+                    continue
+                union_oids: set[str] = set()
+                for t in grp:
+                    union_oids.update(self.tag_idx.oids_for_tag(_resolve_or_raise(t), include_children=True))
+                mask &= self._oids_to_mask(union_oids)
+            if tags_not:
+                not_oids: set[str] = set()
+                for t in tags_not:
+                    not_oids.update(self.tag_idx.oids_for_tag(_resolve_or_raise(t), include_children=True))
+                mask &= ~self._oids_to_mask(not_oids)
+
         return mask
 
     # -------------------------------------------------------- scoring channels
@@ -684,7 +760,7 @@ class CardSearchIndex:
         q_counts = Counter(toks)
         scores = np.zeros(self.n_cards, dtype=np.float32)
         dl_norm = 1.0 - b + b * (self.bm25_doc_len / max(1.0, self.bm25_avgdl))
-        x_csc = self.X_bm25_tf.tocsc()
+        x_csc = self.X_bm25_csc
         for tok, qtf in q_counts.items():
             col = self.bm25_vocab.get(tok)
             if col is None:
@@ -792,11 +868,12 @@ class CardSearchIndex:
         if self.emb_potion is None or not query_text.strip() or not has_model2vec():
             return np.zeros(self.n_cards, dtype=np.float32)
         try:
-            if self._potion_model is None:
-                from model2vec import StaticModel  # type: ignore[import-not-found]
+            with self._dense_lock:
+                if self._potion_model is None:
+                    from model2vec import StaticModel  # type: ignore[import-not-found]
 
-                self._potion_model = StaticModel.from_pretrained("minishlab/potion-retrieval-32M")
-            qv = self._potion_model.encode([query_text], show_progress_bar=False).astype(np.float32)
+                    self._potion_model = StaticModel.from_pretrained("minishlab/potion-retrieval-32M")
+                qv = self._potion_model.encode([query_text], show_progress_bar=False).astype(np.float32)
             qv = normalize(qv, norm="l2", axis=1)[0]
             return (self.emb_potion @ qv).astype(np.float32)
         except Exception as e:
@@ -805,24 +882,25 @@ class CardSearchIndex:
 
     def ensure_bge(self, candidate_indices: Iterable[int]) -> None:
         cands = sorted({int(i) for i in candidate_indices})
-        missing = [i for i in cands if self.card_keys[i] not in self.bge_map]
-        if not missing:
-            return
-        if not has_fastembed():
-            raise RuntimeError("`--bge` requires optional dependency `fastembed`. Install with: pip install 'scrylens[bge]'")
-        from fastembed import TextEmbedding  # type: ignore[import-not-found]
+        with self._dense_lock:
+            missing = [i for i in cands if self.card_keys[i] not in self.bge_map]
+            if not missing:
+                return
+            if not has_fastembed():
+                raise RuntimeError("`--bge` requires optional dependency `fastembed`. Install with: pip install 'scrylens[bge]'")
+            from fastembed import TextEmbedding  # type: ignore[import-not-found]
 
-        if self._bge_model is None:
-            self._bge_model = TextEmbedding(
-                model_name="BAAI/bge-small-en-v1.5", threads=6, cache_dir=str(self.paths.fastembed_dir)
-            )
-        missing_texts = [build_card_search_texts(self.cards[i], token="CARDNAME")[0] for i in missing]
-        vecs = list(self._bge_model.embed(missing_texts, batch_size=64))
-        mat = normalize(np.vstack(vecs).astype(np.float32), norm="l2", axis=1).astype(np.float32)
-        for idx, vec in zip(missing, mat, strict=True):
-            self.bge_map[self.card_keys[idx]] = vec
-        if self.use_disk_cache:
-            self._save_bge_cache(self.paths.bge_cache)
+            if self._bge_model is None:
+                self._bge_model = TextEmbedding(
+                    model_name="BAAI/bge-small-en-v1.5", threads=6, cache_dir=str(self.paths.fastembed_dir)
+                )
+            missing_texts = [build_card_search_texts(self.cards[i], token="CARDNAME")[0] for i in missing]
+            vecs = list(self._bge_model.embed(missing_texts, batch_size=64))
+            mat = normalize(np.vstack(vecs).astype(np.float32), norm="l2", axis=1).astype(np.float32)
+            for idx, vec in zip(missing, mat, strict=True):
+                self.bge_map[self.card_keys[idx]] = vec
+            if self.use_disk_cache:
+                self._save_bge_cache(self.paths.bge_cache)
 
     def score_bge_candidates(
         self,
@@ -844,11 +922,12 @@ class CardSearchIndex:
                 raise RuntimeError("`--bge` requires optional dependency `fastembed`. Install with: pip install 'scrylens[bge]'")
             from fastembed import TextEmbedding  # type: ignore[import-not-found]
 
-            if self._bge_model is None:
-                self._bge_model = TextEmbedding(
-                    model_name="BAAI/bge-small-en-v1.5", threads=6, cache_dir=str(self.paths.fastembed_dir)
-                )
-            tv = next(self._bge_model.embed([query_text]))
+            with self._dense_lock:
+                if self._bge_model is None:
+                    self._bge_model = TextEmbedding(
+                        model_name="BAAI/bge-small-en-v1.5", threads=6, cache_dir=str(self.paths.fastembed_dir)
+                    )
+                tv = next(self._bge_model.embed([query_text]))
             q_vecs.append(normalize(np.asarray(tv, dtype=np.float32).reshape(1, -1))[0])
         if not q_vecs or not candidate_indices:
             return {}
@@ -896,12 +975,11 @@ class CardSearchIndex:
         pos = np.where(arr > min_score)[0]
         if len(pos) == 0:
             return []
-        if len(pos) > limit:
-            sub = arr[pos]
-            part = np.argpartition(sub, -limit)[-limit:]
-            pos = pos[part]
-        order = pos[np.argsort(-arr[pos])]
-        return [int(i) for i in order]
+        # Deterministic tie-breaking: score descending, then card index ascending
+        order_idx = np.lexsort((pos, -arr[pos]))
+        if len(order_idx) > limit:
+            order_idx = order_idx[:limit]
+        return [int(pos[k]) for k in order_idx]
 
     def format_card_row(
         self,
@@ -913,7 +991,9 @@ class CardSearchIndex:
         c = self.cards[idx]
         oid = self.oracle_ids[idx]
         faces = c.get("card_faces") or [{}]
+        img_front, img_back = card_image_urls(c)
         row: dict[str, Any] = {
+            "id": c.get("id") or "",
             "name": c["name"],
             "oracle_id": oid,
             "mana_cost": card_mana_cost(c),
@@ -934,6 +1014,9 @@ class CardSearchIndex:
             "edhrec_rank": c.get("edhrec_rank"),
             "game_changer": bool(c.get("game_changer", False)),
             "keywords": list(c.get("keywords") or []),
+            "image_url": img_front,
+            "back_image_url": img_back,
+            "scryfall_url": scryfall_card_url(c),
             "oracle": card_oracle_text(c),
         }
         if include_tags:

@@ -13,6 +13,7 @@ from typing import Any
 from .cards import (
     base_name,
     card_cmc,
+    card_image_urls,
     card_is_new_release,
     card_is_sleeper,
     card_layout_label,
@@ -21,10 +22,11 @@ from .cards import (
     card_pt_loyalty,
     load_oracle,
     parse_color_identity,
+    scryfall_card_url,
 )
 from .config import USER_AGENT, CachePaths, atomic_write_bytes
-from .decklist import parse_decklist
-from .tags import load_oracle_tags
+from .deck_sources import Deck, resolve_deck
+from .tags import OracleTagIndex, load_oracle_tags
 
 SPELLBOOK_COMBOS_URL = "https://backend.commanderspellbook.com/find-my-combos"
 SPELLBOOK_BRACKET_URL = "https://backend.commanderspellbook.com/estimate-bracket"
@@ -127,11 +129,12 @@ def canonicalize_spellbook_name(name: str, by_name: dict[str, dict[str, Any]] | 
 
 
 def _query_spellbook_with_map(
-    deck_path: Path | str,
+    deck_path: Deck | Path | str,
     extra_cards: list[str] | None = None,
     *,
     by_name: dict[str, dict[str, Any]] | None = None,
     cache_dir: Path | str | None = None,
+    refresh_deck: bool = False,
 ) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
     """Query Commander Spellbook across ALL result pages and return `(public_report, completes_map)`."""
     if by_name is None:
@@ -142,7 +145,8 @@ def _query_spellbook_with_map(
             except Exception:
                 by_name = None
 
-    cmdrs_raw, main_pairs = parse_decklist(deck_path)
+    deck = resolve_deck(deck_path, cache_dir=cache_dir, refresh=refresh_deck)
+    cmdrs_raw, main_pairs = deck.commanders, deck.mainboard
     main_raw = [n for n, _ in main_pairs] + list(extra_cards or [])
     cmdrs = [canonicalize_spellbook_name(c, by_name) for c in cmdrs_raw]
     main_names = [canonicalize_spellbook_name(n, by_name) for n in main_raw]
@@ -155,7 +159,7 @@ def _query_spellbook_with_map(
 
     distinct_submitted = len({n.lower() for n in cmdrs + main_names})
     out: dict[str, Any] = {
-        "deck": str(deck_path),
+        "deck": deck.source,
         "extra_cards": list(extra_cards or []),
         "submitted_cards": len(cmdrs) + len(main_names),
         "distinct_submitted_cards": distinct_submitted,
@@ -229,14 +233,17 @@ def _query_spellbook_with_map(
 
 
 def query_spellbook(
-    deck_path: Path | str,
+    deck_path: Deck | Path | str,
     extra_cards: list[str] | None = None,
     *,
     by_name: dict[str, dict[str, Any]] | None = None,
     cache_dir: Path | str | None = None,
+    refresh_deck: bool = False,
 ) -> dict[str, Any]:
     """Query Commander Spellbook `find-my-combos` (all pages) and `estimate-bracket` for a decklist."""
-    out, _ = _query_spellbook_with_map(deck_path, extra_cards=extra_cards, by_name=by_name, cache_dir=cache_dir)
+    out, _ = _query_spellbook_with_map(
+        deck_path, extra_cards=extra_cards, by_name=by_name, cache_dir=cache_dir, refresh_deck=refresh_deck
+    )
     return out
 
 
@@ -253,13 +260,15 @@ def screen_candidates(
     ci: str | None = None,
     no_gc: bool = False,
     exclude_lands: bool = False,
-    exclude_deck: Path | str | None = None,
+    exclude_deck: Deck | Path | str | None = None,
+    refresh_deck: bool = False,
     tags_all: list[str] | None = None,
     oracle_regexes: list[str] | None = None,
-    spellbook_deck: Path | str | None = None,
+    spellbook_deck: Deck | Path | str | None = None,
     test_add: list[str] | None = None,
     cache_dir: Path | str | None = None,
     by_name: dict[str, dict[str, Any]] | None = None,
+    tag_idx: OracleTagIndex | None = None,
 ) -> dict[str, Any]:
     """Screen candidate cards against local Scryfall Oracle, EDHREC pages, and Commander Spellbook."""
     allowed_ci = parse_color_identity(ci) if ci is not None else None
@@ -268,27 +277,27 @@ def screen_candidates(
 
     req_tag_oid_sets: list[set[str]] = []
     if tags_all:
-        tag_idx = load_oracle_tags(cache_dir=cache_dir)
+        t_idx = tag_idx if tag_idx is not None else load_oracle_tags(cache_dir=cache_dir)
         for t in tags_all:
-            slug = tag_idx.resolve_slug(t)
+            slug = t_idx.resolve_slug(t)
             if not slug:
                 raise ValueError(f"Unknown Scryfall oracle tag: {t!r}")
-            req_tag_oid_sets.append(tag_idx.oids_for_tag(slug, include_children=True))
+            req_tag_oid_sets.append(t_idx.oids_for_tag(slug, include_children=True))
     oracle_res = [re.compile(p, re.IGNORECASE) for p in (oracle_regexes or [])]
 
     by_name_lower = {k.lower(): v for k, v in by_name.items()}
     deck_excl: set[str] = set()
     if exclude_deck:
-        cmdrs, main_pairs = parse_decklist(exclude_deck)
+        excl_d = resolve_deck(exclude_deck, cache_dir=cache_dir, refresh=refresh_deck)
         unresolved: list[str] = []
-        for nm in cmdrs + [n for n, _ in main_pairs]:
+        for nm in excl_d.all_card_names:
             if nm not in by_name and base_name(nm) not in by_name and nm.lower() not in by_name_lower:
                 unresolved.append(nm)
             deck_excl.add(nm.lower())
             deck_excl.add(base_name(nm).lower())
         if unresolved:
             uniq = list(dict.fromkeys(unresolved))
-            print(f"[warn] Unresolved card(s) in --exclude-deck {exclude_deck}: {', '.join(uniq[:10])}", file=sys.stderr)
+            print(f"[warn] Unresolved card(s) in --exclude-deck {excl_d.source}: {', '.join(uniq[:10])}", file=sys.stderr)
 
     cand_meta: dict[str, dict[str, Any]] = {}
     cand_order: list[str] = []
@@ -345,6 +354,7 @@ def screen_candidates(
                 extra_cards=test_add,
                 by_name=by_name,
                 cache_dir=cache_dir,
+                refresh_deck=refresh_deck,
             )
         except Exception as e:
             spellbook_failed = True
@@ -384,7 +394,9 @@ def screen_candidates(
             combo_count = len(combo_hits)
             combo_partners = [c["cards"] for c in combo_hits[:3]]
 
+        img_front, img_back = card_image_urls(card)
         return {
+            "id": card.get("id") or "",
             "name": cname,
             "mana_cost": card_mana_cost(card),
             "cmc": card_cmc(card),
@@ -401,6 +413,9 @@ def screen_candidates(
             "edhrec_rank": card.get("edhrec_rank"),
             "completes_spellbook_combos": combo_count,
             "combo_partners": combo_partners,
+            "image_url": img_front,
+            "back_image_url": img_back,
+            "scryfall_url": scryfall_card_url(card),
             "oracle": raw_ot.replace("\n", " / "),
             **meta,
         }

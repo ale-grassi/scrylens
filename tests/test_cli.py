@@ -120,7 +120,7 @@ def test_cli_clean_errors_without_tracebacks(
 
     # invalid --ci and --released-after
     with pytest.raises(SystemExit) as exc:
-        main(["find", "--cache-dir", str(sample_cache), "--ci", "esper"])
+        main(["find", "--cache-dir", str(sample_cache), "--ci", "notacolor"])
     assert exc.value.code == 1
     assert "Invalid color identity" in capsys.readouterr().err
 
