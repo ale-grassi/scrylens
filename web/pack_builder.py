@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import json
 import struct
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
@@ -368,35 +369,13 @@ def build_site_bundle(
         old.unlink()
     (out / pack_filename).write_bytes(gz_pack)
 
-    # Copy static web assets and stamp content-hash cache busters across index.html & app.js
+    # Copy public runtime assets (worker.js, sample-deck.txt) without touching Vite's built index.html / assets/
     src_web = Path(web_src_dir) if web_src_dir is not None else Path(__file__).resolve().parent
-    asset_hashes: dict[str, str] = {}
-    for fname in ("style.css", "ui_helpers.js", "worker.js", "sample-deck.txt"):
-        src_f = src_web / fname
+    public_dir = src_web / "public"
+    for fname in ("worker.js", "sample-deck.txt"):
+        src_f = public_dir / fname if (public_dir / fname).exists() else src_web / fname
         if src_f.exists():
-            raw_asset = src_f.read_bytes()
-            asset_hashes[fname] = hashlib.sha256(raw_asset).hexdigest()[:8]
-            (out / fname).write_bytes(raw_asset)
-
-    src_app = src_web / "app.js"
-    if src_app.exists():
-        app_txt = src_app.read_text(encoding="utf-8")
-        if "ui_helpers.js" in asset_hashes:
-            app_txt = app_txt.replace('"./ui_helpers.js"', f'"./ui_helpers.js?v={asset_hashes["ui_helpers.js"]}"')
-        if "worker.js" in asset_hashes:
-            app_txt = app_txt.replace('"./worker.js"', f'"./worker.js?v={asset_hashes["worker.js"]}"')
-        app_bytes = app_txt.encode("utf-8")
-        asset_hashes["app.js"] = hashlib.sha256(app_bytes).hexdigest()[:8]
-        (out / "app.js").write_bytes(app_bytes)
-
-    src_index = src_web / "index.html"
-    if src_index.exists():
-        html = src_index.read_text(encoding="utf-8")
-        if "style.css" in asset_hashes:
-            html = html.replace('href="./style.css"', f'href="./style.css?v={asset_hashes["style.css"]}"')
-        if "app.js" in asset_hashes:
-            html = html.replace('src="./app.js"', f'src="./app.js?v={asset_hashes["app.js"]}"')
-        (out / "index.html").write_text(html, encoding="utf-8")
+            (out / fname).write_bytes(src_f.read_bytes())
 
     # Copy compiled WASM binary if provided or discoverable
     wasm_file: Path | None = None
@@ -428,6 +407,11 @@ def build_site_bundle(
         "wasm_bytes": wasm_bytes_len,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if not (out / "index.html").exists():
+        print(
+            f"Warning: {out / 'index.html'} not found — run `(cd web && npm run build)` before serving {out}.",
+            file=sys.stderr,
+        )
     return manifest
 
 

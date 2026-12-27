@@ -66,6 +66,18 @@ jobs:
       - name: Compile Rust WASM engine
         run: cargo build --locked --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build shadcn/ui React web app (Vite)
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
       - name: Build static pack & GitHub Pages bundle
         run: uv run python web/pack_builder.py --out web/dist
 

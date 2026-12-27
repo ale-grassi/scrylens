@@ -170,14 +170,17 @@ Pass `"args": ["mcp", "--ledger", "/path/to/triage.json"]` to also expose `scryl
 
 ## Static Web UI & Local WASM Build
 
-The static web UI in `web/` + `wasm/` deploys automatically to GitHub Pages via `.github/workflows/pages.yml` (refreshed daily with fresh Scryfall Oracle Cards, Oracle Tags, and Game Changers). To build locally:
+The static web UI in `web/` (React + TypeScript + Tailwind CSS v4 + [shadcn/ui](https://ui.shadcn.com/)) + `wasm/` (Rust -> WebAssembly) deploys automatically to GitHub Pages via `.github/workflows/pages.yml` (refreshed daily with fresh Scryfall Oracle Cards, Oracle Tags, and Game Changers). To build locally:
 
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo build --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
+(cd web && npm ci && npm run build)
 python web/pack_builder.py --out web/dist
 python -m http.server 4312 --bind 127.0.0.1 --directory web/dist
 ```
+
+> **Note:** Running `npm run dev` in `web/` serves only the React UI — for live Vite HMR against local data, run `python web/pack_builder.py --out web/public` once so `manifest.json`, `pack-*.bin.gz`, and `scrylens-*.wasm` are available in `web/public/`.
 
 ---
 

@@ -1,0 +1,1772 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertCircle,
+  BookmarkCheck,
+  ExternalLink,
+  LayoutGrid,
+  List,
+  Moon,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  Sun,
+  X,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
+import { Toaster } from "@/components/ui/sonner";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { CardDetailModal } from "@/components/CardDetailModal";
+import { CardGridSkeleton, CardResultsView } from "@/components/CardGrid";
+import { DeckGapsView } from "@/components/DeckGapsView";
+import { ManaSymbols } from "@/components/ManaText";
+import { TagsView } from "@/components/TagsView";
+import { TokenCombobox } from "@/components/TokenCombobox";
+import { TriageSheet } from "@/components/TriageSheet";
+import { useScrylensWorker } from "@/hooks/useScrylensWorker";
+import { useTriageStore } from "@/hooks/useTriageStore";
+import {
+  cardKey,
+  clearDeckHashFromUrl,
+  decodeDeckFragment,
+  readStateFromUrl,
+  resolveCiAlias,
+  SEARCH_DEFAULTS,
+  splitList,
+  validateRegex,
+  writeStateToUrl,
+} from "@/lib/deckCodec";
+import type {
+  CardHit,
+  CommittedDeck,
+  GapQuerySpec,
+  GapReport,
+  SearchResponse,
+  SearchState,
+  TabId,
+  TriageDecision,
+  ViewMode,
+} from "@/lib/types";
+import { cn } from "@/lib/utils";
+
+const VIEW_KEY = "scrylens-view-v1";
+const THEME_KEY = "scrylens-theme-v1";
+const DISCOVER_PAGE_SIZE = 48;
+const SIMILAR_PAGE_SIZE = 36;
+
+const STARTER_EXAMPLES: { label: string; patch: Partial<SearchState> }[] = [
+  {
+    label: "Second-draw drain (Esper)",
+    patch: { q: "whenever you draw your second card each turn each opponent loses life", ci: "WUB" },
+  },
+  { label: "Asymmetric wipes ≤5", patch: { tags: ["sweeper"], mv: "5", noGc: true } },
+  { label: "Draw-punishers", patch: { tags: ["draw-hate"], noGc: true } },
+  { label: "Draw-token sleepers", patch: { q: "create a creature token whenever you draw a card", sort: "sleeper" } },
+  { label: "Fast ramp ≤2", patch: { tags: ["ramp"], mv: "2", noLands: true, noGc: true } },
+];
+
+const PIP_STYLES: Record<string, string> = {
+  W: "border-[#f2e8b8] bg-[#f2e8b8] text-[#1a1812] shadow-sm",
+  U: "border-[#5da9ff] bg-[#5da9ff] text-[#071321] shadow-sm",
+  B: "border-[#c29dff] bg-[#9b72cf] text-white shadow-sm",
+  R: "border-[#ff8570] bg-[#e8634d] text-white shadow-sm",
+  G: "border-[#48b863] bg-[#48b863] text-[#06180a] shadow-sm",
+  C: "border-[#d6dce6] bg-[#c2c8d1] text-[#11151c] shadow-sm",
+};
+
+const PIP_NAMES: Record<string, string> = {
+  W: "White",
+  U: "Blue",
+  B: "Black",
+  R: "Red",
+  G: "Green",
+  C: "Colorless",
+};
+
+function loadSavedView(): ViewMode {
+  try {
+    return localStorage.getItem(VIEW_KEY) === "list" ? "list" : "grid";
+  } catch {
+    return "grid";
+  }
+}
+
+function loadSavedTheme(): "dark" | "light" {
+  try {
+    return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+export function App() {
+  const engine = useScrylensWorker();
+  const triage = useTriageStore();
+
+  const [theme, setTheme] = useState<"dark" | "light">(loadSavedTheme);
+  const [activeTab, setActiveTab] = useState<TabId>("discover");
+  const [viewMode, setViewMode] = useState<ViewMode>(loadSavedView);
+  const [triageOpen, setTriageOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+
+  // Unified Discover state + draft strings for text inputs (so typing before submit is never erased!)
+  const [search, setSearchState] = useState<SearchState>(SEARCH_DEFAULTS);
+  const [draftQ, setDraftQ] = useState("");
+  const [draftTags, setDraftTags] = useState("");
+  const [draftAny, setDraftAny] = useState("");
+  const [draftLike, setDraftLike] = useState("");
+  const [draftName, setDraftName] = useState("");
+  const [draftRx, setDraftRx] = useState("");
+  const [draftCi, setDraftCi] = useState("");
+
+  // Discover results
+  const [discoverItems, setDiscoverItems] = useState<CardHit[]>([]);
+  const [discoverMeta, setDiscoverMeta] = useState<{ total: number; shown: number; ms: number; inferred: string[]; boost: boolean } | null>(null);
+  const [discoverLimit, setDiscoverLimit] = useState(DISCOVER_PAGE_SIZE);
+  const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [discoverError, setDiscoverError] = useState("");
+  const [hasSearchedOnce, setHasSearchedOnce] = useState(false);
+
+  // Similar state
+  const [simCardsInput, setSimCardsInput] = useState("");
+  const [simCi, setSimCi] = useState("");
+  const [simMv, setSimMv] = useState("");
+  const [simType, setSimType] = useState("");
+  const [simNoGc, setSimNoGc] = useState(false);
+  const [simNoLands, setSimNoLands] = useState(true);
+  const [similarItems, setSimilarItems] = useState<CardHit[]>([]);
+  const [similarSeeds, setSimilarSeeds] = useState<string[]>([]);
+  const [similarLimit, setSimilarLimit] = useState(SIMILAR_PAGE_SIZE);
+  const [similarMeta, setSimilarMeta] = useState("");
+  const [similarLoading, setSimilarLoading] = useState(false);
+  const [similarError, setSimilarError] = useState("");
+  const [hasSearchedSimilar, setHasSearchedSimilar] = useState(false);
+
+  // Deck state
+  const [deckText, setDeckText] = useState("");
+  const [committedDeck, setCommittedDeck] = useState<CommittedDeck | null>(null);
+  const lastHashDeckRef = useRef<string | null>(null);
+
+  // Tags tab query
+  const [tagsQuery, setTagsQuery] = useState("");
+
+  // Modal state
+  const [modalOpen, setModalOpen] = useState(false);
+  const [modalSource, setModalSource] = useState<"discover" | "similar" | "custom">("discover");
+  const [modalCustomCards, setModalCustomCards] = useState<CardHit[]>([]);
+  const [modalIndex, setModalIndex] = useState(0);
+  const modalTriggerRef = useRef<HTMLElement | null>(null);
+
+  // Refs for keyboard focus, initial boot, queued searches during restart, and stale-response cancellation
+  const conceptInputRef = useRef<HTMLInputElement | null>(null);
+  const tagsInputRef = useRef<HTMLInputElement | null>(null);
+  const triageTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const initialBootDoneRef = useRef(false);
+  const pendingRunRef = useRef<"discover" | "similar" | null>(null);
+  const discoverSeqRef = useRef(0);
+  const similarSeqRef = useRef(0);
+  const simCardsInputRef = useRef(simCardsInput);
+  simCardsInputRef.current = simCardsInput;
+  const committedDeckRef = useRef<CommittedDeck | null>(null);
+  committedDeckRef.current = committedDeck;
+  const searchRef = useRef<SearchState>(search);
+  searchRef.current = search;
+
+  // Apply light/dark class on <html>
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  const syncDraftsFromState = useCallback((s: SearchState) => {
+    setDraftQ(s.q);
+    setDraftTags(s.tags.join(", "));
+    setDraftAny(s.any.map((g) => g.join(", ")).join("; "));
+    setDraftLike(s.like.join("; "));
+    setDraftName(s.name);
+    setDraftRx(s.rx);
+    setDraftCi(s.ci);
+  }, []);
+
+  const readDraftOverlay = useCallback(
+    (base: SearchState): SearchState => ({
+      ...base,
+      q: draftQ.trim(),
+      tags: splitList(draftTags, ","),
+      any: splitList(draftAny, ";")
+        .map((g) => splitList(g, ","))
+        .filter((g) => g.length > 0),
+      like: splitList(draftLike, ";"),
+      name: draftName.trim(),
+      rx: draftRx.trim(),
+      ci: draftCi.trim(),
+    }),
+    [draftQ, draftTags, draftAny, draftLike, draftName, draftRx, draftCi]
+  );
+
+  const rxError = useMemo(() => validateRegex(draftRx), [draftRx]);
+
+  // Execute Discover / Find in WASM
+  const executeDiscover = useCallback(
+    async (
+      st: SearchState,
+      limit: number,
+      opts: { clearError?: boolean; deckOverride?: CommittedDeck | null } = {}
+    ) => {
+      const { clearError = true, deckOverride } = opts;
+      if (clearError) engine.setEngineError("");
+
+      const rxErr = validateRegex(st.rx);
+      if (rxErr) {
+        setDiscoverError(rxErr);
+        setDiscoverItems([]);
+        setDiscoverMeta(null);
+        setFiltersOpen(true);
+        setHasSearchedOnce(true);
+        return;
+      }
+
+      setDiscoverError("");
+      const activeDeck = deckOverride !== undefined ? deckOverride : committedDeckRef.current;
+      const useDeck = Boolean(st.useDeck && activeDeck?.text);
+      const hasRankChannel = Boolean(st.q || st.like.length || useDeck);
+
+      const payload = {
+        concept: st.q || null,
+        tags: st.tags.length ? st.tags : null,
+        any_tags: st.any.length ? st.any : null,
+        like: st.like.length ? st.like : null,
+        for_deck_text: useDeck && activeDeck ? activeDeck.text : null,
+        oracle_regex: st.rx || null,
+        name_contains: st.name || null,
+        ci: st.ci || null,
+        mv_max: st.mv ? Number(st.mv) : null,
+        card_types: st.type ? [st.type] : null,
+        trigger_subject: st.trig || null,
+        no_gc: st.noGc,
+        exclude_lands: st.noLands ? true : null,
+        new_only: st.newOnly,
+        strict_structured: !st.boost,
+        sort: hasRankChannel ? st.sort : st.sort === "rrf" ? "edhrec" : st.sort,
+        top: limit,
+      };
+
+      const op = hasRankChannel ? "discover" : "find";
+      const seq = ++discoverSeqRef.current;
+      setDiscoverLoading(true);
+      const t0 = performance.now();
+      try {
+        const res = await engine.call<SearchResponse>(op, payload);
+        if (seq !== discoverSeqRef.current) return;
+        const ms = Math.round(performance.now() - t0);
+        setDiscoverItems(res.top || []);
+        setDiscoverMeta({
+          total: res.total_matches,
+          shown: res.shown,
+          ms,
+          inferred: res.inferred_tags || [],
+          boost: op === "discover" && st.boost,
+        });
+      } catch (err) {
+        if (seq !== discoverSeqRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setDiscoverError(msg);
+        engine.setEngineError(msg);
+      } finally {
+        if (seq === discoverSeqRef.current) {
+          setDiscoverLoading(false);
+          setHasSearchedOnce(true);
+        }
+      }
+    },
+    [engine]
+  );
+
+  // Unified search updater: preserves unsubmitted draft inputs unless reset=true
+  const updateSearch = useCallback(
+    (
+      patch: Partial<SearchState>,
+      opts: { reset?: boolean; push?: boolean; run?: boolean; tab?: TabId } = {}
+    ) => {
+      const { reset = false, push = false, run = true, tab } = opts;
+      const base = reset ? SEARCH_DEFAULTS : readDraftOverlay(searchRef.current);
+      const next: SearchState = { ...base, ...patch };
+      const targetTab = tab ?? activeTab;
+      if (tab) setActiveTab(tab);
+      setSearchState(next);
+      syncDraftsFromState(next);
+      setDiscoverLimit(DISCOVER_PAGE_SIZE);
+      writeStateToUrl(next, targetTab, viewMode, similarSeeds, push);
+      if (run) {
+        if (engine.isReady) {
+          pendingRunRef.current = null;
+          executeDiscover(next, DISCOVER_PAGE_SIZE);
+        } else {
+          pendingRunRef.current = "discover";
+        }
+      }
+    },
+    [activeTab, engine.isReady, executeDiscover, readDraftOverlay, similarSeeds, syncDraftsFromState, viewMode]
+  );
+
+  // Execute Similar search
+  const executeSimilar = useCallback(
+    async (
+      seedsRaw: string,
+      limit: number,
+      push = false,
+      overrides?: { ci?: string; mv?: string; type?: string; noGc?: boolean; noLands?: boolean }
+    ) => {
+      const seeds = splitList(seedsRaw, ";");
+      if (!seeds.length) {
+        engine.setEngineError("Enter at least one card name to search similar cards.");
+        return;
+      }
+      engine.setEngineError("");
+      setSimilarError("");
+      setSimilarSeeds(seeds);
+      writeStateToUrl(searchRef.current, "similar", viewMode, seeds, push);
+      if (!engine.isReady) {
+        pendingRunRef.current = "similar";
+        return;
+      }
+      pendingRunRef.current = null;
+      const seq = ++similarSeqRef.current;
+      setSimilarLoading(true);
+      const t0 = performance.now();
+      const useCi = overrides?.ci !== undefined ? overrides.ci : simCi;
+      const useMv = overrides?.mv !== undefined ? overrides.mv : simMv;
+      const useType = overrides?.type !== undefined ? overrides.type : simType;
+      const useNoGc = overrides?.noGc !== undefined ? overrides.noGc : simNoGc;
+      const useNoLands = overrides?.noLands !== undefined ? overrides.noLands : simNoLands;
+      try {
+        const res = await engine.call<SearchResponse>("similar", {
+          like: seeds,
+          ci: useCi.trim() || null,
+          mv_max: useMv ? Number(useMv) : null,
+          card_types: useType ? [useType] : null,
+          no_gc: useNoGc,
+          exclude_lands: useNoLands ? true : null,
+          top: limit,
+        });
+        if (seq !== similarSeqRef.current) return;
+        const ms = Math.round(performance.now() - t0);
+        setSimilarItems(res.top || []);
+        setHasSearchedSimilar(true);
+        setSimilarMeta(`Top ${res.shown} cards similar to ${seeds.join(", ")} · ${ms} ms`);
+      } catch (err) {
+        if (seq !== similarSeqRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setSimilarError(msg);
+        engine.setEngineError(msg);
+      } finally {
+        if (seq === similarSeqRef.current) {
+          setSimilarLoading(false);
+        }
+      }
+    },
+    [engine, simCi, simMv, simNoGc, simNoLands, simType, viewMode]
+  );
+
+  // Analyze deck text
+  const analyzeDeckText = useCallback(
+    async (textToAnalyze: string, { fromHash = false }: { fromHash?: boolean } = {}): Promise<{ ok: boolean; err: string | null; deck: CommittedDeck | null }> => {
+      const trimmed = textToAnalyze.trim();
+      if (!trimmed) {
+        const msg = "Paste a decklist, try the sample deck, or load a file first.";
+        engine.setEngineError(msg);
+        return { ok: false, err: msg, deck: null };
+      }
+      engine.setEngineError("");
+      try {
+        const rep = await engine.call<GapReport>("gaps", { deck: trimmed });
+        const committed: CommittedDeck = { text: trimmed, report: rep };
+        setCommittedDeck(committed);
+        committedDeckRef.current = committed;
+        if (!fromHash && lastHashDeckRef.current !== null && trimmed !== lastHashDeckRef.current) {
+          clearDeckHashFromUrl();
+          lastHashDeckRef.current = null;
+        }
+        if (!fromHash && searchRef.current.useDeck) {
+          executeDiscover(searchRef.current, discoverLimit, { deckOverride: committed });
+        }
+        return { ok: true, err: null, deck: committed };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        engine.setEngineError(msg);
+        return { ok: false, err: msg, deck: null };
+      }
+    },
+    [discoverLimit, engine, executeDiscover]
+  );
+
+  // Load #deck=... fragment
+  const loadDeckFromHash = useCallback(
+    async ({ switchTab = true }: { switchTab?: boolean } = {}) => {
+      const hash = window.location.hash || "";
+      if (!hash.startsWith("#deck=")) return { attempted: false, ok: false, deck: null as CommittedDeck | null };
+      try {
+        const txt = await decodeDeckFragment(hash.slice("#deck=".length));
+        lastHashDeckRef.current = txt.trim();
+        setDeckText(txt);
+        if (switchTab) setActiveTab("deck");
+        const res = await analyzeDeckText(txt, { fromHash: true });
+        return { attempted: true, ok: res.ok, deck: res.deck };
+      } catch (err) {
+        engine.setEngineError(`Could not decode #deck= URL fragment: ${err instanceof Error ? err.message : String(err)}`);
+        return { attempted: true, ok: false, deck: null as CommittedDeck | null };
+      }
+    },
+    [analyzeDeckText, engine]
+  );
+
+  // Initial boot once WASM is ready (runs ONCE per page load; preserves drafts typed during load!)
+  useEffect(() => {
+    if (engine.readyCount === 0 || initialBootDoneRef.current) return;
+    initialBootDoneRef.current = true;
+
+    (async () => {
+      const { next, explicitTab, simParam, viewParam } = readStateFromUrl();
+      if (draftQ.trim() && !next.q) next.q = draftQ.trim();
+      if (draftName.trim() && !next.name) next.name = draftName.trim();
+
+      if (viewParam) setViewMode(viewParam);
+      setSearchState(next);
+      syncDraftsFromState(next);
+
+      const hashRes = await loadDeckFromHash({ switchTab: !explicitTab });
+      const targetTab: TabId = explicitTab ?? (hashRes.attempted ? "deck" : "discover");
+      setActiveTab(targetTab);
+
+      if (simParam) {
+        setSimCardsInput(simParam);
+        if (targetTab === "similar") {
+          executeSimilar(simParam, SIMILAR_PAGE_SIZE, false);
+        }
+      }
+      await executeDiscover(next, DISCOVER_PAGE_SIZE, {
+        clearError: !(hashRes.attempted && !hashRes.ok),
+        deckOverride: hashRes.deck,
+      });
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [engine.readyCount]);
+
+  // Flush any search queued while the WASM worker was restarting
+  useEffect(() => {
+    if (engine.readyCount <= 1 || !initialBootDoneRef.current) return;
+    const pending = pendingRunRef.current;
+    if (!pending) return;
+    pendingRunRef.current = null;
+    if (pending === "discover") {
+      executeDiscover(searchRef.current, DISCOVER_PAGE_SIZE);
+    } else if (pending === "similar" && simCardsInputRef.current.trim()) {
+      executeSimilar(simCardsInputRef.current, SIMILAR_PAGE_SIZE, false);
+    }
+  }, [engine.readyCount, executeDiscover, executeSimilar]);
+
+  // Browser back/forward & hashchange listeners
+  useEffect(() => {
+    const onPopState = () => {
+      const { next, explicitTab, simParam, viewParam } = readStateFromUrl();
+      if (viewParam) setViewMode(viewParam);
+      const hasDeckHash = (window.location.hash || "").startsWith("#deck=");
+      const tab: TabId = explicitTab ?? (hasDeckHash ? "deck" : "discover");
+      setActiveTab(tab);
+      setSearchState(next);
+      syncDraftsFromState(next);
+      setDiscoverLimit(DISCOVER_PAGE_SIZE);
+      setSimilarLimit(SIMILAR_PAGE_SIZE);
+      if (simParam !== null) setSimCardsInput(simParam);
+      if (!engine.isReady) {
+        if (tab === "discover") pendingRunRef.current = "discover";
+        else if (tab === "similar") pendingRunRef.current = "similar";
+        return;
+      }
+      if (tab === "deck" && hasDeckHash) {
+        loadDeckFromHash({ switchTab: true });
+      } else if (tab === "similar" && (simParam || simCardsInputRef.current).trim()) {
+        executeSimilar(simParam ?? simCardsInputRef.current, SIMILAR_PAGE_SIZE, false);
+      } else if (tab === "discover") {
+        executeDiscover(next, DISCOVER_PAGE_SIZE);
+      }
+    };
+
+    const onHashChange = () => {
+      if (engine.isReady) loadDeckFromHash({ switchTab: true });
+    };
+
+    window.addEventListener("popstate", onPopState);
+    window.addEventListener("hashchange", onHashChange);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("hashchange", onHashChange);
+    };
+  }, [engine.isReady, executeDiscover, executeSimilar, loadDeckFromHash, syncDraftsFromState]);
+
+  // Global `/` shortcut to focus active search input
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || modalOpen) return;
+      const tag = (document.activeElement?.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "/") {
+        e.preventDefault();
+        if (activeTab === "tags") tagsInputRef.current?.focus();
+        else if (activeTab === "discover") conceptInputRef.current?.focus();
+        else if (activeTab === "similar") document.getElementById("sim-cards")?.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [activeTab, modalOpen]);
+
+  // Helpers for comboboxes
+  const searchTagsCombo = useCallback(
+    (tok: string) => {
+      const q = tok.toLowerCase();
+      const prefix = [];
+      const sub = [];
+      for (const t of engine.allTags) {
+        if (t.slug.startsWith(q)) prefix.push(t);
+        else if (t.slug.includes(q)) sub.push(t);
+      }
+      return [...prefix, ...sub].slice(0, 12).map((t) => ({
+        value: t.slug,
+        label: t.slug,
+        meta: `${t.cards.toLocaleString()} cards`,
+      }));
+    },
+    [engine.allTags]
+  );
+
+  const searchCardNamesCombo = useCallback(
+    async (tok: string) => {
+      if (!engine.isReady || tok.length < 2) return [];
+      const res = await engine.call<SearchResponse>("find", { name_contains: tok, top: 40, sort: "edhrec" });
+      const q = tok.toLowerCase();
+      const score = (s: string) => (s === q ? 0 : s.startsWith(q) ? 1 : s.includes(` ${q}`) ? 2 : 3);
+      return (res.top || [])
+        .slice()
+        .sort((a, b) => {
+          const d = score(a.name.toLowerCase()) - score(b.name.toLowerCase());
+          return d !== 0 ? d : (a.edhrec_rank || 999999) - (b.edhrec_rank || 999999);
+        })
+        .slice(0, 10)
+        .map((c) => ({
+          value: c.name,
+          label: c.name,
+          meta: c.mana_cost || c.type_line.split(" — ")[0],
+        }));
+    },
+    [engine]
+  );
+
+  // Navigation & cross-tab actions
+  const handleViewModeChange = (mode: string) => {
+    if (mode !== "grid" && mode !== "list") return;
+    setViewMode(mode);
+    try {
+      localStorage.setItem(VIEW_KEY, mode);
+    } catch {
+      // ignore
+    }
+    writeStateToUrl(search, activeTab, mode, similarSeeds, false);
+  };
+
+  const handleTabChange = (nextTab: string) => {
+    if (nextTab !== "discover" && nextTab !== "similar" && nextTab !== "deck" && nextTab !== "tags") return;
+    setActiveTab(nextTab);
+    writeStateToUrl(search, nextTab, viewMode, similarSeeds, false);
+  };
+
+  const jumpToSimilar = useCallback(
+    (cardName: string) => {
+      setActiveTab("similar");
+      setSimCardsInput(cardName);
+      setSimilarLimit(SIMILAR_PAGE_SIZE);
+      executeSimilar(cardName, SIMILAR_PAGE_SIZE, true);
+    },
+    [executeSimilar]
+  );
+
+  const addTagToSearch = useCallback(
+    (slug: string) => {
+      const cur = searchRef.current;
+      const nextTags = cur.tags.includes(slug) ? cur.tags : [...cur.tags, slug];
+      updateSearch({ tags: nextTags }, { push: true, tab: "discover" });
+    },
+    [updateSearch]
+  );
+
+  const searchOnlyTag = useCallback(
+    (slug: string) => {
+      updateSearch({ tags: [slug] }, { reset: true, push: true, tab: "discover" });
+    },
+    [updateSearch]
+  );
+
+  const handleCardDecide = useCallback(
+    (card: CardHit, dec: TriageDecision) => {
+      triage.setDecision(card, dec);
+    },
+    [triage.setDecision]
+  );
+
+  const handleOpenDiscoverCard = useCallback((idx: number, el: HTMLElement | null) => {
+    modalTriggerRef.current = el;
+    setModalSource("discover");
+    setModalIndex(idx);
+    setModalOpen(true);
+  }, []);
+
+  const handleOpenSimilarCard = useCallback((idx: number, el: HTMLElement | null) => {
+    modalTriggerRef.current = el;
+    setModalSource("similar");
+    setModalIndex(idx);
+    setModalOpen(true);
+  }, []);
+
+  const handlePipToggle = (col: string) => {
+    const resolved = resolveCiAlias(draftCi);
+    let nextCi = "";
+    if (col === "C") {
+      nextCi = resolved === "C" ? "" : "C";
+    } else {
+      const set = new Set(resolved === "C" ? [] : resolved.split("").filter((c) => "WUBRG".includes(c)));
+      if (set.has(col)) set.delete(col);
+      else set.add(col);
+      nextCi = ["W", "U", "B", "R", "G"].filter((c) => set.has(c)).join("");
+    }
+    updateSearch({ ci: nextCi }, { push: false });
+  };
+
+  const handleLoadDeckFile = async (text: string): Promise<string | null> => {
+    setDeckText(text);
+    clearDeckHashFromUrl();
+    lastHashDeckRef.current = null;
+    const res = await analyzeDeckText(text);
+    return res.err;
+  };
+
+  const handleLoadSampleDeck = async () => {
+    try {
+      const resp = await fetch("./sample-deck.txt");
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} loading sample deck`);
+      const text = await resp.text();
+      setDeckText(text);
+      clearDeckHashFromUrl();
+      lastHashDeckRef.current = null;
+      await analyzeDeckText(text);
+    } catch (err) {
+      engine.setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleClearDeck = () => {
+    setDeckText("");
+    setCommittedDeck(null);
+    committedDeckRef.current = null;
+    lastHashDeckRef.current = null;
+    clearDeckHashFromUrl();
+    if (search.useDeck) {
+      updateSearch({ useDeck: false }, { push: false });
+    }
+  };
+
+  const handleApplyGapQuery = (q: GapQuerySpec) => {
+    const hasCmdr = Boolean(committedDeck && committedDeck.report.commanders.length > 0);
+    updateSearch(
+      {
+        tags: q.tags_all || [],
+        any: q.any_tag_groups || [],
+        ci: hasCmdr ? q.ci || "" : "",
+        mv: q.mv_max != null ? String(q.mv_max) : "",
+        type: q.card_types?.[0] || "",
+        noGc: Boolean(q.no_gc),
+        noLands: Boolean(q.exclude_lands),
+        useDeck: Boolean(committedDeck),
+        boost: false,
+        sort: "rrf",
+      },
+      { reset: true, push: true, tab: "discover" }
+    );
+  };
+
+  const handleDeckDiscoveryShortcut = async (sortMode: string, newOnly: boolean) => {
+    let deck = committedDeck;
+    if (!deck && deckText.trim()) {
+      const res = await analyzeDeckText(deckText);
+      if (!res.ok) return;
+      deck = res.deck;
+    }
+    if (!deck) {
+      engine.setEngineError("Analyze a decklist first.");
+      return;
+    }
+    updateSearch(
+      { noGc: true, noLands: true, newOnly, useDeck: true, sort: sortMode },
+      { reset: true, push: true, tab: "discover" }
+    );
+  };
+
+  const openModalFrom = (source: "discover" | "similar" | "custom", idx: number, trigger: HTMLElement | null, customList?: CardHit[]) => {
+    modalTriggerRef.current = trigger;
+    setModalSource(source);
+    if (customList) setModalCustomCards(customList);
+    setModalIndex(idx);
+    setModalOpen(true);
+  };
+
+  const activeModalCards =
+    modalSource === "discover" ? discoverItems : modalSource === "similar" ? similarItems : modalCustomCards;
+
+  const closeModalAndRestoreFocus = () => {
+    const cur = activeModalCards[modalIndex];
+    setModalOpen(false);
+    setTimeout(() => {
+      if (cur) {
+        const el = document.querySelector<HTMLElement>(
+          `[data-card-key="${CSS.escape(cardKey(cur.name))}"] .card-name-btn`
+        );
+        if (el) {
+          el.scrollIntoView({ block: "nearest" });
+          el.focus();
+          return;
+        }
+      }
+      if (modalTriggerRef.current && document.contains(modalTriggerRef.current)) {
+        modalTriggerRef.current.focus();
+      }
+    }, 30);
+  };
+
+  const inspectCardNames = async (names: string[], clickedIndex: number, trigger: HTMLElement | null = null) => {
+    try {
+      const details = await Promise.all(
+        names.map((nm) => engine.call<CardHit>("card_detail", { card: nm }).catch(() => null))
+      );
+      const valid = details.filter((c): c is CardHit => c !== null);
+      if (!valid.length) return;
+      const target = names[clickedIndex];
+      const startIdx = Math.max(0, valid.findIndex((c) => cardKey(c.name) === cardKey(target)));
+      openModalFrom("custom", startIdx, trigger, valid);
+    } catch (err) {
+      engine.setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // Active filter pills + advanced count
+  const activePills = useMemo(() => {
+    const list: { key: string; label: string; clear: () => void }[] = [];
+    if (search.ci) list.push({ key: "ci", label: `CI: ${search.ci}`, clear: () => updateSearch({ ci: "" }) });
+    for (const t of search.tags) {
+      list.push({
+        key: `t-${t}`,
+        label: `tag: ${t}`,
+        clear: () => updateSearch({ tags: search.tags.filter((x) => x !== t) }),
+      });
+    }
+    search.any.forEach((grp, idx) => {
+      list.push({
+        key: `any-${idx}`,
+        label: `any: ${grp.join(" | ")}`,
+        clear: () => updateSearch({ any: search.any.filter((_, i) => i !== idx) }),
+      });
+    });
+    for (const l of search.like) {
+      list.push({
+        key: `like-${l}`,
+        label: `like: ${l}`,
+        clear: () => updateSearch({ like: search.like.filter((x) => x !== l) }),
+      });
+    }
+    if (search.name) list.push({ key: "name", label: `name: ${search.name}`, clear: () => updateSearch({ name: "" }) });
+    if (search.rx) list.push({ key: "rx", label: `/${search.rx}/i`, clear: () => updateSearch({ rx: "" }) });
+    if (search.mv) list.push({ key: "mv", label: `MV ≤ ${search.mv}`, clear: () => updateSearch({ mv: "" }) });
+    if (search.type) list.push({ key: "type", label: `type: ${search.type}`, clear: () => updateSearch({ type: "" }) });
+    if (search.trig) list.push({ key: "trig", label: `trigger: ${search.trig}`, clear: () => updateSearch({ trig: "" }) });
+    if (search.noGc) list.push({ key: "nogc", label: "No Game Changers", clear: () => updateSearch({ noGc: false }) });
+    if (search.noLands) list.push({ key: "nolands", label: "No Lands", clear: () => updateSearch({ noLands: false }) });
+    if (search.newOnly) list.push({ key: "new", label: "First printings", clear: () => updateSearch({ newOnly: false }) });
+    if (search.useDeck && committedDeck) {
+      list.push({ key: "deck", label: "Seeded from deck", clear: () => updateSearch({ useDeck: false }) });
+    }
+    if (search.boost) list.push({ key: "boost", label: "Tags: Boost", clear: () => updateSearch({ boost: false }) });
+    return list;
+  }, [committedDeck, search, updateSearch]);
+
+  const advancedCount =
+    search.tags.length +
+    search.any.length +
+    search.like.length +
+    (search.rx ? 1 : 0) +
+    (search.name ? 1 : 0) +
+    (search.trig ? 1 : 0) +
+    (search.noGc ? 1 : 0) +
+    (search.noLands ? 1 : 0) +
+    (search.newOnly ? 1 : 0) +
+    (search.useDeck && committedDeck ? 1 : 0) +
+    (search.boost ? 1 : 0);
+
+  const resolvedCi = resolveCiAlias(draftCi);
+  const isColorlessPip = resolvedCi === "C";
+
+  const hasMoreDiscover =
+    discoverMeta !== null &&
+    discoverItems.length >= discoverLimit &&
+    discoverItems.length < discoverMeta.total;
+
+  const discoverEmptyState = useMemo(() => {
+    if (rxError) {
+      return (
+        <Card className="border-dashed border-destructive/40 p-8 text-center">
+          <p className="text-sm font-medium text-destructive dark:text-rose-400">Invalid oracle regex</p>
+          <p className="mt-1 text-xs text-muted-foreground">{rxError}</p>
+          <div className="mt-3 flex justify-center gap-2">
+            <Button type="button" variant="secondary" size="sm" onClick={() => updateSearch({ rx: "" })}>
+              Clear regex filter
+            </Button>
+          </div>
+        </Card>
+      );
+    }
+    if (discoverError) {
+      return (
+        <Card className="border-dashed border-destructive/40 p-8 text-center">
+          <p className="text-sm font-medium text-destructive dark:text-rose-400">Search could not complete</p>
+          <p className="mt-1 text-xs text-muted-foreground">{discoverError}</p>
+          <div className="mt-3 flex justify-center gap-2">
+            <Button type="button" variant="secondary" size="sm" onClick={() => executeDiscover(searchRef.current, DISCOVER_PAGE_SIZE)}>
+              Retry search
+            </Button>
+          </div>
+        </Card>
+      );
+    }
+    return (
+      <Card className="border-dashed p-8 text-center">
+        <p className="text-sm font-medium">No cards matched all active filters</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Try relaxing one constraint or switching tags from Require to Boost.
+        </p>
+        <div className="mt-3 flex flex-wrap justify-center gap-2">
+          {search.mv && (
+            <Button type="button" variant="secondary" size="sm" onClick={() => updateSearch({ mv: "" })}>
+              Remove MV ≤ {search.mv}
+            </Button>
+          )}
+          {!search.boost && (search.tags.length > 0 || search.any.length > 0 || search.rx) && (search.q || search.like.length > 0 || search.useDeck) && (
+            <Button type="button" variant="secondary" size="sm" onClick={() => updateSearch({ boost: true })}>
+              Switch tags to Boost
+            </Button>
+          )}
+          {search.ci && (
+            <Button type="button" variant="outline" size="sm" onClick={() => updateSearch({ ci: "" })}>
+              Remove color filter ({search.ci})
+            </Button>
+          )}
+          <Button type="button" variant="ghost" size="sm" onClick={() => updateSearch({}, { reset: true })}>
+            Clear all filters
+          </Button>
+        </div>
+      </Card>
+    );
+  }, [discoverError, executeDiscover, rxError, search, updateSearch]);
+
+  return (
+      <Tabs
+        value={activeTab}
+        onValueChange={handleTabChange}
+        className="flex min-h-screen flex-col gap-0 bg-background text-foreground"
+      >
+        {/* Sticky Topbar */}
+        <header className="sticky top-0 z-30 border-b bg-background/90 backdrop-blur supports-[backdrop-filter]:bg-background/75">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-5">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:flex-initial">
+              <button
+                type="button"
+                onClick={() => updateSearch({}, { reset: true, push: true, tab: "discover" })}
+                className="text-lg font-extrabold tracking-tight text-foreground hover:opacity-80"
+              >
+                scrylens
+              </button>
+              <span
+                id="status-pill"
+                aria-live="polite"
+                className="inline-flex items-center gap-1.5 rounded-full border bg-secondary/70 px-2.5 py-0.5 text-xs font-medium text-muted-foreground"
+              >
+                <span
+                  className={cn(
+                    "size-2 shrink-0 rounded-full",
+                    engine.status === "ready"
+                      ? "bg-emerald-500"
+                      : engine.status === "error"
+                      ? "bg-destructive"
+                      : "bg-amber-400"
+                  )}
+                />
+                <span id="status-text" className="truncate">
+                  {engine.statusText}
+                  {engine.statusDetail && (
+                    <span className="hidden md:inline"> · {engine.statusDetail}</span>
+                  )}
+                </span>
+              </span>
+            </div>
+
+            {/* Center Tabs (moves to full-width row 2 on mobile) */}
+            <TabsList className="order-3 grid w-full grid-cols-4 sm:order-2 sm:w-auto">
+              <TabsTrigger value="discover" data-tab="discover">Discover</TabsTrigger>
+              <TabsTrigger value="similar" data-tab="similar">Similar</TabsTrigger>
+              <TabsTrigger value="deck" data-tab="deck">Deck Gaps</TabsTrigger>
+              <TabsTrigger value="tags" data-tab="tags">Tags</TabsTrigger>
+            </TabsList>
+
+            {/* Right actions */}
+            <div className="order-2 flex items-center gap-1.5 sm:order-3">
+              <Button
+                ref={triageTriggerRef}
+                id="triage-toggle"
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setTriageOpen(true)}
+                className="h-8 gap-1.5"
+              >
+                <BookmarkCheck className="size-3.5" />
+                <span>Triage</span>
+                <Badge id="triage-count" variant="secondary" className="h-4 px-1.5 text-[10px]">
+                  {triage.counts.all}
+                </Badge>
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="Toggle color theme"
+                onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+                className="size-8"
+              >
+                {theme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
+              </Button>
+              <Button type="button" variant="ghost" size="sm" asChild className="hidden h-8 gap-1 sm:inline-flex">
+                <a href="https://github.com/ale-grassi/scrylens" target="_blank" rel="noopener noreferrer">
+                  GitHub
+                  <ExternalLink className="size-3" />
+                </a>
+              </Button>
+            </div>
+          </div>
+        </header>
+
+        {/* Error banner */}
+        {engine.engineError && (
+          <div
+            id="banner-error"
+            role="alert"
+            className="border-b border-destructive/40 bg-destructive/15 px-4 py-2 text-sm font-medium text-destructive dark:text-rose-300"
+          >
+            <div className="mx-auto flex max-w-7xl items-center gap-2">
+              <AlertCircle className="size-4 shrink-0" />
+              <span>{engine.engineError}</span>
+            </div>
+          </div>
+        )}
+
+        {/* Persistent Active Deck Context Bar */}
+        {committedDeck && (
+          <div id="active-deck-bar" className="border-b bg-secondary/40 px-4 py-2 text-xs">
+            <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <strong className="text-foreground">
+                  {committedDeck.report.commanders.join(" // ") || "Loaded Deck"}
+                </strong>
+                <ManaSymbols
+                  text={committedDeck.report.color_identity.split("").map((c) => `{${c}}`).join("")}
+                />
+                <span className="text-muted-foreground">
+                  · {committedDeck.report.composition.total} cards · {committedDeck.report.gaps.length} gap(s)
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant={search.useDeck ? "secondary" : "outline"}
+                  size="sm"
+                  onClick={() => updateSearch({ useDeck: !search.useDeck })}
+                  className="h-7 text-xs"
+                >
+                  {search.useDeck ? "Using in Search ✓" : "Use in Search"}
+                </Button>
+                <Button type="button" variant="ghost" size="sm" onClick={() => handleTabChange("deck")} className="h-7 text-xs">
+                  View Gaps
+                </Button>
+                <Button type="button" variant="ghost" size="sm" onClick={handleClearDeck} className="h-7 text-xs text-muted-foreground">
+                  Clear Deck
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Main Content */}
+        <main className="mx-auto w-full max-w-7xl flex-1 px-3 py-4 sm:px-5 sm:py-5">
+            {/* DISCOVER TAB */}
+            <TabsContent value="discover" className="mt-0 space-y-4">
+              <Card className="p-4">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    updateSearch({}, { push: true });
+                  }}
+                  className="space-y-3"
+                  noValidate
+                >
+                  {/* Hero search bar */}
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <div className="relative flex-1">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                      <Input
+                        ref={conceptInputRef}
+                        id="q-concept"
+                        type="search"
+                        value={draftQ}
+                        onChange={(e) => setDraftQ(e.target.value)}
+                        placeholder="Describe an effect (e.g. whenever you draw your second card each turn, opponents lose life)"
+                        aria-label="Describe a card effect or concept"
+                        className="h-10 pl-9 pr-10 text-sm [&::-webkit-search-cancel-button]:hidden"
+                      />
+                      {draftQ ? (
+                        <button
+                          type="button"
+                          aria-label="Clear search concept"
+                          onClick={() => updateSearch({ q: "" })}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-sm p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                        >
+                          <X className="size-3.5" />
+                        </button>
+                      ) : (
+                        <kbd className="pointer-events-none absolute right-2.5 top-1/2 hidden -translate-y-1/2 rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-block">
+                          /
+                        </kbd>
+                      )}
+                    </div>
+                    <Button type="submit" id="btn-discover" className="h-10 px-5">
+                      Search
+                    </Button>
+                  </div>
+
+                  {/* Starter example chips */}
+                  <div id="example-chips" className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-medium text-muted-foreground">Try:</span>
+                    {STARTER_EXAMPLES.map((ex) => (
+                      <Button
+                        key={ex.label}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => updateSearch(ex.patch, { reset: true, push: true })}
+                        className="chip-example h-6 rounded-full px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+                      >
+                        {ex.label}
+                      </Button>
+                    ))}
+                  </div>
+
+                  {/* Quick filter row */}
+                  <div className="flex flex-wrap items-center gap-3">
+                    <fieldset className="m-0 flex items-center gap-2 border-0 p-0">
+                      <legend className="float-left mr-1 text-xs font-medium text-muted-foreground">
+                        Fits within
+                      </legend>
+                      <div id="ci-picker" className="flex items-center gap-1">
+                        {(["W", "U", "B", "R", "G", "C"] as const).map((col) => {
+                          const on =
+                            col === "C"
+                              ? isColorlessPip
+                              : !isColorlessPip && /^[WUBRG]+$/.test(resolvedCi) && resolvedCi.includes(col);
+                          return (
+                            <button
+                              key={col}
+                              type="button"
+                              data-color={col}
+                              aria-label={PIP_NAMES[col]}
+                              aria-pressed={on}
+                              title={col === "C" ? "Colorless only" : PIP_NAMES[col]}
+                              onClick={() => handlePipToggle(col)}
+                              className={cn(
+                                "pip inline-grid size-7 place-items-center rounded-full border text-xs font-extrabold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                                on
+                                  ? PIP_STYLES[col]
+                                  : "border-border bg-secondary text-muted-foreground hover:border-foreground/50 hover:text-foreground"
+                              )}
+                            >
+                              {col}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </fieldset>
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">Type</span>
+                      <Select
+                        value={search.type || "__any__"}
+                        onValueChange={(v) => updateSearch({ type: v === "__any__" ? "" : v })}
+                      >
+                        <SelectTrigger className="h-8 w-[124px] text-xs" aria-label="Card type">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__any__">Any type</SelectItem>
+                          <SelectItem value="permanent">Permanent</SelectItem>
+                          <SelectItem value="creature">Creature</SelectItem>
+                          <SelectItem value="instant">Instant</SelectItem>
+                          <SelectItem value="sorcery">Sorcery</SelectItem>
+                          <SelectItem value="artifact">Artifact</SelectItem>
+                          <SelectItem value="enchantment">Enchantment</SelectItem>
+                          <SelectItem value="planeswalker">Planeswalker</SelectItem>
+                          <SelectItem value="land">Land</SelectItem>
+                          <SelectItem value="noncreature">Noncreature</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">Max MV</span>
+                      <Select
+                        value={search.mv || "__any__"}
+                        onValueChange={(v) => updateSearch({ mv: v === "__any__" ? "" : v })}
+                      >
+                        <SelectTrigger className="h-8 w-[84px] text-xs" aria-label="Maximum mana value">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__any__">Any</SelectItem>
+                          {["1", "2", "3", "4", "5", "6", "7"].map((n) => (
+                            <SelectItem key={n} value={n}>≤ {n}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">Sort</span>
+                      <Select
+                        value={search.sort}
+                        onValueChange={(v) => updateSearch({ sort: v })}
+                      >
+                        <SelectTrigger className="h-8 w-[148px] text-xs" aria-label="Sort order">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="rrf">Relevance</SelectItem>
+                          <SelectItem value="sleeper">Sleepers (low rank)</SelectItem>
+                          <SelectItem value="newest">Newest printings</SelectItem>
+                          <SelectItem value="agreement">Channel agreement</SelectItem>
+                          <SelectItem value="mv">Mana Value</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <Button
+                      id="filters-toggle"
+                      type="button"
+                      variant={filtersOpen ? "secondary" : "outline"}
+                      size="sm"
+                      aria-expanded={filtersOpen}
+                      onClick={() => setFiltersOpen((o) => !o)}
+                      className="h-8 gap-1.5 text-xs sm:ml-auto"
+                    >
+                      <SlidersHorizontal className="size-3.5" />
+                      Filters
+                      {advancedCount > 0 && (
+                        <Badge variant="default" className="h-4 px-1.5 text-[10px]">
+                          {advancedCount}
+                        </Badge>
+                      )}
+                    </Button>
+                  </div>
+
+                  {/* Collapsible Advanced Filters */}
+                  {filtersOpen && (
+                    <div className="space-y-4 border-t pt-4">
+                      <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                        {/* Group 1: Tags & Seeds */}
+                        <div className="space-y-3">
+                          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                            Tags &amp; Seeds
+                          </p>
+                          <div className="space-y-1">
+                            <Label htmlFor="q-tags" className="text-xs text-muted-foreground">
+                              Require all Scryfall tags (comma-sep)
+                            </Label>
+                            <TokenCombobox
+                              id="q-tags"
+                              value={draftTags}
+                              onChange={setDraftTags}
+                              onCommit={(val) => updateSearch({ tags: splitList(val, ",") })}
+                              placeholder="e.g. draw-matters, sweeper"
+                              fetchOptions={searchTagsCombo}
+                              debounceMs={30}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="q-any-tags" className="text-xs text-muted-foreground">
+                              Any tag OR-groups (comma OR, semicolon AND)
+                            </Label>
+                            <TokenCombobox
+                              id="q-any-tags"
+                              value={draftAny}
+                              onChange={setDraftAny}
+                              onCommit={(val) =>
+                                updateSearch({
+                                  any: splitList(val, ";")
+                                    .map((g) => splitList(g, ","))
+                                    .filter((g) => g.length > 0),
+                                })
+                              }
+                              placeholder="e.g. opponent-loses-life, repeatable-creature-tokens"
+                              multiSep
+                              fetchOptions={searchTagsCombo}
+                              debounceMs={30}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="q-like" className="text-xs text-muted-foreground">
+                              Like seed card(s) (semicolon-sep)
+                            </Label>
+                            <TokenCombobox
+                              id="q-like"
+                              value={draftLike}
+                              onChange={setDraftLike}
+                              onCommit={(val) => updateSearch({ like: splitList(val, ";") })}
+                              placeholder="e.g. Smuggler's Share; Ominous Seas"
+                              separator=";"
+                              minChars={2}
+                              debounceMs={80}
+                              fetchOptions={searchCardNamesCombo}
+                            />
+                          </div>
+                        </div>
+
+                        {/* Group 2: Text, Name & Identity Alias */}
+                        <div className="space-y-3">
+                          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                            Text, Name &amp; Identity Alias
+                          </p>
+                          <div className="space-y-1">
+                            <Label htmlFor="q-name" className="text-xs text-muted-foreground">
+                              Card name contains
+                            </Label>
+                            <Input
+                              id="q-name"
+                              value={draftName}
+                              onChange={(e) => setDraftName(e.target.value)}
+                              placeholder="e.g. Sheoldred, Sink into"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="q-regex" className="text-xs text-muted-foreground">
+                              Oracle regex (JS RegExp)
+                            </Label>
+                            <Input
+                              id="q-regex"
+                              value={draftRx}
+                              onChange={(e) => setDraftRx(e.target.value)}
+                              placeholder="e.g. second card each turn"
+                            />
+                            {rxError && (
+                              <p role="alert" className="text-xs font-medium text-destructive dark:text-rose-400">
+                                {rxError}
+                              </p>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="space-y-1">
+                              <Label className="text-xs text-muted-foreground">Trigger subject</Label>
+                              <Select
+                                value={search.trig || "__any__"}
+                                onValueChange={(v) => updateSearch({ trig: v === "__any__" ? "" : v })}
+                              >
+                                <SelectTrigger className="h-9 text-xs" aria-label="Trigger subject">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="__any__">Any</SelectItem>
+                                  <SelectItem value="you">You</SelectItem>
+                                  <SelectItem value="opponent">Opponent</SelectItem>
+                                  <SelectItem value="any">A player / each player</SelectItem>
+                                </SelectContent>
+                              </Select>
+                            </div>
+                            <div className="space-y-1">
+                              <Label htmlFor="q-ci" className="text-xs text-muted-foreground">
+                                Color alias / WUBRG
+                              </Label>
+                              <Input
+                                id="q-ci"
+                                value={draftCi}
+                                onChange={(e) => setDraftCi(e.target.value)}
+                                placeholder="esper, silverquill, C"
+                              />
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Group 3: Exclusions & Mode */}
+                        <div className="space-y-3">
+                          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                            Rules &amp; Exclusions
+                          </p>
+                          <div className="space-y-2.5 pt-0.5">
+                            <label className="flex cursor-pointer items-center gap-2 text-sm">
+                              <Checkbox
+                                checked={search.noGc}
+                                onCheckedChange={(v) => updateSearch({ noGc: v === true })}
+                              />
+                              Exclude Game Changers
+                            </label>
+                            <label className="flex cursor-pointer items-center gap-2 text-sm">
+                              <Checkbox
+                                checked={search.noLands}
+                                onCheckedChange={(v) => updateSearch({ noLands: v === true })}
+                              />
+                              Exclude Lands
+                            </label>
+                            <label className="flex cursor-pointer items-center gap-2 text-sm">
+                              <Checkbox
+                                checked={search.newOnly}
+                                onCheckedChange={(v) => updateSearch({ newOnly: v === true })}
+                              />
+                              First printings only
+                            </label>
+                            <label className="flex cursor-pointer items-center gap-2 text-sm">
+                              <Checkbox
+                                checked={search.useDeck}
+                                onCheckedChange={(v) => updateSearch({ useDeck: v === true })}
+                              />
+                              Exclude &amp; seed from active deck
+                            </label>
+                          </div>
+                          <div className="space-y-1 pt-1">
+                            <Label className="text-xs text-muted-foreground">Structured tags/regex mode</Label>
+                            <Select
+                              value={search.boost ? "boost" : "require"}
+                              onValueChange={(v) => updateSearch({ boost: v === "boost" })}
+                            >
+                              <SelectTrigger className="h-9 text-xs" aria-label="Structured tags and regex mode">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="require">Require (strict filter)</SelectItem>
+                                <SelectItem value="boost">Boost (soft RRF ranking)</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        </div>
+                      </div>
+
+                      <Separator />
+                      <div className="flex justify-end gap-2">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => updateSearch({}, { reset: true })}
+                        >
+                          Reset all filters
+                        </Button>
+                        <Button type="submit" size="sm">
+                          Apply filters
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Active Filter Pills */}
+                  {activePills.length > 0 && (
+                    <div id="active-pills" className="flex flex-wrap items-center gap-1.5 pt-1">
+                      {activePills.map((p) => (
+                        <Badge key={p.key} variant="secondary" className="gap-1 pr-1 font-medium">
+                          <span>{p.label}</span>
+                          <button
+                            type="button"
+                            onClick={p.clear}
+                            aria-label={`Remove filter ${p.label}`}
+                            className="rounded-full p-0.5 hover:bg-background/60"
+                          >
+                            <X className="size-3" />
+                          </button>
+                        </Badge>
+                      ))}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => updateSearch({}, { reset: true })}
+                        className="h-6 px-2 text-xs text-muted-foreground"
+                      >
+                        Clear all
+                      </Button>
+                    </div>
+                  )}
+                </form>
+              </Card>
+
+              {/* Results toolbar */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div id="discover-meta" aria-live="polite" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  {discoverMeta && (
+                    <>
+                      <span>
+                        {discoverMeta.boost
+                          ? `Top ${discoverMeta.shown.toLocaleString()} ranked · ${discoverMeta.ms} ms`
+                          : `${discoverMeta.total.toLocaleString()} matches (showing ${discoverMeta.shown.toLocaleString()}) · ${discoverMeta.ms} ms`}
+                      </span>
+                      {discoverMeta.inferred.length > 0 && (
+                        <span>· Inferred tags: {discoverMeta.inferred.slice(0, 6).join(", ")}</span>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                <ToggleGroup
+                  type="single"
+                  value={viewMode}
+                  onValueChange={handleViewModeChange}
+                  variant="outline"
+                  size="sm"
+                  aria-label="Result view layout"
+                >
+                  <ToggleGroupItem value="grid" aria-label="Grid view" className="h-7 gap-1 px-2 text-xs">
+                    <LayoutGrid className="size-3.5" />
+                    Grid
+                  </ToggleGroupItem>
+                  <ToggleGroupItem value="list" aria-label="List view" className="h-7 gap-1 px-2 text-xs">
+                    <List className="size-3.5" />
+                    List
+                  </ToggleGroupItem>
+                </ToggleGroup>
+              </div>
+
+              {/* Results Grid / List / Skeletons */}
+              <div id="discover-grid">
+                {!hasSearchedOnce ? (
+                  <CardGridSkeleton count={10} />
+                ) : (
+                  <CardResultsView
+                    cards={discoverItems}
+                    viewMode={viewMode}
+                    getRecord={triage.getRecord}
+                    onOpen={handleOpenDiscoverCard}
+                    onSimilar={jumpToSimilar}
+                    onDecide={handleCardDecide}
+                    onAddTag={addTagToSearch}
+                    emptyState={discoverEmptyState}
+                  />
+                )}
+              </div>
+
+              {hasMoreDiscover && (
+                <div className="flex justify-center pt-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={discoverLoading}
+                    onClick={() => {
+                      const nextLim = discoverLimit + DISCOVER_PAGE_SIZE;
+                      setDiscoverLimit(nextLim);
+                      executeDiscover(search, nextLim);
+                    }}
+                  >
+                    {discoverLoading ? "Loading…" : `Load ${DISCOVER_PAGE_SIZE} more cards`}
+                  </Button>
+                </div>
+              )}
+            </TabsContent>
+
+            {/* SIMILAR TAB */}
+            <TabsContent value="similar" className="mt-0 space-y-4">
+              <Card className="p-4">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setSimilarLimit(SIMILAR_PAGE_SIZE);
+                    executeSimilar(simCardsInput, SIMILAR_PAGE_SIZE, true);
+                  }}
+                  className="space-y-3"
+                >
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <TokenCombobox
+                      id="sim-cards"
+                      value={simCardsInput}
+                      onChange={setSimCardsInput}
+                      onCommit={(val) => {
+                        setSimilarLimit(SIMILAR_PAGE_SIZE);
+                        executeSimilar(val, SIMILAR_PAGE_SIZE, true);
+                      }}
+                      placeholder="Enter card name(s) separated by semicolons (e.g. Smuggler's Share; Trouble in Pairs)"
+                      ariaLabel="Seed card names for similarity search"
+                      separator=";"
+                      minChars={2}
+                      debounceMs={80}
+                      fetchOptions={searchCardNamesCombo}
+                    />
+                    <Button type="submit" className="gap-1.5 sm:px-5">
+                      <Sparkles className="size-4" />
+                      Find Similar
+                    </Button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">CI</span>
+                      <Input
+                        value={simCi}
+                        onChange={(e) => setSimCi(e.target.value)}
+                        placeholder="WUB / esper"
+                        aria-label="Similar color identity filter"
+                        className="h-8 w-36 text-xs"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">Max MV</span>
+                      <Select value={simMv || "__any__"} onValueChange={(v) => setSimMv(v === "__any__" ? "" : v)}>
+                        <SelectTrigger className="h-8 w-[84px] text-xs" aria-label="Similar maximum mana value">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__any__">Any</SelectItem>
+                          {["2", "3", "4", "5", "6"].map((n) => (
+                            <SelectItem key={n} value={n}>≤ {n}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">Type</span>
+                      <Select value={simType || "__any__"} onValueChange={(v) => setSimType(v === "__any__" ? "" : v)}>
+                        <SelectTrigger className="h-8 w-[124px] text-xs" aria-label="Similar card type">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__any__">Any</SelectItem>
+                          <SelectItem value="permanent">Permanent</SelectItem>
+                          <SelectItem value="creature">Creature</SelectItem>
+                          <SelectItem value="instant">Instant</SelectItem>
+                          <SelectItem value="sorcery">Sorcery</SelectItem>
+                          <SelectItem value="artifact">Artifact</SelectItem>
+                          <SelectItem value="enchantment">Enchantment</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs">
+                      <Checkbox checked={simNoGc} onCheckedChange={(v) => setSimNoGc(v === true)} />
+                      Exclude Game Changers
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs">
+                      <Checkbox checked={simNoLands} onCheckedChange={(v) => setSimNoLands(v === true)} />
+                      Exclude Lands
+                    </label>
+                  </div>
+                </form>
+              </Card>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p id="similar-meta" aria-live="polite" className="text-xs text-muted-foreground">
+                  {similarMeta}
+                </p>
+                <ToggleGroup
+                  type="single"
+                  value={viewMode}
+                  onValueChange={handleViewModeChange}
+                  variant="outline"
+                  size="sm"
+                >
+                  <ToggleGroupItem value="grid" className="h-7 gap-1 px-2 text-xs">
+                    <LayoutGrid className="size-3.5" />
+                    Grid
+                  </ToggleGroupItem>
+                  <ToggleGroupItem value="list" className="h-7 gap-1 px-2 text-xs">
+                    <List className="size-3.5" />
+                    List
+                  </ToggleGroupItem>
+                </ToggleGroup>
+              </div>
+
+              <div id="similar-grid">
+                {similarItems.length > 0 ? (
+                  <CardResultsView
+                    cards={similarItems}
+                    viewMode={viewMode}
+                    getRecord={triage.getRecord}
+                    onOpen={handleOpenSimilarCard}
+                    onSimilar={jumpToSimilar}
+                    onDecide={handleCardDecide}
+                    onAddTag={addTagToSearch}
+                  />
+                ) : similarError ? (
+                  <Card className="border-dashed border-destructive/40 p-8 text-center">
+                    <p className="text-sm font-medium text-destructive dark:text-rose-400">Could not find similar cards</p>
+                    <p className="mt-1 text-xs text-muted-foreground">{similarError}</p>
+                  </Card>
+                ) : hasSearchedSimilar ? (
+                  <Card className="border-dashed p-8 text-center">
+                    <p className="text-sm font-medium">No similar cards matched the active filters</p>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      Try clearing the color identity, mana value, or card type filter.
+                    </p>
+                    <div className="mt-3 flex justify-center">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          setSimCi("");
+                          setSimMv("");
+                          setSimType("");
+                          setSimNoGc(false);
+                          setSimNoLands(true);
+                          if (simCardsInput.trim()) {
+                            setSimilarLimit(SIMILAR_PAGE_SIZE);
+                            executeSimilar(simCardsInput, SIMILAR_PAGE_SIZE, false, {
+                              ci: "",
+                              mv: "",
+                              type: "",
+                              noGc: false,
+                              noLands: true,
+                            });
+                          }
+                        }}
+                      >
+                        Reset Similar filters
+                      </Button>
+                    </div>
+                  </Card>
+                ) : (
+                  <Card className="border-dashed p-8 text-center text-sm text-muted-foreground">
+                    Enter one or more seed cards above (or click <strong>Sim</strong> on any card) to find mechanical and functional-tag cousins.
+                  </Card>
+                )}
+              </div>
+
+              {similarItems.length >= similarLimit && (
+                <div className="flex justify-center pt-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={similarLoading}
+                    onClick={() => {
+                      const nextLim = similarLimit + SIMILAR_PAGE_SIZE;
+                      setSimilarLimit(nextLim);
+                      executeSimilar(simCardsInput, nextLim, false);
+                    }}
+                  >
+                    {similarLoading ? "Loading…" : `Load ${SIMILAR_PAGE_SIZE} more similar cards`}
+                  </Button>
+                </div>
+              )}
+            </TabsContent>
+
+            {/* DECK GAPS TAB */}
+            <TabsContent value="deck" className="mt-0">
+              <DeckGapsView
+                deckText={deckText}
+                onDeckTextChange={setDeckText}
+                committedDeck={committedDeck}
+                onAnalyze={async () => {
+                  const res = await analyzeDeckText(deckText);
+                  return res.err;
+                }}
+                onLoadFile={handleLoadDeckFile}
+                onLoadSample={handleLoadSampleDeck}
+                onClearDeck={handleClearDeck}
+                onApplyGapQuery={handleApplyGapQuery}
+                onDeckDiscoveryShortcut={handleDeckDiscoveryShortcut}
+                onInspectRoleCards={inspectCardNames}
+              />
+            </TabsContent>
+
+            {/* TAGS TAB */}
+            <TabsContent value="tags" className="mt-0">
+              <TagsView
+                query={tagsQuery}
+                onQueryChange={setTagsQuery}
+                allTags={engine.allTags}
+                onAddTag={addTagToSearch}
+                onSearchOnlyTag={searchOnlyTag}
+                inputRef={tagsInputRef}
+              />
+            </TabsContent>
+        </main>
+
+        {/* Footer */}
+        <footer className="border-t px-4 py-3 text-xs text-muted-foreground">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
+            <span>
+              Runs locally in WebAssembly (BM25 + TF-IDF + Functional Tag-IDF). CLI adds Potion-32M, BGE-small, EDHREC &amp; Spellbook. Unofficial Fan Content · Card data &amp; art © Scryfall / Wizards of the Coast.
+            </span>
+            {engine.manifest && (
+              <span id="footer-meta">
+                Scryfall: {(engine.manifest.oracle_updated_at || engine.manifest.built_at || "").slice(0, 10)} · Pack{" "}
+                {(engine.manifest.pack_gzip_bytes / 1e6).toFixed(2)} MB gz
+              </span>
+            )}
+          </div>
+        </footer>
+
+        {/* Card Detail Dialog */}
+        <CardDetailModal
+          open={modalOpen}
+          cards={activeModalCards}
+          index={modalIndex}
+          onIndexChange={setModalIndex}
+          onClose={closeModalAndRestoreFocus}
+          getRecord={triage.getRecord}
+          onDecide={(card, dec, opts) => triage.setDecision(card, dec, opts)}
+          onAddTag={addTagToSearch}
+          onSimilar={jumpToSimilar}
+        />
+
+        {/* Triage Sheet Drawer */}
+        <TriageSheet
+          open={triageOpen}
+          onOpenChange={setTriageOpen}
+          items={triage.items}
+          counts={triage.counts}
+          undoClearCount={triage.undoClearCount}
+          onUndoClear={triage.undoClear}
+          onDecide={(card, dec, opts) => triage.setDecision(card, dec, opts)}
+          onClearAll={triage.clearAll}
+          onImportJson={triage.importJsonText}
+          onExportJson={triage.exportJson}
+          onExportMd={triage.exportMarkdown}
+          onInspectCard={(name, trigger) => inspectCardNames([name], 0, trigger)}
+          restoreFocusRef={triageTriggerRef}
+        />
+
+        <Toaster theme={theme} position="bottom-center" />
+      </Tabs>
+  );
+}
+
+export default App;

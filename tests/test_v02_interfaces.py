@@ -572,26 +572,20 @@ def test_slpk_pack_builder_and_bundle(sample_cache: Path, tmp_path: Path):
     assert meta["n_nonlegal"] >= 1  # Black Lotus is recorded in nonlegal list
 
     out_dir = tmp_path / "dist"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Pre-existing Vite-built index.html must be preserved (never overwritten by pack_builder)
+    sentinel_html = "<!doctype html><div id='root'>vite-built</div>\n"
+    (out_dir / "index.html").write_text(sentinel_html, encoding="utf-8")
+
     manifest = pack_builder.build_site_bundle(out_dir, cache_dir=sample_cache, web_src_dir=repo_root / "web")
     assert (out_dir / manifest["pack_file"]).exists()
     assert (out_dir / "manifest.json").exists()
-    assert (out_dir / "index.html").exists()
-    assert (out_dir / "style.css").exists()
-    assert (out_dir / "ui_helpers.js").exists()
     assert (out_dir / "worker.js").exists()
-    assert (out_dir / "app.js").exists()
     assert (out_dir / "sample-deck.txt").exists()
-    # Cache-busting query strings stamped across index.html and app.js (no stale ES modules or worker)
-    html = (out_dir / "index.html").read_text(encoding="utf-8")
-    assert "./style.css?v=" in html
-    assert "./app.js?v=" in html
-    assert 'style="' not in html  # strict CSP compliance: zero inline style attributes
-    app_js = (out_dir / "app.js").read_text(encoding="utf-8")
-    assert "./ui_helpers.js?v=" in app_js
-    assert "./worker.js?v=" in app_js
+    assert (out_dir / "index.html").read_text(encoding="utf-8") == sentinel_html
 
     # Bundled sample deck must parse cleanly to exactly 100 cards
-    sample_d = resolve_deck(repo_root / "web" / "sample-deck.txt")
+    sample_d = resolve_deck(repo_root / "web" / "public" / "sample-deck.txt")
     assert len(sample_d.commanders) == 2
     assert len(sample_d.all_card_names) == 100
 

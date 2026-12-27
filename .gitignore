@@ -14,4 +14,5 @@ htmlcov/
 .DS_Store
 cache/
 web/dist/
+web/node_modules/
 wasm/target/

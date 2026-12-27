@@ -1,0 +1,312 @@
+import { useEffect, useState } from "react";
+import { ChevronLeft, ChevronRight, Copy, ExternalLink, RotateCw, Sparkles } from "lucide-react";
+import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { DecisionButtons } from "@/components/CardGrid";
+import { ManaSymbols, OracleText } from "@/components/ManaText";
+import { copyToClipboard } from "@/lib/deckCodec";
+import type { CardHit, TriageDecision, TriageRecord } from "@/lib/types";
+
+interface CardDetailModalProps {
+  open: boolean;
+  cards: CardHit[];
+  index: number;
+  onIndexChange: (next: number) => void;
+  onClose: () => void;
+  getRecord: (name: string) => TriageRecord | undefined;
+  onDecide: (card: CardHit, decision: TriageDecision, opts?: { reason?: string; toggleOff?: boolean }) => void;
+  onAddTag: (slug: string) => void;
+  onSimilar: (cardName: string) => void;
+}
+
+export function CardDetailModal({
+  open,
+  cards,
+  index,
+  onIndexChange,
+  onClose,
+  getRecord,
+  onDecide,
+  onAddTag,
+  onSimilar,
+}: CardDetailModalProps) {
+  const card = cards[index];
+  const [backFace, setBackFace] = useState(false);
+
+  const rec = card ? getRecord(card.name) : undefined;
+  const [note, setNote] = useState(rec?.reason || "");
+
+  // Reset face only when switching to a different card
+  useEffect(() => {
+    setBackFace(false);
+  }, [card?.name]);
+
+  // Sync note whenever card or saved triage note changes
+  useEffect(() => {
+    setNote(rec?.reason || "");
+  }, [card?.name, rec?.reason]);
+
+  // Preload neighboring card images
+  useEffect(() => {
+    if (!open || !cards.length) return;
+    for (const neighbor of [cards[index - 1], cards[index + 1]]) {
+      if (neighbor?.image_url) {
+        const img = new Image();
+        img.src = neighbor.image_url;
+      }
+    }
+  }, [open, cards, index]);
+
+  // Modal keyboard shortcuts: Left/Right, K/S/R (idempotent, ignore repeats & input focus)
+  useEffect(() => {
+    if (!open || !card) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+      const tag = (document.activeElement?.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+      if (e.key === "ArrowLeft" && index > 0) {
+        e.preventDefault();
+        onIndexChange(index - 1);
+      } else if (e.key === "ArrowRight" && index < cards.length - 1) {
+        e.preventDefault();
+        onIndexChange(index + 1);
+      } else if (e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        onDecide(card, "keep", { toggleOff: false });
+      } else if (e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        onDecide(card, "spare", { toggleOff: false });
+      } else if (e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        onDecide(card, "reject", { toggleOff: false });
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open, card, index, cards.length, onIndexChange, onDecide]);
+
+  if (!card) return null;
+
+  const sfUrl = card.id
+    ? `https://scryfall.com/card/${card.id}`
+    : `https://scryfall.com/search?q=${encodeURIComponent(`!"${card.name}"`)}`;
+
+  const metaBits = [
+    card.type_line,
+    card.stats,
+    card.color_identity ? `CI: ${card.color_identity}` : "",
+    card.edhrec_rank ? `EDHREC #${card.edhrec_rank.toLocaleString()}` : "unranked",
+    card.released_at,
+  ].filter(Boolean);
+
+  const scoreBits: string[] = [];
+  if (card.rrf_score != null) scoreBits.push(`RRF: ${card.rrf_score.toFixed(4)}`);
+  if (card.sim != null) scoreBits.push(`Similarity: ${(card.sim * 100).toFixed(1)}%`);
+  if (card.channel_groups?.length) scoreBits.push(`Channels: ${card.channel_groups.join(", ")}`);
+
+  const imgSrc = backFace && card.back_image_url ? card.back_image_url : card.image_url || "";
+
+  const isInsideSonner = (target: EventTarget | null) =>
+    target instanceof Element && Boolean(target.closest("[data-sonner-toaster]"));
+
+  return (
+    <Dialog open={open} onOpenChange={(nextOpen) => !nextOpen && onClose()}>
+      <DialogContent
+        onPointerDownOutside={(e) => {
+          if (isInsideSonner(e.target)) e.preventDefault();
+        }}
+        onInteractOutside={(e) => {
+          if (isInsideSonner(e.target)) e.preventDefault();
+        }}
+        className="max-h-[92vh] max-w-3xl overflow-y-auto p-5 sm:max-w-3xl"
+      >
+        <div className="grid grid-cols-1 gap-5 sm:grid-cols-[260px_minmax(0,1fr)]">
+          {/* Left column: card image + flip + Prev/Next */}
+          <div className="mx-auto flex w-full max-w-[260px] flex-col gap-2">
+            {imgSrc && (
+              <img
+                src={imgSrc}
+                alt={card.name}
+                className="aspect-[488/680] w-full rounded-lg border border-border/70 object-cover shadow-md"
+              />
+            )}
+            {card.back_image_url && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setBackFace((b) => !b)}
+                className="w-full gap-1.5"
+              >
+                <RotateCw className="size-3.5" />
+                Flip Card Face
+              </Button>
+            )}
+            {cards.length > 1 && (
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={index === 0}
+                  onClick={() => onIndexChange(index - 1)}
+                  className="h-7 gap-1 px-2 text-xs"
+                >
+                  <ChevronLeft className="size-3.5" />
+                  Prev
+                </Button>
+                <span className="text-xs text-muted-foreground">
+                  {index + 1} / {cards.length}
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={index >= cards.length - 1}
+                  onClick={() => onIndexChange(index + 1)}
+                  className="h-7 gap-1 px-2 text-xs"
+                >
+                  Next
+                  <ChevronRight className="size-3.5" />
+                </Button>
+              </div>
+            )}
+          </div>
+
+          {/* Right column: title, inline triage, oracle, tags, actions */}
+          <div className="flex min-w-0 flex-col gap-3">
+            <DialogHeader className="space-y-1 text-left">
+              <DialogTitle className="flex flex-wrap items-center gap-2 pr-6 text-xl leading-tight">
+                <span>{card.name}</span>
+                <ManaSymbols text={card.mana_cost} className="text-base" />
+              </DialogTitle>
+              <DialogDescription className="text-xs text-muted-foreground">
+                {metaBits.join(" · ")}
+              </DialogDescription>
+            </DialogHeader>
+
+            {/* Inline Triage */}
+            <div className="space-y-2 rounded-lg border bg-muted/35 p-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-medium text-muted-foreground">Triage (K / S / R):</span>
+                <DecisionButtons
+                  card={card}
+                  currentDecision={rec?.decision}
+                  onDecide={(c, dec) => onDecide(c, dec, { toggleOff: true })}
+                />
+              </div>
+              <Input
+                type="text"
+                value={note}
+                placeholder="Add a 1-line triage note…"
+                onChange={(e) => setNote(e.target.value)}
+                onBlur={() => {
+                  if (note !== (rec?.reason || "")) {
+                    onDecide(card, rec?.decision || "pending", { reason: note, toggleOff: false });
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    onDecide(card, rec?.decision || "pending", { reason: note, toggleOff: false });
+                    toast.success("Saved triage note.");
+                  }
+                }}
+                className="h-8 text-xs"
+              />
+            </div>
+
+            {/* Oracle Text */}
+            <div className="rounded-lg border bg-background/70 p-3">
+              <OracleText text={card.oracle} />
+            </div>
+
+            {/* Tags */}
+            {card.functional_tags.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {card.functional_tags.map((slug) => (
+                  <Badge
+                    key={slug}
+                    variant="secondary"
+                    asChild
+                    className="cursor-pointer font-mono text-[11px] hover:bg-accent"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onAddTag(slug);
+                      }}
+                    >
+                      + {slug}
+                    </button>
+                  </Badge>
+                ))}
+              </div>
+            )}
+
+            {scoreBits.length > 0 && (
+              <p className="text-xs text-muted-foreground">{scoreBits.join(" · ")}</p>
+            )}
+
+            {/* Footer actions */}
+            <div className="mt-auto flex flex-wrap gap-2 pt-1">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  onClose();
+                  onSimilar(card.name);
+                }}
+                className="gap-1.5"
+              >
+                <Sparkles className="size-3.5" />
+                Find Similar
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={async () => {
+                  if (await copyToClipboard(card.name)) toast.success(`Copied "${card.name}"`);
+                }}
+                className="gap-1.5"
+              >
+                <Copy className="size-3.5" />
+                Copy Name
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={async () => {
+                  if (await copyToClipboard(sfUrl)) toast.success("Copied Scryfall link");
+                }}
+                className="gap-1.5"
+              >
+                <Copy className="size-3.5" />
+                Copy URL
+              </Button>
+              <Button type="button" variant="outline" size="sm" asChild className="gap-1.5">
+                <a href={sfUrl} target="_blank" rel="noopener noreferrer">
+                  Scryfall
+                  <ExternalLink className="size-3.5" />
+                </a>
+              </Button>
+            </div>
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
