@@ -360,20 +360,22 @@ def build_pack_bytes(
     return header + bytes(table) + bytes(body), meta
 
 
-def quantize_per_row_i8(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def quantize_per_row_i8(mat: np.ndarray, *, max_q: int = 127) -> tuple[np.ndarray, np.ndarray]:
     """Symmetric per-row int8 quantization with float32 row scales (preserves row norms / Zipf weights)."""
     arr = np.asarray(mat, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
         raise ValueError(f"Expected non-empty 2D matrix, got shape {arr.shape}")
+    if not (1 <= max_q <= 127):
+        raise ValueError(f"max_q must be in [1, 127], got {max_q}")
     max_abs = np.max(np.abs(arr), axis=1)
-    scales = np.where(max_abs > 1e-12, max_abs / 127.0, 1.0).astype("<f4")
-    q = np.clip(np.rint(arr / scales[:, None]), -127, 127).astype(np.int8)
+    scales = np.where(max_abs > 1e-12, max_abs / float(max_q), 1.0).astype("<f4")
+    q = np.clip(np.rint(arr / scales[:, None]), -max_q, max_q).astype(np.int8)
     return q, scales
 
 
-def pack_slmv_bytes(mat: np.ndarray, *, card_keys_sha12: str = "") -> bytes:
+def pack_slmv_bytes(mat: np.ndarray, *, card_keys_sha12: str = "", max_q: int = 127) -> bytes:
     """Pack a 2D float matrix into `SLMV` v1 per-row quantized int8 binary format."""
-    q, scales = quantize_per_row_i8(mat)
+    q, scales = quantize_per_row_i8(mat, max_q=max_q)
     n_rows, dim = q.shape
     kh = card_keys_sha12.encode("ascii")[:12].ljust(12, b"\x00")
     header = struct.pack("<4sIII12s", SLMV_MAGIC, MODEL_VERSION, n_rows, dim, kh)
@@ -427,29 +429,58 @@ def build_optional_model_files(
     n_cards: int,
     card_keys_sha12: str,
 ) -> dict[str, Any]:
-    """Export aligned optional quantized models (`svd`, `potion`) alongside `pack-*.bin.gz`."""
+    """Export aligned optional quantized models (`synergy`, `svd`, `potion`) alongside `pack-*.bin.gz`."""
     paths = CachePaths.from_dir(cache_dir)
-    for pattern in ("svd-*.bin.gz", "potion-cards-*.bin.gz", "potion-tok-*.bin.gz"):
+    for pattern in ("synergy-*.bin.gz", "svd-*.bin.gz", "potion-cards-*.bin.gz", "potion-tok-*.bin.gz"):
         for old in out.glob(pattern):
             old.unlink()
 
+    models_meta: dict[str, Any] = {}
+
+    # 0. Synergy-128 (per-row ±31 int8 SLMV v1, ~3.0 MB gz; exported independently of emb_keys_cache!)
+    if paths.synergy_cache.exists() and paths.synergy_meta_cache.exists():
+        try:
+            smeta = json.loads(paths.synergy_meta_cache.read_text(encoding="utf-8"))
+            if smeta.get("card_keys_sha12") == card_keys_sha12:
+                syn_mat = np.load(paths.synergy_cache, allow_pickle=False)
+                if syn_mat.ndim == 2 and syn_mat.shape[0] == n_cards and syn_mat.shape[1] > 0:
+                    syn_raw = pack_slmv_bytes(syn_mat, card_keys_sha12=card_keys_sha12, max_q=31)
+                    syn_gz = gzip.compress(syn_raw, compresslevel=9, mtime=0)
+                    syn_sha = hashlib.sha256(syn_gz).hexdigest()[:12]
+                    syn_file = f"synergy-{syn_sha}.bin.gz"
+                    (out / syn_file).write_bytes(syn_gz)
+                    models_meta["synergy"] = {
+                        "file": syn_file,
+                        "raw_bytes": len(syn_raw),
+                        "gzip_bytes": len(syn_gz),
+                        "sha256_12": syn_sha,
+                        "dim": int(syn_mat.shape[1]),
+                        "beta_k": float(smeta.get("beta_k", 8.0)),
+                        "card_keys_sha12": card_keys_sha12,
+                    }
+            else:
+                print(
+                    f"[warn] Skipping Synergy-128 export: meta hash ({smeta.get('card_keys_sha12')}) != pack ({card_keys_sha12}).",
+                    file=sys.stderr,
+                )
+        except Exception as exc:
+            print(f"[warn] Skipping Synergy-128 model export ({exc}).", file=sys.stderr)
+
     if not paths.emb_keys_cache.exists():
-        return {}
+        return models_meta
     try:
         emb_keys = json.loads(paths.emb_keys_cache.read_text(encoding="utf-8"))
     except Exception:
-        return {}
+        return models_meta
     if not isinstance(emb_keys, list) or len(emb_keys) != n_cards:
-        return {}
+        return models_meta
     emb_keys_sha12 = hashlib.sha256("\n".join(str(k) for k in emb_keys).encode("utf-8")).hexdigest()[:12]
     if emb_keys_sha12 != card_keys_sha12:
         print(
-            f"[warn] Skipping optional models: emb_keys hash ({emb_keys_sha12}) != pack card_keys ({card_keys_sha12}).",
+            f"[warn] Skipping SVD/Potion models: emb_keys hash ({emb_keys_sha12}) != pack card_keys ({card_keys_sha12}).",
             file=sys.stderr,
         )
-        return {}
-
-    models_meta: dict[str, Any] = {}
+        return models_meta
 
     # 1. SVD-192 (per-row int8)
     if paths.svd_cache.exists():
@@ -636,6 +667,8 @@ def main() -> None:
         include_models=not args.no_models,
     )
     m_parts = []
+    if "synergy" in manifest.get("models", {}):
+        m_parts.append(f"synergy={manifest['models']['synergy']['gzip_bytes'] / 1e6:.2f}MB gz")
     if "svd" in manifest.get("models", {}):
         m_parts.append(f"svd={manifest['models']['svd']['gzip_bytes'] / 1e6:.2f}MB gz")
     if "potion" in manifest.get("models", {}):

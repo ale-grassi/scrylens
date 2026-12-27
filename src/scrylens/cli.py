@@ -98,6 +98,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             "sparse_index": paths.index_meta_json.exists(),
             "svd_192": paths.svd_cache.exists(),
             "potion_32m": paths.potion_cache.exists(),
+            "synergy_128": paths.synergy_cache.exists(),
             "bge_cache": paths.bge_cache.exists(),
             "spellbook_combos": paths.spellbook_variants_gz.exists(),
         },
@@ -152,12 +153,26 @@ def _cmd_status(args: argparse.Namespace) -> int:
 def _cmd_refresh(args: argparse.Namespace) -> int:
     if args.embeddings_only:
         res = refresh_mod.rebuild_embeddings(cache_dir=args.cache_dir, force=True)
+        paths = CachePaths.from_dir(args.cache_dir)
+        if args.with_synergy or paths.synergy_model_npz.exists():
+            from .synergy_model import build_synergy_cache, download_synergy_model
+
+            try:
+                if args.with_synergy:
+                    download_synergy_model(cache_dir=paths.root)
+                if paths.synergy_model_npz.exists():
+                    res["synergy_128"] = build_synergy_cache(cache_dir=paths.root, force=True)
+            except Exception as exc:
+                if args.with_synergy:
+                    raise
+                print(f"[warn] Skipping stale or invalid cached Synergy-128 artifact ({exc}).", file=sys.stderr)
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
+            syn_s = f", Synergy-128={'yes' if res.get('synergy_128') else 'no'}" if (args.with_synergy or res.get("synergy_128")) else ""
             print(
                 f"Rebuilt embeddings for {res['n_cards']:,} cards in {res.get('elapsed_s', 0)}s "
-                f"(SVD={res.get('svd_shape')}, Potion={'yes' if res.get('has_potion') else 'no'})."
+                f"(SVD={res.get('svd_shape')}, Potion={'yes' if res.get('has_potion') else 'no'}{syn_s})."
             )
         return 0
 
@@ -167,6 +182,7 @@ def _cmd_refresh(args: argparse.Namespace) -> int:
         force_embeddings=args.force_embeddings,
         with_combos=args.with_combos,
         with_chronology=args.with_chronology,
+        with_synergy=args.with_synergy,
     )
     if args.json:
         print(json.dumps(manifest, indent=2, ensure_ascii=False))
@@ -952,6 +968,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rf.add_argument("--embeddings-only", action="store_true", help="Rebuild local embeddings without re-downloading Scryfall bulk data.")
     p_rf.add_argument("--with-combos", action="store_true", help="Also download Commander Spellbook bulk variants for instant offline combo screening.")
     p_rf.add_argument("--with-chronology", action="store_true", help="Also build true first-printing chronology table (first_printings.json) from Scryfall default_cards.")
+    p_rf.add_argument("--with-synergy", action="store_true", help="Also download & align Commander Synergy-128 deck recommendation model.")
     p_rf.add_argument("--json", action="store_true", help="Output JSON manifest.")
     p_rf.set_defaults(func=_cmd_refresh)
 

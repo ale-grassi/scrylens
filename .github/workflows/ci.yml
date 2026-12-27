@@ -61,7 +61,7 @@ jobs:
         run: cargo build --locked --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
 
       - name: Run Python-to-Rust WASM parity & model tests
-        run: uv run pytest -v tests/test_v02_interfaces.py -k wasm
+        run: uv run pytest -v tests/test_v02_interfaces.py -k wasm && uv run pytest -v tests/test_synergy_model.py
 
   web-ui:
     runs-on: ubuntu-latest

@@ -114,6 +114,18 @@ class CachePaths:
         return self.root / "emb_bge_small_v15.npz"
 
     @property
+    def synergy_model_npz(self) -> Path:
+        return self.root / "synergy-v1.npz"
+
+    @property
+    def synergy_cache(self) -> Path:
+        return self.root / "emb_synergy_128.npy"
+
+    @property
+    def synergy_meta_cache(self) -> Path:
+        return self.root / "emb_synergy_meta.json"
+
+    @property
     def fastembed_dir(self) -> Path:
         return self.root / "fastembed"
 

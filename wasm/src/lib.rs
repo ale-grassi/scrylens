@@ -41,6 +41,9 @@ impl EngineState {
 
     fn model_status_json(&self) -> serde_json::Value {
         let mut active: Vec<&'static str> = Vec::new();
+        if self.dense.has_synergy() {
+            active.push("synergy");
+        }
         if self.dense.has_svd() {
             active.push("svd");
         }
@@ -48,6 +51,8 @@ impl EngineState {
             active.push("potion");
         }
         json!({
+            "synergy": self.dense.has_synergy(),
+            "synergy_dim": self.dense.synergy.as_ref().map(|m| m.dim),
             "svd": self.dense.has_svd(),
             "svd_dim": self.dense.svd.as_ref().map(|m| m.dim),
             "potion": self.dense.has_potion(),
@@ -215,6 +220,28 @@ pub extern "C" fn find(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
+/// Take ownership of an `alloc(len)` buffer containing `SLMV` v1 Synergy-128 weights.
+/// Caller MUST NOT call `dealloc(ptr, len)` after invoking this function.
+#[no_mangle]
+pub extern "C" fn load_synergy_owned(ptr: *mut u8, len: usize) -> i32 {
+    let buf = take_owned_vec(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let (n_cards, key_hash) = match s.pack {
+            Some(ref p) => (p.n_cards, p.meta.card_keys_sha12.clone()),
+            None => return s.set_err("Pack not loaded"),
+        };
+        match QuantizedMatrix::from_slmv_owned(buf, Some(n_cards), Some(&key_hash)) {
+            Ok(mat) => {
+                s.dense.synergy = Some(mat);
+                let status = s.model_status_json();
+                s.set_ok(&status)
+            }
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
 /// Take ownership of an `alloc(len)` buffer containing `SLMV` v1 SVD-192 weights.
 /// Caller MUST NOT call `dealloc(ptr, len)` after invoking this function.
 #[no_mangle]
@@ -312,6 +339,7 @@ pub extern "C" fn unload_model(ptr: *const u8, len: usize) -> i32 {
             }
         };
         match which.as_str() {
+            "synergy" => s.dense.synergy = None,
             "svd" => s.dense.svd = None,
             "potion" => {
                 s.dense.potion_cards = None;
@@ -778,6 +806,25 @@ mod tests {
             "Off-color card leaked when explicit ci=WUBRG combined with WB commander: {:?}",
             disc_deck.top.iter().map(|c| (&c.name, &c.color_identity)).collect::<Vec<_>>()
         );
+
+        // Synergy-128 gate: (a) `similar` must be 100% byte-identical with synergy loaded vs unloaded,
+        // (b) `discover` with `for_deck_text` activates "synergy" and keeps `channel_groups = ["for_deck"]`!
+        let sim_before = serde_json::to_string(&query::run_similar(&p, &sidx, &dm, &sim_req, None).unwrap()).unwrap();
+        let syn_buf = make_slmv(
+            &[
+                vec![1.0, 0.0, 0.0, 0.0],
+                vec![0.95, 0.31, 0.0, 0.0],
+                vec![0.0, 1.0, 0.0, 0.0],
+            ],
+            "abc123def456",
+        );
+        dm.synergy = Some(QuantizedMatrix::from_slmv_owned(syn_buf, Some(3), Some("abc123def456")).unwrap());
+        let sim_after = serde_json::to_string(&query::run_similar(&p, &sidx, &dm, &sim_req, None).unwrap()).unwrap();
+        assert_eq!(sim_before, sim_after, "Synergy-128 must have zero effect on `similar`");
+        let disc_syn = query::run_discover(&p, &sidx, &dm, None, &deck_ci_req, None).expect("discover with synergy ok");
+        assert!(disc_syn.active_models.iter().any(|m| m == "synergy"));
+        assert_eq!(disc_syn.channel_groups, vec!["for_deck"]);
+        assert_eq!(disc_syn.top[0].name, "Gixian Puppeteer");
 
         let rep = gaps::analyze_gaps(&p, "Commander\n1 Tymna the Weaver\n\nDeck\n1 Black Lotus\n").expect("gaps ok");
         assert!(rep.missing_from_oracle.is_empty());

@@ -44,13 +44,15 @@ function makeDefaultModelRuntime(): ModelRuntime {
   };
 }
 
+const ALL_MODEL_IDS: readonly ModelId[] = ["synergy", "svd", "potion"];
+
 function loadEnabledModelPrefs(): ModelId[] {
   try {
     const raw = localStorage.getItem(ENABLED_MODELS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((x): x is ModelId => x === "svd" || x === "potion");
+    return parsed.filter((x): x is ModelId => x === "synergy" || x === "svd" || x === "potion");
   } catch {
     return [];
   }
@@ -80,6 +82,7 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
   const [readyCount, setReadyCount] = useState(0);
   const [enabledModels, setEnabledModels] = useState<ModelId[]>(loadEnabledModelPrefs);
   const [models, setModels] = useState<Record<ModelId, ModelRuntime>>({
+    synergy: makeDefaultModelRuntime(),
     svd: makeDefaultModelRuntime(),
     potion: makeDefaultModelRuntime(),
   });
@@ -99,7 +102,7 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
   enabledModelsRef.current = enabledModels;
   const onModelReadyRef = useRef(options.onModelReady);
   onModelReadyRef.current = options.onModelReady;
-  const cachedModelsRef = useRef<Record<ModelId, boolean>>({ svd: false, potion: false });
+  const cachedModelsRef = useRef<Record<ModelId, boolean>>({ synergy: false, svd: false, potion: false });
   const initialModelsRestoredRef = useRef(false);
 
   const clearStableTimer = useCallback(() => {
@@ -189,7 +192,12 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
       }));
       return;
     }
-    const totalBytes = model === "svd" ? m?.models?.svd?.gzip_bytes || 0 : m?.models?.potion?.total_gzip_bytes || 0;
+    const totalBytes =
+      model === "synergy"
+        ? m?.models?.synergy?.gzip_bytes || 0
+        : model === "svd"
+        ? m?.models?.svd?.gzip_bytes || 0
+        : m?.models?.potion?.total_gzip_bytes || 0;
     setModels((prev) => ({
       ...prev,
       [model]: {
@@ -270,6 +278,7 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
     packReadyRef.current = false;
     indexReadyRef.current = false;
     setModels({
+      synergy: makeDefaultModelRuntime(),
       svd: makeDefaultModelRuntime(),
       potion: makeDefaultModelRuntime(),
     });
@@ -303,10 +312,20 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
         setStatusDetail(`ready (${msg.stats.build_ms}ms) · ${dt}`);
 
         const mSpec = (msg.manifest as SiteManifest)?.models || {};
-        const cached = msg.cachedModels || { svd: false, potion: false, cachedBytes: 0 };
-        cachedModelsRef.current = { svd: Boolean(cached.svd), potion: Boolean(cached.potion) };
+        const cached = msg.cachedModels || { synergy: false, svd: false, potion: false, cachedBytes: 0 };
+        cachedModelsRef.current = {
+          synergy: Boolean(cached.synergy),
+          svd: Boolean(cached.svd),
+          potion: Boolean(cached.potion),
+        };
         setCachedModelBytes(Number(cached.cachedBytes || 0));
         setModels({
+          synergy: {
+            ...makeDefaultModelRuntime(),
+            state: mSpec.synergy ? "idle" : "unavailable",
+            totalBytes: mSpec.synergy?.gzip_bytes || 0,
+            cachedOnDisk: Boolean(cached.synergy),
+          },
           svd: {
             ...makeDefaultModelRuntime(),
             state: mSpec.svd ? "idle" : "unavailable",
@@ -357,7 +376,11 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
         const mid = msg.model as ModelId;
         const cached = msg.cachedModels;
         if (cached) {
-          cachedModelsRef.current = { svd: Boolean(cached.svd), potion: Boolean(cached.potion) };
+          cachedModelsRef.current = {
+            synergy: Boolean(cached.synergy),
+            svd: Boolean(cached.svd),
+            potion: Boolean(cached.potion),
+          };
           setCachedModelBytes(Number(cached.cachedBytes || 0));
         } else {
           cachedModelsRef.current = { ...cachedModelsRef.current, [mid]: true };
@@ -410,7 +433,7 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
         const mid = msg.model as ModelId | "all";
         setModels((prev) => {
           const next = { ...prev };
-          const targets: ModelId[] = mid === "all" ? ["svd", "potion"] : [mid];
+          const targets: ModelId[] = mid === "all" ? [...ALL_MODEL_IDS] : [mid];
           for (const t of targets) {
             next[t] = {
               ...next[t],
@@ -504,8 +527,8 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
       .catch(() => {});
   }, [readyCount, allTags.length, call]);
 
-  const activeModels: ModelId[] = (["svd", "potion"] as const).filter((id) => models[id].state === "ready");
-  const isDownloadingModel = (["svd", "potion"] as const).some(
+  const activeModels: ModelId[] = ALL_MODEL_IDS.filter((id) => models[id].state === "ready");
+  const isDownloadingModel = ALL_MODEL_IDS.some(
     (id) => models[id].state === "downloading" || models[id].state === "loading"
   );
 

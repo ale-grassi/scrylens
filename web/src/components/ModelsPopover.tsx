@@ -26,6 +26,11 @@ const MODEL_META: Record<
   ModelId,
   { title: string; subtitle: string; detail: string; experimental?: boolean }
 > = {
+  synergy: {
+    title: "Synergy-128",
+    subtitle: "Deck synergy recommendations",
+    detail: "Trained on public Commander decklists (boosts Deck Synergy, not Similar).",
+  },
   svd: {
     title: "SVD-192 (LSA)",
     subtitle: "Better Similar cards & Deck Synergy",
@@ -57,7 +62,7 @@ export function ModelsPopover({
   onClearAll,
 }: ModelsPopoverProps) {
   const anyCachedOrActive = cachedModelBytes > 0 || activeModels.length > 0 || enabledModels.length > 0;
-  const anyAvailable = Boolean(manifest?.models?.svd || manifest?.models?.potion);
+  const anyAvailable = Boolean(manifest?.models?.synergy || manifest?.models?.svd || manifest?.models?.potion);
 
   return (
     <Popover>
@@ -100,12 +105,14 @@ export function ModelsPopover({
         <Separator />
 
         <div className="divide-y">
-          {(["svd", "potion"] as const).map((id) => {
+          {(["synergy", "svd", "potion"] as const).map((id) => {
             const rt = models[id];
             const info = MODEL_META[id];
             const spec = manifest?.models?.[id];
             const sizeBytes =
-              id === "svd"
+              id === "synergy"
+                ? manifest?.models?.synergy?.gzip_bytes || rt.totalBytes
+                : id === "svd"
                 ? manifest?.models?.svd?.gzip_bytes || rt.totalBytes
                 : manifest?.models?.potion?.total_gzip_bytes || rt.totalBytes;
             const available = Boolean(spec);

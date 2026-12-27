@@ -351,6 +351,7 @@ def refresh_all(
     force_embeddings: bool = False,
     with_combos: bool = False,
     with_chronology: bool = False,
+    with_synergy: bool = False,
 ) -> dict[str, Any]:
     """Download Scryfall `oracle_cards`, `oracle_tags`, live `is:gamechanger`, and build local indices."""
     paths = CachePaths.from_dir(cache_dir)
@@ -412,6 +413,7 @@ def refresh_all(
         "live_gc_synced": True,
         "spellbook_combos_synced": False,
         "first_printings_synced": False,
+        "synergy_128_synced": False,
         "game_changers_count": len(new_gcs),
         "game_changers": new_gcs,
         "gc_live_patch_vs_bulk": gc_patch,
@@ -435,6 +437,31 @@ def refresh_all(
         build_first_printings_table(cache_dir=paths.root, force=True)
         manifest["first_printings_synced"] = True
         manifest_dirty = True
+
+    if with_synergy or paths.synergy_model_npz.exists():
+        from .synergy_model import build_synergy_cache, download_synergy_model
+
+        try:
+            if with_synergy:
+                download_synergy_model(cache_dir=paths.root)
+            if paths.synergy_model_npz.exists():
+                syn_info = build_synergy_cache(
+                    cache_dir=paths.root,
+                    oracle_path=paths.oracle_json,
+                    tags_path=paths.oracle_tags_json,
+                    force=force_embeddings,
+                )
+                manifest["synergy_128_synced"] = True
+                manifest["synergy_128"] = syn_info
+                manifest_dirty = True
+        except Exception as exc:
+            if with_synergy:
+                raise
+            print(
+                f"[warn] Skipping stale or invalid cached Synergy-128 artifact ({exc}); "
+                "re-download with `scrylens refresh --with-synergy`.",
+                file=sys.stderr,
+            )
 
     if manifest_dirty:
         _atomic_write_json(paths.manifest_json, manifest)

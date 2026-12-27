@@ -62,6 +62,7 @@ pub struct QueryRequest {
     pub name_contains: Option<String>,
     pub use_js_mask: Option<bool>,
     pub potion_token_ids: Option<Vec<u32>>,
+    pub synergy_beta_k: Option<f32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -580,6 +581,8 @@ pub fn run_discover(
 ) -> Result<SearchResponse, String> {
     let mut excl_set = HashSet::new();
     let mut deck_seeds = Vec::new();
+    let mut deck_cmdr_vec = Vec::new();
+    let mut deck_nonlands_vec = Vec::new();
     let mut deck_all_idxs: HashSet<usize> = HashSet::new();
     let mut deck_cmdr_idxs: HashSet<usize> = HashSet::new();
     let mut ci_auto: Option<u8> = None;
@@ -616,6 +619,8 @@ pub fn run_discover(
             .copied()
             .filter(|&i| pack.edhrec_rank[i] == 0 || pack.edhrec_rank[i] > 250)
             .collect();
+        deck_cmdr_vec = cmdr_idxs.clone();
+        deck_nonlands_vec = nonlands.clone();
         deck_seeds.extend(cmdr_idxs);
         if non_staples.len() >= 5 {
             deck_seeds.extend(non_staples);
@@ -807,13 +812,45 @@ pub fn run_discover(
         for m in used {
             add_active_model(&m);
         }
-        for i in 0..pack.n_cards {
-            rel_score[i] += s_d[i].max(0.0);
-        }
-        has_rel = true;
-        let top_d = top_indices(&s_d, Some(&vmask), 200, Some(&excl_set));
-        if !top_d.is_empty() {
-            channels.push(("deck_synergy".into(), top_d, 2.2));
+        let syn_beta_k = adj_req.synergy_beta_k.unwrap_or(8.0);
+        let s_syn_opt = dense.score_deck_synergy(&deck_cmdr_vec, &deck_nonlands_vec, Some(&vmask), syn_beta_k);
+        if let Some(ref s_syn) = s_syn_opt {
+            add_active_model("synergy");
+            let d_max = s_d
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| vmask[i])
+                .map(|(_, &v)| v.max(0.0))
+                .fold(0.0f32, f32::max)
+                .max(1e-6);
+            let syn_max = s_syn
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| vmask[i])
+                .map(|(_, &v)| v.max(0.0))
+                .fold(0.0f32, f32::max)
+                .max(1e-6);
+            for i in 0..pack.n_cards {
+                rel_score[i] += 0.35 * (s_d[i].max(0.0) / d_max) + 0.65 * (s_syn[i].max(0.0) / syn_max);
+            }
+            has_rel = true;
+            let top_d = top_indices(&s_d, Some(&vmask), 200, Some(&excl_set));
+            if !top_d.is_empty() {
+                channels.push(("deck_mech".into(), top_d, 0.9));
+            }
+            let top_syn = top_indices(s_syn, Some(&vmask), 200, Some(&excl_set));
+            if !top_syn.is_empty() {
+                channels.push(("deck_collab".into(), top_syn, 2.0));
+            }
+        } else {
+            for i in 0..pack.n_cards {
+                rel_score[i] += s_d[i].max(0.0);
+            }
+            has_rel = true;
+            let top_d = top_indices(&s_d, Some(&vmask), 200, Some(&excl_set));
+            if !top_d.is_empty() {
+                channels.push(("deck_mech".into(), top_d, 2.2));
+            }
         }
     }
 
@@ -1001,7 +1038,7 @@ pub fn run_discover(
             "concept"
         } else if ch.starts_with("like_") {
             "like"
-        } else if ch == "deck_synergy" {
+        } else if ch == "deck_mech" || ch == "deck_collab" || ch == "deck_synergy" {
             "for_deck"
         } else if ch.starts_with("edhrec:") {
             "edhrec"

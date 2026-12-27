@@ -2,9 +2,9 @@ export type TabId = "discover" | "similar" | "deck" | "tags";
 export type ViewMode = "grid" | "list";
 export type TriageDecision = "keep" | "spare" | "reject" | "pending";
 
-export type ModelId = "svd" | "potion";
+export type ModelId = "synergy" | "svd" | "potion";
 
-export interface SvdModelManifest {
+export interface MatrixModelManifest {
   file: string;
   raw_bytes: number;
   gzip_bytes: number;
@@ -12,6 +12,8 @@ export interface SvdModelManifest {
   dim: number;
   card_keys_sha12: string;
 }
+
+export type SvdModelManifest = MatrixModelManifest;
 
 export interface PotionModelManifest {
   cards_file: string;
@@ -29,6 +31,7 @@ export interface PotionModelManifest {
 }
 
 export interface SiteModelsManifest {
+  synergy?: MatrixModelManifest;
   svd?: SvdModelManifest;
   potion?: PotionModelManifest;
 }

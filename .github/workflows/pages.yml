@@ -83,6 +83,20 @@ jobs:
       - name: Build aligned SVD-192 & Potion-32M embeddings (when stale or missing)
         run: uv run python -c "from scrylens.refresh import rebuild_embeddings; print(rebuild_embeddings())"
 
+      - name: Cache pinned Synergy-128 release artifact
+        uses: actions/cache@v4
+        with:
+          path: .scry_cache/synergy-v1.npz
+          key: scrylens-synergy-v1-3f8ee34236b8
+
+      - name: Download & align Synergy-128 for current Scryfall catalog
+        run: |
+          uv run python -c '
+          from scrylens.synergy_model import download_synergy_model, build_synergy_cache
+          download_synergy_model()
+          print(build_synergy_cache())
+          '
+
       - name: Setup Rust wasm32 target
         run: rustup target add wasm32-unknown-unknown
 
@@ -107,13 +121,13 @@ jobs:
       - name: Build static pack & GitHub Pages bundle
         run: uv run python web/pack_builder.py --out web/dist
 
-      - name: Verify SVD-192, Potion-32M & Spellbook combos were exported
+      - name: Verify Synergy-128, SVD-192, Potion-32M & Spellbook combos were exported
         run: |
           uv run python -c '
           import json, pathlib, sys
           m = json.loads(pathlib.Path("web/dist/manifest.json").read_text())
           models = m.get("models") or {}
-          missing = [k for k in ("svd", "potion") if k not in models]
+          missing = [k for k in ("synergy", "svd", "potion") if k not in models]
           if missing:
               sys.exit(f"Missing expected browser models in manifest.json: {missing}")
           print("Verified models:", {k: v.get("gzip_bytes") or v.get("total_gzip_bytes") for k, v in models.items()})

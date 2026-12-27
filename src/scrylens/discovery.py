@@ -213,13 +213,14 @@ def run_discovery(
     """Run multi-channel RRF card discovery and return structured results + exit status."""
     excl_all: set[str] = set(exclude_names or set())
     deck_seed_idxs: list[int] = []
+    d_cmdr_idxs: list[int] = []
+    d_nonlands: list[int] = []
     deck_all_idxs: set[int] = set()
     deck_cmdr_idxs: set[int] = set()
     unresolved_deck_cards: list[str] = []
     if for_deck:
         resolved_d = resolve_deck(for_deck, cache_dir=sidx.cache_dir, refresh=refresh_deck)
         d_cmdrs, d_main = resolved_d.commanders, resolved_d.mainboard
-        d_cmdr_idxs: list[int] = []
         d_ci_set: set[str] = set()
         for nm in d_cmdrs:
             excl_all.add(nm)
@@ -240,7 +241,6 @@ def run_discovery(
                 req_ci_set = parse_color_identity(ci)
                 eff_ci_set = req_ci_set & d_ci_set
                 ci = "".join(c for c in "WUBRG" if c in eff_ci_set) or "C"
-        d_nonlands: list[int] = []
         seen_d: set[int] = set(d_cmdr_idxs)
         for nm, _cat in d_main:
             excl_all.add(nm)
@@ -481,12 +481,26 @@ def run_discovery(
 
     if deck_seed_idxs:
         s_dblend = sidx.score_seed_blend(deck_seed_idxs)
-        rel_score += np.maximum(0.0, s_dblend)
-        has_rel_score = True
         top_d = sidx.top_indices(s_dblend, vmask, limit=max(per_channel_k, 200), exclude_idxs=seed_set)
-        if top_d:
-            ranked_channels["deck_synergy"] = top_d
-            channel_weights["deck_synergy"] = 2.2
+        if sidx.emb_synergy is not None:
+            s_syn = sidx.score_deck_synergy(d_cmdr_idxs, d_nonlands, valid_mask=vmask)
+            d_max = max(1e-6, float(np.maximum(0.0, s_dblend[vmask]).max())) if np.any(vmask) else 1.0
+            syn_max = max(1e-6, float(np.maximum(0.0, s_syn[vmask]).max())) if np.any(vmask) else 1.0
+            rel_score += 0.35 * (np.maximum(0.0, s_dblend) / d_max) + 0.65 * (np.maximum(0.0, s_syn) / syn_max)
+            has_rel_score = True
+            if top_d:
+                ranked_channels["deck_mech"] = top_d
+                channel_weights["deck_mech"] = 0.9
+            top_syn = sidx.top_indices(s_syn, vmask, limit=max(per_channel_k, 200), exclude_idxs=seed_set)
+            if top_syn:
+                ranked_channels["deck_collab"] = top_syn
+                channel_weights["deck_collab"] = 2.0
+        else:
+            rel_score += np.maximum(0.0, s_dblend)
+            has_rel_score = True
+            if top_d:
+                ranked_channels["deck_mech"] = top_d
+                channel_weights["deck_mech"] = 2.2
 
     same_ab_cache: dict[int, bool] = {}
 
@@ -622,7 +636,7 @@ def run_discovery(
             return "concept"
         if ch.startswith("like_"):
             return "like"
-        if ch == "deck_synergy":
+        if ch in ("deck_mech", "deck_collab", "deck_synergy"):
             return "for_deck"
         if ch.startswith("edhrec:"):
             return "edhrec"

@@ -23,6 +23,7 @@ from scipy import sparse
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import normalize
 
+from . import synergy_model as synergy_mod
 from .cards import (
     EXCLUDED_LAYOUTS,
     base_name,
@@ -287,6 +288,8 @@ class CardSearchIndex:
 
         self.emb_potion: np.ndarray | None = None
         self.emb_svd: np.ndarray | None = None
+        self.emb_synergy: np.ndarray | None = None
+        self.synergy_beta_k: float = synergy_mod.DEFAULT_SYNERGY_BETA_K
         self._potion_model = None
         self.bge_map: dict[str, np.ndarray] = {}
         self._bge_model = None
@@ -581,6 +584,53 @@ class CardSearchIndex:
                 raise RuntimeError(f"Failed to load rebuilt dense embeddings from {self.paths.root}")
 
         self._load_bge_cache(self.paths.bge_cache)
+        self._load_synergy_cache()
+
+    def _load_synergy_cache(self) -> None:
+        """Load optional aligned Commander Synergy-128 embeddings if present (or rebuild from local `synergy-v1.npz`)."""
+        card_keys_sha12 = hashlib.sha256("\n".join(self.card_keys).encode("utf-8")).hexdigest()[:12]
+        tags_sig = (
+            f"{self.tags_path.stat().st_size}:{int(self.tags_path.stat().st_mtime)}"
+            if self.tags_path.exists()
+            else "none"
+        )
+        want_potion = self.emb_potion is not None
+
+        def _try_load() -> bool:
+            if not (self.paths.synergy_cache.exists() and self.paths.synergy_meta_cache.exists()):
+                return False
+            try:
+                sm = json.loads(self.paths.synergy_meta_cache.read_text(encoding="utf-8"))
+                if (
+                    sm.get("card_keys_sha12") != card_keys_sha12
+                    or int(sm.get("code_version", 0)) != synergy_mod.SYNERGY_CODE_VERSION
+                    or sm.get("tags_sig") != tags_sig
+                    or bool(sm.get("has_potion")) != want_potion
+                ):
+                    return False
+                if synergy_mod.SYNERGY_RELEASE_SHA256 and sm.get("artifact_sha256") != synergy_mod.SYNERGY_RELEASE_SHA256:
+                    return False
+                arr = np.load(self.paths.synergy_cache, allow_pickle=False).astype(np.float32)
+                if arr.ndim != 2 or arr.shape[0] != self.n_cards or arr.shape[1] == 0:
+                    return False
+                self.emb_synergy = arr
+                self.synergy_beta_k = float(sm.get("beta_k", synergy_mod.DEFAULT_SYNERGY_BETA_K))
+                return True
+            except Exception:
+                return False
+
+        if _try_load():
+            return
+        if self.paths.synergy_model_npz.exists():
+            try:
+                synergy_mod.build_synergy_cache(
+                    cache_dir=self.paths.root,
+                    oracle_path=self.oracle_path,
+                    tags_path=self.tags_path,
+                )
+                _try_load()
+            except Exception as exc:
+                print(f"[warn] Skipping optional Synergy-128 embeddings ({exc}).", file=sys.stderr)
 
     def resolve_card(self, name: str) -> int:
         if name in self.name_to_idx:
@@ -883,6 +933,54 @@ class CardSearchIndex:
             return np.zeros(self.n_cards, dtype=np.float32)
         q = normalize(self.emb_svd[seed_idxs].mean(axis=0, keepdims=True))[0]
         return (self.emb_svd @ q).astype(np.float32)
+
+    def score_deck_synergy(
+        self,
+        cmdr_idxs: list[int],
+        nonland_idxs: list[int],
+        *,
+        valid_mask: np.ndarray | None = None,
+        beta_k: float | None = None,
+    ) -> np.ndarray:
+        """Score cards by commander-weighted Synergy-128 deck completion (`q = norm(beta*vc + (1-beta)*vv)`)."""
+        if self.emb_synergy is None or self.n_cards == 0:
+            return np.zeros(self.n_cards, dtype=np.float32)
+        mat = self.emb_synergy
+
+        def _mean_unit(idxs: list[int]) -> tuple[np.ndarray | None, int]:
+            if not idxs:
+                return None, 0
+            rows = mat[idxs].astype(np.float64, copy=False)
+            norms = np.linalg.norm(rows, axis=1)
+            ok = norms > 1e-8
+            if not np.any(ok):
+                return None, 0
+            unit_rows = rows[ok] / norms[ok, None]
+            return unit_rows.mean(axis=0), int(ok.sum())
+
+        vc, _ = _mean_unit(cmdr_idxs)
+        vv, k = _mean_unit(nonland_idxs)
+        bk = float(self.synergy_beta_k if beta_k is None else beta_k)
+        if vc is not None and vv is not None:
+            beta = bk / (bk + float(k))
+            q_raw = beta * vc + (1.0 - beta) * vv
+        elif vc is not None:
+            q_raw = vc
+        elif vv is not None:
+            q_raw = vv
+        else:
+            return np.zeros(self.n_cards, dtype=np.float32)
+        qn = float(np.linalg.norm(q_raw))
+        if qn <= 1e-12:
+            return np.zeros(self.n_cards, dtype=np.float32)
+        q = (q_raw / qn).astype(np.float32)
+        if valid_mask is not None:
+            out = np.zeros(self.n_cards, dtype=np.float32)
+            v_idxs = np.where(valid_mask)[0]
+            if len(v_idxs) > 0:
+                out[v_idxs] = (mat[v_idxs] @ q).astype(np.float32)
+            return out
+        return (mat @ q).astype(np.float32)
 
     def score_seed_blend(self, seed_idxs: list[int]) -> np.ndarray:
         """Continuous multi-view cosine blend (TF-IDF + Functional Tag-IDF + SVD + optional Potion)."""

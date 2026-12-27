@@ -126,6 +126,7 @@ function loadSavedTheme(): "dark" | "light" {
 }
 
 function formatModelLabel(id: string): string {
+  if (id === "synergy") return "Synergy-128";
   if (id === "svd") return "SVD-192";
   if (id === "potion") return "Potion-32M";
   return id;
@@ -161,6 +162,8 @@ export function App() {
         ? ev.fromCache
           ? "Loaded from browser cache."
           : "Cached locally for future sessions."
+        : ev.model === "synergy"
+        ? "Boosts Deck Synergy recommendations."
         : ev.model === "svd"
         ? "Boosts Similar, Like seeds & Deck Synergy."
         : "Boosts Concept Search & Similar.";
@@ -719,6 +722,9 @@ export function App() {
   rerunActiveTabRef.current = rerunActiveTab;
 
   modelAffectsViewRef.current = (id: ModelId) => {
+    if (id === "synergy") {
+      return activeTab === "discover" && Boolean(searchRef.current.useDeck && committedDeckRef.current);
+    }
     if (activeTab === "similar") return Boolean(simCardsInputRef.current.trim());
     if (activeTab !== "discover") return false;
     const s = searchRef.current;

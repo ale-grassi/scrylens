@@ -21,8 +21,8 @@ let combosLoaded = false;
 let combosLoadPromise = null;
 
 // Per-model concurrency & cancellation guards
-const modelLoadGen = { svd: 0, potion: 0 };
-const modelAborts = { svd: null, potion: null };
+const modelLoadGen = { synergy: 0, svd: 0, potion: 0 };
+const modelAborts = { synergy: null, svd: null, potion: null };
 
 const CTRL_RE = /[\p{Cc}\p{Cf}]/u;
 const SPACE_SEP_RE = /\p{Zs}/u;
@@ -225,13 +225,14 @@ async function sha256Hex12(bytes) {
 }
 
 async function inspectCachedModels(manifest) {
-  const info = { svd: false, potion: false, cachedBytes: 0 };
+  const info = { synergy: false, svd: false, potion: false, cachedBytes: 0 };
   if (!("caches" in self)) return info;
   try {
     if (!(await caches.has(MODEL_CACHE_NAME))) return info;
     const cache = await caches.open(MODEL_CACHE_NAME);
     const mSpec = (manifest && manifest.models) || {};
     const validFiles = new Set();
+    if (mSpec.synergy && mSpec.synergy.file) validFiles.add(mSpec.synergy.file);
     if (mSpec.svd && mSpec.svd.file) validFiles.add(mSpec.svd.file);
     if (mSpec.potion && mSpec.potion.cards_file) validFiles.add(mSpec.potion.cards_file);
     if (mSpec.potion && mSpec.potion.tokens_file) validFiles.add(mSpec.potion.tokens_file);
@@ -254,6 +255,10 @@ async function inspectCachedModels(manifest) {
       return info;
     }
 
+    if (mSpec.synergy && mSpec.synergy.file && present.has(mSpec.synergy.file)) {
+      info.synergy = true;
+      info.cachedBytes += Number(mSpec.synergy.gzip_bytes || 0);
+    }
     if (mSpec.svd && mSpec.svd.file && present.has(mSpec.svd.file)) {
       info.svd = true;
       info.cachedBytes += Number(mSpec.svd.gzip_bytes || 0);
@@ -588,7 +593,7 @@ async function handleLoadModel(model, autoRestored = false) {
     throw new Error("Engine not ready yet");
   }
   const modelsMeta = currentManifest.models || {};
-  if (model !== "svd" && model !== "potion") {
+  if (model !== "synergy" && model !== "svd" && model !== "potion") {
     throw new Error(`Unknown model: ${model}`);
   }
   const spec = modelsMeta[model];
@@ -606,8 +611,10 @@ async function handleLoadModel(model, autoRestored = false) {
   const t0 = performance.now();
 
   try {
-    if (model === "svd") {
+    if (model === "synergy" || model === "svd") {
       const totalExp = Number(spec.gzip_bytes || 0);
+      const filePrefix = model === "synergy" ? "synergy-" : "svd-";
+      const wasmLoader = model === "synergy" ? "load_synergy_owned" : "load_svd_owned";
       self.postMessage({
         type: "model_progress",
         model,
@@ -618,7 +625,7 @@ async function handleLoadModel(model, autoRestored = false) {
       });
       const { raw, fromCache } = await fetchDecompressedModel(
         spec.file,
-        "svd-",
+        filePrefix,
         totalExp,
         spec.sha256_12 || "",
         ctrl.signal,
@@ -643,9 +650,9 @@ async function handleLoadModel(model, autoRestored = false) {
         phase: "loading",
         fromCache,
       });
-      const status = callOwned("load_svd_owned", raw);
+      const status = callOwned(wasmLoader, raw);
       if (gen !== modelLoadGen[model]) {
-        callJson("unload_model", { model: "svd" });
+        callJson("unload_model", { model });
         return;
       }
       const cachedModels = await inspectCachedModels(currentManifest);
@@ -774,29 +781,26 @@ async function handleLoadModel(model, autoRestored = false) {
 }
 
 function handleUnloadModel(model) {
-  if (model === "svd" || model === "potion") {
+  if (model === "synergy" || model === "svd" || model === "potion") {
     modelLoadGen[model] += 1;
     if (modelAborts[model]) {
       modelAborts[model].abort();
       modelAborts[model] = null;
     }
   } else {
-    modelLoadGen.svd += 1;
-    modelLoadGen.potion += 1;
-    if (modelAborts.svd) {
-      modelAborts.svd.abort();
-      modelAborts.svd = null;
-    }
-    if (modelAborts.potion) {
-      modelAborts.potion.abort();
-      modelAborts.potion = null;
+    for (const k of ["synergy", "svd", "potion"]) {
+      modelLoadGen[k] += 1;
+      if (modelAborts[k]) {
+        modelAborts[k].abort();
+        modelAborts[k] = null;
+      }
     }
   }
   if (model === "potion" || model === "all") {
     potionVocab = null;
     potionLoaded = false;
   }
-  let status = { svd: false, potion: false, active: [] };
+  let status = { synergy: false, svd: false, potion: false, active: [] };
   if (wasm) {
     try {
       status = callJson("unload_model", { model });
@@ -951,6 +955,9 @@ self.onmessage = async (ev) => {
       if (ids.length > 0) {
         req.potion_token_ids = ids;
       }
+    }
+    if (op === "discover" && currentManifest && currentManifest.models && currentManifest.models.synergy && typeof currentManifest.models.synergy.beta_k === "number") {
+      req.synergy_beta_k = currentManifest.models.synergy.beta_k;
     }
     const result = callJson(op, req);
     self.postMessage({ type: "result", id, result });

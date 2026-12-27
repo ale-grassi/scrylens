@@ -151,6 +151,7 @@ class Scrylens:
                 "sparse_index": paths.index_meta_json.exists(),
                 "svd_192": paths.svd_cache.exists(),
                 "potion_32m": paths.potion_cache.exists(),
+                "synergy_128": paths.synergy_cache.exists(),
                 "bge_cache": paths.bge_cache.exists(),
                 "spellbook_combos": paths.spellbook_variants_gz.exists(),
             },
@@ -529,6 +530,24 @@ class Scrylens:
         sidx, _, tag_idx = self.engine.ensure_ready()
         excl = set(resolved.all_card_names) | {base_name(n) for n in resolved.all_card_names}
 
+        u_syn_scores = None
+        if sidx.emb_synergy is not None:
+            u_cmdrs = [
+                i for nm in resolved.commanders if (i := discover_mod._lookup_card_idx(sidx, nm)) is not None
+            ]
+            u_seen = set(u_cmdrs)
+            u_nonlands: list[int] = []
+            for nm, _ in resolved.mainboard:
+                ci_i = discover_mod._lookup_card_idx(sidx, nm)
+                if ci_i is None or ci_i in u_seen:
+                    continue
+                tl = (sidx.cards[ci_i].get("type_line") or "").split(" // ")[0]
+                if "Land" in tl:
+                    continue
+                u_seen.add(ci_i)
+                u_nonlands.append(ci_i)
+            u_syn_scores = sidx.score_deck_synergy(u_cmdrs, u_nonlands)
+
         gap_upgrades: list[dict[str, Any]] = []
         for g in gap_rep.gaps:
             q = g.get("query")
@@ -583,6 +602,7 @@ class Scrylens:
                 )
                 cands = res["top"]
             else:
+                fetch_n = max(per_gap, 50) if u_syn_scores is not None else per_gap
                 res_f = self.find(
                     tags=tags_all or None,
                     any_tags=any_groups or None,
@@ -592,9 +612,20 @@ class Scrylens:
                     no_gc=no_gc if q.get("no_gc", True) else False,
                     exclude_lands=bool(q.get("exclude_lands", False)),
                     exclude_names=excl,
-                    top=per_gap,
+                    top=fetch_n,
                 )
                 cands = list(res_f.top)
+                if u_syn_scores is not None and cands:
+                    cands.sort(
+                        key=lambda r: (
+                            -float(u_syn_scores[idx])
+                            if (idx := discover_mod._lookup_card_idx(sidx, r["name"])) is not None
+                            else 0.0,
+                            r.get("edhrec_rank") or 999999,
+                            r["name"],
+                        )
+                    )
+                    cands = cands[:per_gap]
             gap_upgrades.append({
                 "id": g["id"],
                 "severity": g["severity"],
