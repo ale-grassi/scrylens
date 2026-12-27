@@ -2,20 +2,31 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import subprocess
+import tarfile
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from scrylens.client import Scrylens
+from scrylens.cold_features import (
+    build_mechanic_glossary,
+    build_struct_features,
+    card_input_hash,
+    card_text_hash,
+    serialize_card,
+)
 from scrylens.config import CachePaths
 from scrylens.discovery import find_similar_cards, run_discovery
 from scrylens.index import CardSearchIndex
 from scrylens.synergy_model import (
     align_synergy_matrix,
     build_synergy_cache,
+    download_cold_onnx_encoder,
+    validate_cold_sidecar_npz,
     validate_synergy_npz,
 )
 from scrylens.tags import load_oracle_tags
@@ -281,3 +292,548 @@ const zlib = require("zlib");
     assert "synergy" in res["discSyn"]["data"]["active_models"]
     assert res["discSyn"]["data"]["channel_groups"] == ["for_deck"]
     assert res["unlSyn"]["data"]["synergy"] is False
+
+
+def test_cold_features_serializer_omits_name_injects_glossary_and_normalizes_struct():
+    cards = [
+        {
+            "name": "Example Bender",
+            "oracle_id": "oid-1",
+            "type_line": "Legendary Creature — Human Monk",
+            "mana_cost": "{1}{W}{U}",
+            "cmc": 3.0,
+            "color_identity": ["W", "U"],
+            "colors": ["W", "U"],
+            "keywords": ["Airbend", "Flying"],
+            "oracle_text": "Flying\nWhen Example Bender enters, airbend target creature. (Exile it. While it's exiled, its owner may cast it for {2} rather than its mana cost.)",
+            "power": "2",
+            "toughness": "3",
+        },
+        {
+            "name": "Silent Bender",
+            "oracle_id": "oid-2",
+            "type_line": "Instant",
+            "mana_cost": "{1}{W}",
+            "cmc": 2.0,
+            "color_identity": ["W"],
+            "colors": ["W"],
+            "keywords": ["Airbend"],
+            "oracle_text": "Airbend target nonland permanent you control.",
+        },
+        {
+            "name": "Second Example",
+            "oracle_id": "oid-3",
+            "type_line": "Sorcery",
+            "mana_cost": "{2}{W}",
+            "cmc": 3.0,
+            "color_identity": ["W"],
+            "colors": ["W"],
+            "keywords": ["Airbend"],
+            "oracle_text": "Airbend up to two target creatures. (Exile it. While it's exiled, its owner may cast it for {2} rather than its mana cost.)",
+        },
+    ]
+    glossary = build_mechanic_glossary(cards, min_count=2)
+    assert "airbend" in glossary
+
+    ser0 = serialize_card(cards[0], glossary=glossary)
+    assert "Example Bender" not in ser0
+    assert "CARDNAME" in ser0
+    assert "Cmdr: yes" in ser0
+    assert "P/T: 2/3" in ser0
+
+    # Card without reminder text gets canonical glossary definition appended automatically!
+    ser1 = serialize_card(cards[1], glossary=glossary)
+    assert "Silent Bender" not in ser1
+    assert "Exile it." in ser1
+
+    struct = build_struct_features(cards)
+    assert struct.shape == (3, 48)
+    assert np.all(np.isfinite(struct))
+    assert np.allclose(np.linalg.norm(struct, axis=1), 1.0, atol=1e-5)
+
+
+def test_v2_sidecar_validation_priority_and_onnx_two_layer_cache(
+    sample_cache: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import scrylens.synergy_model as sm
+
+    sidx = CardSearchIndex(cache_dir=sample_cache, load_dense=False, quiet=True)
+    paths = CachePaths.from_dir(sample_cache)
+    dim = 16
+    warm_sha = _make_synthetic_synergy_npz(paths.synergy_model_npz, sidx.cards, dim=dim, use_mlp=True)
+    monkeypatch.setattr(sm, "SYNERGY_RELEASE_SHA256", warm_sha)
+
+    # Identify cold nonland cards in sample_cache
+    with np.load(paths.synergy_model_npz, allow_pickle=False) as z:
+        warm_oids = {str(x) for x in z["warm_oracle_ids"]}
+    cold_cards = [
+        (i, c)
+        for i, c in enumerate(sidx.cards)
+        if "land" not in (c.get("type_line") or "").split(" // ")[0].lower()
+        and str(c.get("oracle_id") or c["name"]) not in warm_oids
+    ]
+    assert len(cold_cards) >= 2
+
+    # 1. Build a valid v2 sidecar for the first cold card only, with a distinctive unit vector
+    target_vec = np.zeros(dim, dtype=np.float32)
+    target_vec[3] = 0.65
+    sc_scale = np.array([0.65 / 127.0], dtype=np.float32)
+    sc_q = np.clip(np.rint(target_vec[None, :] / sc_scale[:, None]), -127, 127).astype(np.int8)
+
+    cold0_idx, cold0_card = cold_cards[0]
+    cold0_oid = str(cold0_card.get("oracle_id") or cold0_card["name"])
+    glossary = build_mechanic_glossary(sidx.cards)
+    struct0 = build_struct_features([cold0_card])[0]
+    tags_zero = np.zeros(3, dtype=np.float32)
+    ih0 = card_input_hash(serialize_card(cold0_card, glossary=glossary), struct0, tags_zero)
+
+    sidecar_meta = {
+        "format": "scrylens-cold-sidecar-v2",
+        "warm_sha256": warm_sha,
+        "model_id": "bge-large-en-v1.5-ens3",
+        "serializer_version": 2,
+        "dim": dim,
+        "n_cold_cards": 1,
+    }
+    np.savez_compressed(
+        paths.synergy_cold_sidecar_npz,
+        meta_json=np.frombuffer(json.dumps(sidecar_meta).encode("utf-8"), dtype=np.uint8),
+        oracle_ids=np.asarray([cold0_oid], dtype="U36"),
+        input_hashes=np.asarray([ih0], dtype="U16"),
+        vec_i8=sc_q,
+        vec_scale=sc_scale,
+    )
+    sc_sha = hashlib.sha256(paths.synergy_cold_sidecar_npz.read_bytes()).hexdigest()
+
+    # Sidecar validation checks both SHA-256 and warm_sha256 pinning
+    meta_ok, got_sc_sha = validate_cold_sidecar_npz(
+        paths.synergy_cold_sidecar_npz, expected_sha256=sc_sha, expected_warm_sha256=warm_sha
+    )
+    assert got_sc_sha == sc_sha and meta_ok["format"] == "scrylens-cold-sidecar-v2"
+    with pytest.raises(ValueError, match="warm_sha256 mismatch"):
+        validate_cold_sidecar_npz(paths.synergy_cold_sidecar_npz, expected_warm_sha256="f" * 64)
+
+    # Align using sidecar (without ONNX): cold0 gets sidecar vector, remaining cold card falls back to ResMLP!
+    tag_idx = load_oracle_tags(paths.oracle_tags_json)
+    mat_sc, sum_sc = align_synergy_matrix(
+        sidx.cards, tag_idx, npz_path=paths.synergy_model_npz, sidecar_path=paths.synergy_cold_sidecar_npz
+    )
+    assert sum_sc["n_cold_sidecar"] == 1
+    assert sum_sc["n_cold_resmlp"] == len(cold_cards) - 1
+    assert sum_sc["cold_projector"] == "bge-large-v2-sidecar"
+    assert np.allclose(mat_sc[cold0_idx], target_vec, atol=0.01)
+
+    # 2. Test ONNX 2-layer persistent h_text cache with a mocked ONNX session & tokenizer!
+    onnx_dir = tmp_path / "onnx_mock"
+    (onnx_dir / "tokenizer").mkdir(parents=True)
+    (onnx_dir / "encoder_int8.onnx").write_bytes(b"mock-onnx")
+    (onnx_dir / "tokenizer" / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (onnx_dir / ".bundle_sha256").write_text("abc123def456" + "0" * 52, encoding="utf-8")
+
+    h_dim = 8
+    rng = np.random.default_rng(11)
+    head_meta = {
+        "format": "scrylens-cold-encoder-v2",
+        "warm_sha256": warm_sha,
+        "base_model": "mock-bge",
+        "serializer_version": 2,
+        "max_len": 128,
+        "dim": dim,
+        "cold_rho_base": 0.62,
+        "old_low_rho": 0.41,
+        "frozen_tags": ["draw-matters", "burn", "ramp"],
+        "glossary": glossary,
+    }
+    np.savez_compressed(
+        onnx_dir / "fusion_head.npz",
+        meta_json=np.frombuffer(json.dumps(head_meta).encode("utf-8"), dtype=np.uint8),
+        tag_idf=np.ones(3, dtype=np.float32),
+        struct_mlp__0__weight=rng.normal(scale=0.1, size=(128, 48)).astype(np.float32),
+        struct_mlp__0__bias=np.zeros(128, dtype=np.float32),
+        struct_mlp__2__weight=rng.normal(scale=0.1, size=(96, 128)).astype(np.float32),
+        struct_mlp__2__bias=np.zeros(96, dtype=np.float32),
+        base_lin__weight=rng.normal(scale=0.1, size=(dim, h_dim + 96)).astype(np.float32),
+        base_lin__bias=np.zeros(dim, dtype=np.float32),
+        base_mlp__0__weight=rng.normal(scale=0.1, size=(256, h_dim + 96)).astype(np.float32),
+        base_mlp__0__bias=np.zeros(256, dtype=np.float32),
+        base_mlp__3__weight=np.zeros((dim, 256), dtype=np.float32),
+        base_mlp__3__bias=np.zeros(dim, dtype=np.float32),
+        tag_lin__weight=np.zeros((dim, 3), dtype=np.float32),
+        tag_lin__bias=np.zeros(dim, dtype=np.float32),
+        tag_mlp__0__weight=rng.normal(scale=0.1, size=(192, 3)).astype(np.float32),
+        tag_mlp__0__bias=np.zeros(192, dtype=np.float32),
+        tag_mlp__3__weight=rng.normal(scale=0.1, size=(96, 192)).astype(np.float32),
+        tag_mlp__3__bias=np.zeros(96, dtype=np.float32),
+        tag_gate__weight=np.zeros((dim, h_dim + 96 + 96), dtype=np.float32),
+        tag_gate__bias=np.zeros(dim, dtype=np.float32),
+        tag_proj__weight=np.zeros((dim, 96), dtype=np.float32),
+        tag_proj__bias=np.zeros(dim, dtype=np.float32),
+    )
+
+    class _FakeEnc:
+        def __init__(self, n: int):
+            self.ids = [1] * n
+            self.attention_mask = [1] * n
+
+    class _FakeTok:
+        def encode_batch(self, txts):
+            return [_FakeEnc(4) for _ in txts]
+
+    class _FakeSess:
+        def __init__(self):
+            self.calls = 0
+
+        def run(self, _out_names, feed):
+            self.calls += 1
+            bsz = feed["input_ids"].shape[0]
+            return [np.ones((bsz, h_dim), dtype=np.float32) * 0.5]
+
+    enc_cache = tmp_path / "h_cache.npz"
+    sess1 = _FakeSess()
+    mat_ox1, sum_ox1 = align_synergy_matrix(
+        sidx.cards,
+        None,
+        npz_path=paths.synergy_model_npz,
+        sidecar_path=paths.synergy_cold_sidecar_npz,
+        onnx_dir=onnx_dir,
+        encoder_cache_path=enc_cache,
+        ort_session=sess1,
+        fast_tokenizer=_FakeTok(),
+    )
+    assert sum_ox1["n_cold_sidecar"] == 1
+    assert sum_ox1["n_cold_onnx"] == len(cold_cards) - 1
+    assert sum_ox1["onnx_encoded"] == len(cold_cards) - 1
+    assert sess1.calls == 1
+    assert enc_cache.exists()
+
+    # Second run reuses persistent h_text cache with ZERO ONNX forward calls!
+    sess2 = _FakeSess()
+    mat_ox2, sum_ox2 = align_synergy_matrix(
+        sidx.cards,
+        None,
+        npz_path=paths.synergy_model_npz,
+        sidecar_path=paths.synergy_cold_sidecar_npz,
+        onnx_dir=onnx_dir,
+        encoder_cache_path=enc_cache,
+        ort_session=sess2,
+        fast_tokenizer=_FakeTok(),
+    )
+    assert sum_ox2["onnx_cache_hits"] == len(cold_cards) - 1
+    assert sum_ox2["onnx_encoded"] == 0
+    assert sess2.calls == 0
+    assert np.allclose(mat_ox1, mat_ox2, atol=1e-3)
+
+
+def test_cold_features_golden_hashes_catch_serializer_or_gaps_drift():
+    """Golden hash test pinning exact `card_text_hash` and `card_input_hash` on literal cards."""
+    c1 = {
+        "name": "Example Bender",
+        "oracle_id": "oid-1",
+        "type_line": "Legendary Creature — Human Monk",
+        "mana_cost": "{1}{W}{U}",
+        "cmc": 3.0,
+        "color_identity": ["W", "U"],
+        "colors": ["W", "U"],
+        "keywords": ["Airbend", "Flying"],
+        "oracle_text": (
+            "Flying\nWhen Example Bender enters, airbend target creature. "
+            "(Exile it. While it's exiled, its owner may cast it for {2} rather than its mana cost.)"
+        ),
+        "power": "2",
+        "toughness": "3",
+    }
+    c2 = {
+        "name": "Silent Bender",
+        "oracle_id": "oid-2",
+        "type_line": "Instant",
+        "mana_cost": "{1}{W}",
+        "cmc": 2.0,
+        "color_identity": ["W"],
+        "colors": ["W"],
+        "keywords": ["Airbend"],
+        "oracle_text": "Airbend target nonland permanent you control.",
+    }
+    gloss = {"airbend": "Exile it. While it's exiled, its owner may cast it for {2} rather than its mana cost."}
+    sf = build_struct_features([c1, c2])
+    t0 = np.zeros(3, dtype=np.float32)
+    t1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    s1 = serialize_card(c1, glossary=gloss)
+    s2 = serialize_card(c2, glossary=gloss)
+    assert card_text_hash(s1) == "04f5fce803888476"
+    assert card_input_hash(s1, sf[0], t0) == "d0db00916aa31153"
+    assert card_text_hash(s2) == "e77b52e35e879839"
+    assert card_input_hash(s2, sf[1], t1) == "ae997117cd7462c6"
+
+
+def test_v2_onnx_hash_invalidation_pruning_fallbacks_and_shared_cache(
+    sample_cache: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import scrylens.synergy_model as sm
+
+    sidx = CardSearchIndex(cache_dir=sample_cache, load_dense=False, quiet=True)
+    paths = CachePaths.from_dir(sample_cache)
+    dim = 16
+    warm_sha = _make_synthetic_synergy_npz(paths.synergy_model_npz, sidx.cards, dim=dim, use_mlp=True)
+    monkeypatch.setattr(sm, "SYNERGY_RELEASE_SHA256", warm_sha)
+
+    with np.load(paths.synergy_model_npz, allow_pickle=False) as z:
+        warm_oids = {str(x) for x in z["warm_oracle_ids"]}
+    cold_cards = [
+        (i, c)
+        for i, c in enumerate(sidx.cards)
+        if "land" not in (c.get("type_line") or "").split(" // ")[0].lower()
+        and str(c.get("oracle_id") or c["name"]) not in warm_oids
+    ]
+    assert len(cold_cards) >= 2
+    cold0_idx, cold0_card = cold_cards[0]
+    cold0_oid = str(cold0_card.get("oracle_id") or cold0_card["name"])
+
+    # Sidecar with an intentionally STALE input_hash for cold0 -> must trigger ONNX re-encoding!
+    target_vec = np.zeros(dim, dtype=np.float32)
+    target_vec[4] = 0.62
+    sc_scale = np.array([0.62 / 127.0], dtype=np.float32)
+    sc_q = np.clip(np.rint(target_vec[None, :] / sc_scale[:, None]), -127, 127).astype(np.int8)
+    sidecar_meta = {
+        "format": "scrylens-cold-sidecar-v2",
+        "warm_sha256": warm_sha,
+        "model_id": "bge-large-en-v1.5-ens3",
+        "serializer_version": 2,
+        "dim": dim,
+        "n_cold_cards": 1,
+    }
+    np.savez_compressed(
+        paths.synergy_cold_sidecar_npz,
+        meta_json=np.frombuffer(json.dumps(sidecar_meta).encode("utf-8"), dtype=np.uint8),
+        oracle_ids=np.asarray([cold0_oid], dtype="U36"),
+        input_hashes=np.asarray(["deadbeefcafebabe"], dtype="U16"),
+        vec_i8=sc_q,
+        vec_scale=sc_scale,
+    )
+
+    onnx_dir = paths.synergy_cold_onnx_dir
+    (onnx_dir / "tokenizer").mkdir(parents=True, exist_ok=True)
+    (onnx_dir / "encoder_int8.onnx").write_bytes(b"mock-onnx")
+    (onnx_dir / "tokenizer" / "tokenizer.json").write_text("{}", encoding="utf-8")
+    rev = "abc123def456"
+    (onnx_dir / ".bundle_sha256").write_text(rev + "0" * 52, encoding="utf-8")
+
+    h_dim = 8
+    rng = np.random.default_rng(19)
+
+    def _write_head(sver: int = 2) -> None:
+        head_meta = {
+            "format": "scrylens-cold-encoder-v2",
+            "warm_sha256": warm_sha,
+            "base_model": "mock-bge",
+            "serializer_version": sver,
+            "max_len": 128,
+            "dim": dim,
+            "cold_rho_base": 0.62,
+            "old_low_rho": 0.41,
+            "frozen_tags": ["draw-matters", "burn", "ramp"],
+            "glossary": {},
+        }
+        np.savez_compressed(
+            onnx_dir / "fusion_head.npz",
+            meta_json=np.frombuffer(json.dumps(head_meta).encode("utf-8"), dtype=np.uint8),
+            tag_idf=np.ones(3, dtype=np.float32),
+            struct_mlp__0__weight=rng.normal(scale=0.1, size=(128, 48)).astype(np.float32),
+            struct_mlp__0__bias=np.zeros(128, dtype=np.float32),
+            struct_mlp__2__weight=rng.normal(scale=0.1, size=(96, 128)).astype(np.float32),
+            struct_mlp__2__bias=np.zeros(96, dtype=np.float32),
+            base_lin__weight=rng.normal(scale=0.1, size=(dim, h_dim + 96)).astype(np.float32),
+            base_lin__bias=np.zeros(dim, dtype=np.float32),
+            base_mlp__0__weight=rng.normal(scale=0.1, size=(256, h_dim + 96)).astype(np.float32),
+            base_mlp__0__bias=np.zeros(256, dtype=np.float32),
+            base_mlp__3__weight=np.zeros((dim, 256), dtype=np.float32),
+            base_mlp__3__bias=np.zeros(dim, dtype=np.float32),
+            tag_lin__weight=np.zeros((dim, 3), dtype=np.float32),
+            tag_lin__bias=np.zeros(dim, dtype=np.float32),
+            tag_mlp__0__weight=rng.normal(scale=0.1, size=(192, 3)).astype(np.float32),
+            tag_mlp__0__bias=np.zeros(192, dtype=np.float32),
+            tag_mlp__3__weight=rng.normal(scale=0.1, size=(96, 192)).astype(np.float32),
+            tag_mlp__3__bias=np.zeros(96, dtype=np.float32),
+            tag_gate__weight=np.zeros((dim, h_dim + 96 + 96), dtype=np.float32),
+            tag_gate__bias=np.zeros(dim, dtype=np.float32),
+            tag_proj__weight=np.zeros((dim, 96), dtype=np.float32),
+            tag_proj__bias=np.zeros(dim, dtype=np.float32),
+        )
+
+    _write_head(2)
+
+    class _FakeEnc:
+        def __init__(self, n: int):
+            self.ids = [1] * n
+            self.attention_mask = [1] * n
+
+    class _FakeTok:
+        def encode_batch(self, txts):
+            return [_FakeEnc(4) for _ in txts]
+
+    class _GoodSess:
+        def run(self, _out_names, feed):
+            return [np.ones((feed["input_ids"].shape[0], h_dim), dtype=np.float32) * 0.4]
+
+    # 1. Stale sidecar hash triggers ONNX re-encoding AND prunes old h_text cache entries to <= 500 + active!
+    enc_cache = tmp_path / "prune_cache.npz"
+    old_keys = [f"stale-{i}:0000000000000000:{rev}:v2" for i in range(600)] + ["other-rev:0000:oldrev:v2"]
+    np.savez_compressed(
+        enc_cache,
+        keys=np.asarray(old_keys, dtype=str),
+        h_text_f16=np.zeros((len(old_keys), h_dim), dtype=np.float16),
+    )
+    mat_re, sum_re = align_synergy_matrix(
+        sidx.cards,
+        None,
+        npz_path=paths.synergy_model_npz,
+        sidecar_path=paths.synergy_cold_sidecar_npz,
+        onnx_dir=onnx_dir,
+        encoder_cache_path=enc_cache,
+        ort_session=_GoodSess(),
+        fast_tokenizer=_FakeTok(),
+    )
+    assert sum_re["n_cold_sidecar"] == 0
+    assert sum_re["n_cold_onnx"] == len(cold_cards)
+    assert sum_re["onnx_failed"] is False
+    assert not np.allclose(mat_re[cold0_idx], target_vec, atol=0.01)
+    with np.load(enc_cache, allow_pickle=False) as cz:
+        assert len(cz["keys"]) == 500 + len(cold_cards)
+        assert "other-rev:0000:oldrev:v2" not in set(str(k) for k in cz["keys"])
+
+    # 2. Failed h_text cache write warns only and preserves finished ONNX encodings!
+    def _boom_save(*_a, **_kw):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sm, "_atomic_save_npz", _boom_save)
+        _, sum_disk = align_synergy_matrix(
+            sidx.cards,
+            None,
+            npz_path=paths.synergy_model_npz,
+            sidecar_path=paths.synergy_cold_sidecar_npz,
+            onnx_dir=onnx_dir,
+            encoder_cache_path=tmp_path / "unwritable.npz",
+            ort_session=_GoodSess(),
+            fast_tokenizer=_FakeTok(),
+        )
+    assert sum_disk["onnx_failed"] is False
+    assert sum_disk["n_cold_onnx"] == len(cold_cards)
+
+    # 3. Non-finite ONNX output & ONNX exception gracefully fall back and set onnx_failed=True!
+    class _NanSess:
+        def run(self, _out_names, feed):
+            arr = np.ones((feed["input_ids"].shape[0], h_dim), dtype=np.float32)
+            arr[0, 0] = np.nan
+            return [arr]
+
+    nan_cache = tmp_path / "nan_cache.npz"
+    mat_nan, sum_nan = align_synergy_matrix(
+        sidx.cards,
+        None,
+        npz_path=paths.synergy_model_npz,
+        sidecar_path=paths.synergy_cold_sidecar_npz,
+        onnx_dir=onnx_dir,
+        encoder_cache_path=nan_cache,
+        ort_session=_NanSess(),
+        fast_tokenizer=_FakeTok(),
+    )
+    assert sum_nan["onnx_failed"] is True
+    assert sum_nan["n_cold_sidecar_unverified"] == 1
+    assert sum_nan["n_cold_resmlp"] == len(cold_cards) - 1
+    assert np.all(np.isfinite(mat_nan))
+    assert not nan_cache.exists()
+
+    class _ErrSess:
+        def run(self, _out_names, _feed):
+            raise RuntimeError("ort exploded")
+
+    _, sum_err = align_synergy_matrix(
+        sidx.cards,
+        None,
+        npz_path=paths.synergy_model_npz,
+        sidecar_path=paths.synergy_cold_sidecar_npz,
+        onnx_dir=onnx_dir,
+        ort_session=_ErrSess(),
+        fast_tokenizer=_FakeTok(),
+    )
+    assert sum_err["onnx_failed"] is True
+    assert sum_err["n_cold_sidecar_unverified"] == 1
+
+    # 4. Corrupt fusion_head.npz and mismatched serializer_version fall back cleanly instead of crashing!
+    _write_head(999)
+    _, sum_sver = align_synergy_matrix(
+        sidx.cards,
+        None,
+        npz_path=paths.synergy_model_npz,
+        sidecar_path=paths.synergy_cold_sidecar_npz,
+        onnx_dir=onnx_dir,
+        ort_session=_GoodSess(),
+        fast_tokenizer=_FakeTok(),
+    )
+    assert sum_sver["onnx_failed"] is True
+    assert sum_sver["n_cold_sidecar_unverified"] == 1
+
+    (onnx_dir / "fusion_head.npz").write_bytes(b"not-a-zip")
+    _, sum_corrupt = align_synergy_matrix(
+        sidx.cards,
+        None,
+        npz_path=paths.synergy_model_npz,
+        sidecar_path=paths.synergy_cold_sidecar_npz,
+        onnx_dir=onnx_dir,
+        ort_session=_GoodSess(),
+        fast_tokenizer=_FakeTok(),
+    )
+    assert sum_corrupt["onnx_failed"] is True
+    assert sum_corrupt["n_cold_sidecar_unverified"] == 1
+
+    # 5. build_synergy_cache retries after onnx_failed=True, and base env does NOT overwrite ONNX-built cache!
+    monkeypatch.setattr(sm, "has_cold_onnx_runtime", lambda: True)
+    r_fail = build_synergy_cache(cache_dir=sample_cache, force=True)
+    assert r_fail["rebuilt"] is True
+    assert r_fail["onnx_failed"] is True
+    # Because onnx_failed=True and ONNX runtime is present, second call retries (rebuilt=True)!
+    r_retry = build_synergy_cache(cache_dir=sample_cache)
+    assert r_retry["rebuilt"] is True
+
+    # Simulate a healthy ONNX-built meta on disk; a base environment without [cold] must reuse it!
+    meta_disk = json.loads(paths.synergy_meta_cache.read_text(encoding="utf-8"))
+    meta_disk["onnx_failed"] = False
+    meta_disk["onnx_sig"] = "123:456:789:012"
+    paths.synergy_meta_cache.write_text(json.dumps(meta_disk), encoding="utf-8")
+    monkeypatch.setattr(sm, "has_cold_onnx_runtime", lambda: False)
+    r_base = build_synergy_cache(cache_dir=sample_cache)
+    assert r_base["rebuilt"] is False
+    sidx_base = CardSearchIndex(cache_dir=sample_cache, load_dense=True, quiet=True)
+    assert sidx_base.emb_synergy is not None
+    assert json.loads(paths.synergy_meta_cache.read_text(encoding="utf-8"))["onnx_sig"] == "123:456:789:012"
+
+
+def test_download_cold_onnx_encoder_rejects_tar_traversal_and_symlinks(tmp_path: Path):
+    def _make_tar(path: Path, members: list[tuple[tarfile.TarInfo, bytes | None]]) -> str:
+        with tarfile.open(path, "w:gz") as tf:
+            for ti, data in members:
+                if data is not None:
+                    tf.addfile(ti, io.BytesIO(data))
+                else:
+                    tf.addfile(ti)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # 1. Parent directory traversal
+    trav_tar = tmp_path / "traversal.tar.gz"
+    ti_trav = tarfile.TarInfo(name="../escape.txt")
+    ti_trav.size = 4
+    trav_sha = _make_tar(trav_tar, [(ti_trav, b"evil")])
+    with pytest.raises(ValueError, match="Path traversal blocked"):
+        download_cold_onnx_encoder(cache_dir=tmp_path / "c1", url=trav_tar.as_uri(), expected_sha256=trav_sha)
+    assert not (tmp_path / "escape.txt").exists()
+
+    # 2. Symlink member
+    sym_tar = tmp_path / "symlink.tar.gz"
+    ti_sym = tarfile.TarInfo(name="evil_link")
+    ti_sym.type = tarfile.SYMTYPE
+    ti_sym.linkname = "/etc/passwd"
+    sym_sha = _make_tar(sym_tar, [(ti_sym, None)])
+    with pytest.raises(ValueError, match="Unsafe tar member type"):
+        download_cold_onnx_encoder(cache_dir=tmp_path / "c2", url=sym_tar.as_uri(), expected_sha256=sym_sha)
+    assert not (tmp_path / "c2" / "cold-encoder-v2-onnx").exists()

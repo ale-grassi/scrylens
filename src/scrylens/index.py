@@ -595,16 +595,25 @@ class CardSearchIndex:
             else "none"
         )
         want_potion = self.emb_potion is not None
+        sidecar_sig = synergy_mod._sidecar_cache_sig(self.paths.synergy_cold_sidecar_npz)
+        onnx_sig = (
+            synergy_mod._onnx_dir_sig(self.paths.synergy_cold_onnx_dir)
+            if synergy_mod.has_cold_onnx_runtime()
+            else "none"
+        )
 
         def _try_load() -> bool:
             if not (self.paths.synergy_cache.exists() and self.paths.synergy_meta_cache.exists()):
                 return False
             try:
                 sm = json.loads(self.paths.synergy_meta_cache.read_text(encoding="utf-8"))
+                onnx_ok = (not synergy_mod.has_cold_onnx_runtime()) or (sm.get("onnx_sig") == onnx_sig)
                 if (
                     sm.get("card_keys_sha12") != card_keys_sha12
                     or int(sm.get("code_version", 0)) != synergy_mod.SYNERGY_CODE_VERSION
                     or sm.get("tags_sig") != tags_sig
+                    or sm.get("sidecar_sig") != sidecar_sig
+                    or not onnx_ok
                     or bool(sm.get("has_potion")) != want_potion
                 ):
                     return False

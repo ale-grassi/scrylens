@@ -38,8 +38,8 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install scrylens (with optional dense model support)
-        run: uv sync --extra dense
+      - name: Install scrylens (with optional dense & v2 cold-start ONNX support)
+        run: uv sync --extra dense --extra cold
 
       - name: Cache Hugging Face Potion-32M snapshot
         uses: actions/cache@v4
@@ -83,18 +83,32 @@ jobs:
       - name: Build aligned SVD-192 & Potion-32M embeddings (when stale or missing)
         run: uv run python -c "from scrylens.refresh import rebuild_embeddings; print(rebuild_embeddings())"
 
-      - name: Cache pinned Synergy-128 release artifact
+      - name: Cache pinned Synergy-128 v1 warm & v2 cold-start assets
         uses: actions/cache@v4
         with:
-          path: .scry_cache/synergy-v1.npz
-          key: scrylens-synergy-v1-3f8ee34236b8
+          path: |
+            .scry_cache/synergy-v1.npz
+            .scry_cache/cold-synergy-v2.npz
+            .scry_cache/cold-encoder-v2-onnx
+          key: scrylens-synergy-v2-3f8ee342-7049d5b7-17666f23
 
-      - name: Download & align Synergy-128 for current Scryfall catalog
+      - name: Restore cross-day v2 ONNX incremental encoder cache
+        uses: actions/cache@v4
+        with:
+          path: .scry_cache/cold_v2_encoder_cache.npz
+          key: scrylens-cold-v2-hcache-17666f23-${{ env.day }}-${{ github.run_id }}
+          restore-keys: scrylens-cold-v2-hcache-17666f23-
+
+      - name: Download & align Synergy-128 (v1 warm + v2 Transformer cold-start)
         run: |
           uv run python -c '
           from scrylens.synergy_model import download_synergy_model, build_synergy_cache
-          download_synergy_model()
-          print(build_synergy_cache())
+          download_synergy_model(with_sidecar=True, with_onnx=True)
+          info = build_synergy_cache()
+          print(info)
+          bad = {k: info.get(k) for k in ("n_cold_resmlp", "n_cold_sidecar_unverified") if info.get(k) != 0}
+          if bad or info.get("onnx_failed") or not info.get("n_cold_sidecar"):
+              raise SystemExit(f"Synergy-128 v2 cold-start degraded: {bad or info}")
           '
 
       - name: Setup Rust wasm32 target
@@ -130,6 +144,9 @@ jobs:
           missing = [k for k in ("synergy", "svd", "potion") if k not in models]
           if missing:
               sys.exit(f"Missing expected browser models in manifest.json: {missing}")
+          syn_gz = int(models["synergy"].get("gzip_bytes") or 0)
+          if syn_gz <= 0 or syn_gz > 3_150_000:
+              sys.exit(f"Synergy-128 browser payload out of budget: {syn_gz} bytes (max 3,150,000)")
           print("Verified models:", {k: v.get("gzip_bytes") or v.get("total_gzip_bytes") for k, v in models.items()})
           combos = m.get("combos")
           if combos and combos.get("n_variants", 0) >= 50000:

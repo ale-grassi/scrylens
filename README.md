@@ -24,8 +24,9 @@ Optional extras:
 ```bash
 pip install "scrylens[mcp]"     # Official MCP stdio server (`scrylens mcp`)
 pip install "scrylens[dense]"   # Adds minishlab/potion-retrieval-32M (~32M params, CPU)
+pip install "scrylens[cold]"    # Adds local ONNX INT8 cold encoder (~362 MB download on `--with-synergy`) for newly spoiled cards
 pip install "scrylens[bge]"     # Adds Stage-2 BAAI/bge-small-en-v1.5 reranking via fastembed
-pip install "scrylens[all]"     # MCP + all optional dense neural backends
+pip install "scrylens[all]"     # MCP + all optional neural & cold-start ONNX backends
 ```
 
 Requires Python 3.11+.

@@ -439,11 +439,24 @@ def refresh_all(
         manifest_dirty = True
 
     if with_synergy or paths.synergy_model_npz.exists():
-        from .synergy_model import build_synergy_cache, download_synergy_model
+        from .synergy_model import (
+            build_synergy_cache,
+            download_cold_onnx_encoder,
+            download_synergy_model,
+            has_cold_onnx_runtime,
+        )
 
         try:
             if with_synergy:
                 download_synergy_model(cache_dir=paths.root)
+                if has_cold_onnx_runtime():
+                    try:
+                        download_cold_onnx_encoder(cache_dir=paths.root)
+                    except Exception as exc:
+                        print(
+                            f"[warn] Cold ONNX encoder unavailable ({exc}); using v2 sidecar/ResMLP.",
+                            file=sys.stderr,
+                        )
             if paths.synergy_model_npz.exists():
                 syn_info = build_synergy_cache(
                     cache_dir=paths.root,
