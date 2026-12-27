@@ -576,8 +576,24 @@ def test_slpk_pack_builder_and_bundle(sample_cache: Path, tmp_path: Path):
     assert (out_dir / manifest["pack_file"]).exists()
     assert (out_dir / "manifest.json").exists()
     assert (out_dir / "index.html").exists()
+    assert (out_dir / "style.css").exists()
+    assert (out_dir / "ui_helpers.js").exists()
     assert (out_dir / "worker.js").exists()
     assert (out_dir / "app.js").exists()
+    assert (out_dir / "sample-deck.txt").exists()
+    # Cache-busting query strings stamped across index.html and app.js (no stale ES modules or worker)
+    html = (out_dir / "index.html").read_text(encoding="utf-8")
+    assert "./style.css?v=" in html
+    assert "./app.js?v=" in html
+    assert 'style="' not in html  # strict CSP compliance: zero inline style attributes
+    app_js = (out_dir / "app.js").read_text(encoding="utf-8")
+    assert "./ui_helpers.js?v=" in app_js
+    assert "./worker.js?v=" in app_js
+
+    # Bundled sample deck must parse cleanly to exactly 100 cards
+    sample_d = resolve_deck(repo_root / "web" / "sample-deck.txt")
+    assert len(sample_d.commanders) == 2
+    assert len(sample_d.all_card_names) == 100
 
 
 def test_python_to_rust_wasm_golden_parity(sample_cache: Path, sample_deck: Path, tmp_path: Path):

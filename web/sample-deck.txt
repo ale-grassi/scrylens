@@ -1,0 +1,91 @@
+Commander
+1 Tymna the Weaver
+1 Sakashima of a Thousand Faces
+
+Deck
+1 Sol Ring
+1 Arcane Signet
+1 Fellwar Stone
+1 Talisman of Dominance
+1 Talisman of Progress
+1 Talisman of Hierarchy
+1 Swords to Plowshares
+1 Path to Exile
+1 Anguished Unmaking
+1 Sink into Stupor
+1 Witch Enchanter
+1 Counterspell
+1 Swan Song
+1 Dovin's Veto
+1 Toxic Deluge
+1 Supreme Verdict
+1 Teferi's Protection
+1 Clever Concealment
+1 Smuggler's Share
+1 Mystic Remora
+1 Esper Sentinel
+1 Rhystic Study
+1 Dark Confidant
+1 Black Market Connections
+1 Phyrexian Arena
+1 Loran of the Third Path
+1 Faerie Mastermind
+1 Pollywog Prodigy
+1 Ledger Shredder
+1 Talion, the Kindly Lord
+1 Sheoldred, the Apocalypse
+1 Gixian Puppeteer
+1 Ominous Seas
+1 Queza, Augur of Agonies
+1 Psychosis Crawler
+1 Minn, Wily Illusionist
+1 Homunculus Horde
+1 Alandra, Sky Dreamer
+1 Kambal, Profiteering Mayor
+1 Lotho, Corrupt Shirriff
+1 Breena, the Demagogue
+1 Mangara, the Diplomat
+1 Notion Thief
+1 Narset, Parter of Veils
+1 Teferi, Master of Time
+1 Jace, the Mind Sculptor
+1 Windfall
+1 Brainstorm
+1 Ponder
+1 Frantic Search
+1 Chart a Course
+1 Night's Whisper
+1 Read the Bones
+1 Painful Truths
+1 Lightning Greaves
+1 Swiftfoot Boots
+1 Ghostly Prison
+1 Propaganda
+1 Command Tower
+1 Exotic Orchard
+1 Raffine's Tower
+1 Watery Grave
+1 Hallowed Fountain
+1 Godless Shrine
+1 Morphic Pool
+1 Sea of Clouds
+1 Vault of Champions
+1 Polluted Delta
+1 Flooded Strand
+1 Marsh Flats
+1 Shipwreck Marsh
+1 Deserted Beach
+1 Shattered Sanctum
+1 Drowned Catacomb
+1 Glacial Fortress
+1 Isolated Chapel
+1 Sunken Hollow
+1 Prairie Stream
+1 Arcane Sanctum
+1 Reliquary Tower
+1 Otawara, Soaring City
+1 Takenuma, Abandoned Mire
+1 Bojuka Bog
+5 Plains
+6 Island
+4 Swamp
