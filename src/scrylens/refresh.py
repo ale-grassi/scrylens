@@ -349,6 +349,8 @@ def refresh_all(
     cache_dir: Path | str | None = None,
     skip_embeddings: bool = False,
     force_embeddings: bool = False,
+    with_combos: bool = False,
+    with_chronology: bool = False,
 ) -> dict[str, Any]:
     """Download Scryfall `oracle_cards`, `oracle_tags`, live `is:gamechanger`, and build local indices."""
     paths = CachePaths.from_dir(cache_dir)
@@ -397,6 +399,7 @@ def refresh_all(
 
         CardSearchIndex(cache_dir=paths.root, load_dense=False, quiet=True)
 
+    # Write core Scryfall manifest FIRST so optional downstream downloads never leave stale manifest metadata
     manifest = {
         "refreshed_at": datetime.datetime.now(datetime.UTC).isoformat(),
         "oracle_cards_updated_at": by_type["oracle_cards"].get("updated_at"),
@@ -407,6 +410,8 @@ def refresh_all(
         "oracle_cards_sha256": oracle_sha,
         "oracle_tags_sha256": tags_sha,
         "live_gc_synced": True,
+        "spellbook_combos_synced": False,
+        "first_printings_synced": False,
         "game_changers_count": len(new_gcs),
         "game_changers": new_gcs,
         "gc_live_patch_vs_bulk": gc_patch,
@@ -415,4 +420,22 @@ def refresh_all(
         "embeddings": emb_info,
     }
     _atomic_write_json(paths.manifest_json, manifest)
+
+    manifest_dirty = False
+    if with_combos:
+        from .combos import download_spellbook_variants
+
+        download_spellbook_variants(cache_dir=paths.root, force=True)
+        manifest["spellbook_combos_synced"] = True
+        manifest_dirty = True
+
+    if with_chronology:
+        from .chronology import build_first_printings_table
+
+        build_first_printings_table(cache_dir=paths.root, force=True)
+        manifest["first_printings_synced"] = True
+        manifest_dirty = True
+
+    if manifest_dirty:
+        _atomic_write_json(paths.manifest_json, manifest)
     return manifest

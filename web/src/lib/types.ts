@@ -33,6 +33,17 @@ export interface SiteModelsManifest {
   potion?: PotionModelManifest;
 }
 
+export interface CombosManifest {
+  file: string;
+  raw_bytes: number;
+  gzip_bytes: number;
+  sha256_12: string;
+  n_variants: number;
+  n_two_card_exact: number;
+  snapshot_date: string;
+  card_keys_sha12: string;
+}
+
 export interface PackMeta {
   format: string;
   version: number;
@@ -53,6 +64,7 @@ export interface SiteManifest extends PackMeta {
   wasm_file: string;
   wasm_bytes: number;
   models?: SiteModelsManifest;
+  combos?: CombosManifest;
 }
 
 export interface EdhrecRow {
@@ -95,6 +107,7 @@ export interface CardHit {
   edhrec_lift?: number | null;
   edhrec_num_decks?: number | null;
   edhrec_pages?: string[] | null;
+  two_card_combo_with?: string[] | null;
 }
 
 export interface SearchResponse {
@@ -156,6 +169,33 @@ export interface GapReport {
   gaps: GapFinding[];
 }
 
+export interface ComboHit {
+  id: string;
+  url: string;
+  cards: string[];
+  n_cards: number;
+  result: string;
+  bracket_tag: string;
+  popularity: number;
+  has_template: boolean;
+  has_notable_prereq: boolean;
+  state: "present" | "conditional" | "one_card_away";
+  missing_card?: string | null;
+}
+
+export interface DeckCombosReport {
+  snapshot_date: string;
+  n_variants_indexed: number;
+  present_count: number;
+  two_card_present_count: number;
+  conditional_count: number;
+  one_card_away_count: number;
+  two_card_completer_count: number;
+  present: ComboHit[];
+  conditional: ComboHit[];
+  one_card_away: ComboHit[];
+}
+
 export interface CommittedDeck {
   text: string;
   report: GapReport;
@@ -183,6 +223,7 @@ export interface SearchState {
   sort: string;
   noGc: boolean;
   noLands: boolean;
+  no2c: boolean;
   newOnly: boolean;
   noPop: boolean;
   useDeck: boolean;

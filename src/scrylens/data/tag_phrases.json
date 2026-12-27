@@ -1,0 +1,385 @@
+{
+  "tax-attack": [
+    "opponents pay mana to attack",
+    "attacking costs extra mana",
+    "tax enemy attackers in combat",
+    "deter attacks with mana tax"
+  ],
+  "pillowfort": [
+    "defensive barrier discourage attacks",
+    "protect yourself from combat swings",
+    "fortress enchantments prevent attacking",
+    "make combat costly against you"
+  ],
+  "force-attacker": [
+    "compel enemy creatures to attack",
+    "goad creatures into fighting other players",
+    "creatures must attack each combat if able",
+    "redirect combat toward other opponents"
+  ],
+  "fog": [
+    "prevent all combat damage this turn",
+    "negate lethal attack damage",
+    "combat damage prevention instant",
+    "no damage dealt in combat"
+  ],
+  "protects-all": [
+    "protect entire board from removal",
+    "mass indestructible hexproof or phasing",
+    "shield all permanents from board wipes",
+    "teamwide survival against destroy effects"
+  ],
+  "protects-creature": [
+    "shield single creature from targeted removal",
+    "grant hexproof shroud or indestructible to commander",
+    "defend key creature against spot removal",
+    "save creature from destroy or exile"
+  ],
+  "phasing": [
+    "permanents phase out until next turn",
+    "temporary board protection via phasing",
+    "phase creatures out to dodge sweepers"
+  ],
+  "wheel-symmetrical": [
+    "each player discards hand and draws seven",
+    "symmetrical hand reset for all players",
+    "force everyone to pitch hand and refill"
+  ],
+  "wheel-one-sided": [
+    "discard own hand and draw fresh cards",
+    "personal hand refill wheel effect"
+  ],
+  "cantrip": [
+    "cheap one mana spell replacing itself",
+    "low cost card selection plus draw",
+    "filter top library and draw a card"
+  ],
+  "soothsaying": [
+    "inspect and reorder top cards of library",
+    "topdeck manipulation scry or rearrange",
+    "dig top of library for cards"
+  ],
+  "loot": [
+    "draw cards then discard cards",
+    "hand filtering draw before discard",
+    "cycle cards out of hand"
+  ],
+  "rummage": [
+    "discard cards then draw fresh cards",
+    "pitch card from hand to draw",
+    "red hand filtering discard before draw"
+  ],
+  "curiosity-like": [
+    "draw cards on combat damage to player",
+    "card advantage whenever creatures connect",
+    "saboteur combat hit card draw"
+  ],
+  "group-hug": [
+    "symmetrical extra card draw for table",
+    "every player draws additional cards",
+    "shared mana and resources for everyone"
+  ],
+  "draw-hate": [
+    "punish extra card draw by opponents",
+    "limit opponents to one card drawn per turn",
+    "tax or hurt enemies drawing cards"
+  ],
+  "hate-full-hand": [
+    "damage opponents with large hands",
+    "punish players holding many cards",
+    "hand size punishment burn"
+  ],
+  "hand-size-increase": [
+    "no maximum hand size",
+    "hold unlimited cards without discarding",
+    "remove seven card hand limit"
+  ],
+  "mana-rock": [
+    "artifact tapping for mana ramp",
+    "noncreature mana stone producing colored mana",
+    "cheap mana artifact acceleration"
+  ],
+  "mana-dork": [
+    "low mana creature tapping for mana",
+    "mana producing elf or bird creature",
+    "cheap ramp creature adding green mana"
+  ],
+  "mana-increaser": [
+    "lands produce extra or double mana",
+    "multiply mana tapped from lands",
+    "mana doubler enchantment or creature"
+  ],
+  "ritual": [
+    "one shot burst of temporary mana",
+    "fast mana spell for explosive turn",
+    "instant sorcery mana acceleration"
+  ],
+  "extra-land": [
+    "play additional lands each turn",
+    "multiple land drops per turn",
+    "extra land exploration ramp"
+  ],
+  "extra-untap": [
+    "untap lands during opponents turns",
+    "untap all permanents every untap step",
+    "mass untap engine each turn"
+  ],
+  "cost-reducer": [
+    "spells cost less mana to cast",
+    "mana cost discount for spells",
+    "make casting spells cheaper"
+  ],
+  "sweeper": [
+    "destroy all creatures mass removal",
+    "board reset clearing creatures",
+    "mass destruction wrath effect"
+  ],
+  "sweeper-one-sided": [
+    "asymmetric wipe destroying only opponent creatures",
+    "one sided board clear sparing your permanents",
+    "destroy enemy board keep own creatures"
+  ],
+  "sweeper-graveyard": [
+    "exile all cards from all graveyards",
+    "clear every graveyard completely",
+    "mass graveyard exile hate"
+  ],
+  "removal-bounce": [
+    "return permanents or creatures to owners hands",
+    "mass bounce clearing board back to hand",
+    "unsummon enemy permanents to hand"
+  ],
+  "removal-exile": [
+    "exile creature permanently bypassing indestructible",
+    "cheap exile spot removal",
+    "remove indestructible threat from game"
+  ],
+  "removal-artifact": [
+    "destroy all artifacts or target artifact",
+    "shatter enemy artifacts mass artifact wipe",
+    "artifact removal spell"
+  ],
+  "removal-enchantment": [
+    "destroy enchantments disenchant removal",
+    "clear enemy enchantments"
+  ],
+  "humble": [
+    "creature loses all abilities becomes powerless",
+    "shut off commander text turn into vanilla",
+    "neutralize creature aura stripping abilities"
+  ],
+  "counterspell-free": [
+    "zero mana counterspell without paying mana",
+    "free stack interaction pitching card",
+    "counter spell with alternative free cost"
+  ],
+  "change-target": [
+    "redirect spell or ability to new target",
+    "deflect targeted removal or counterspell",
+    "swerve change targets on the stack"
+  ],
+  "silence": [
+    "opponents cannot cast spells during your turn",
+    "prevent interaction on combo turn",
+    "lock out enemy instants during your turn"
+  ],
+  "flicker": [
+    "exile creature and return to battlefield",
+    "reuse enters triggers via blink",
+    "repeatable exile and return flicker"
+  ],
+  "reanimate": [
+    "return creature from graveyard directly to battlefield",
+    "put dead creature straight into play",
+    "graveyard recursion onto battlefield"
+  ],
+  "mass-reanimation": [
+    "return all creatures from graveyards to battlefield",
+    "mass resurrect entire graveyard into play",
+    "reanimate every dead creature at once"
+  ],
+  "regrowth-permanent": [
+    "return permanent card from graveyard to hand",
+    "recover dead permanent back to hand",
+    "graveyard to hand permanent recursion"
+  ],
+  "regrowth-any": [
+    "return any card from graveyard to hand",
+    "unconditional graveyard to hand recursion"
+  ],
+  "regrowth-instant": [
+    "return instant or sorcery from graveyard to hand",
+    "spell recursion from graveyard"
+  ],
+  "crucible-of-worlds": [
+    "play lands from your graveyard",
+    "replay dead lands out of discard pile",
+    "graveyard land recursion engine"
+  ],
+  "mill-self": [
+    "put cards from own library into graveyard",
+    "fill own graveyard quickly self mill",
+    "stock graveyard from top of library"
+  ],
+  "free-sacrifice-outlet": [
+    "repeatable sacrifice creature at instant speed",
+    "zero mana sacrifice outlet for value",
+    "free sac outlet engine"
+  ],
+  "blood-artist-ability": [
+    "drain opponents when creatures die",
+    "aristocrats death trigger life loss",
+    "ping every opponent on creature death"
+  ],
+  "soul-warden-ability": [
+    "gain life when creatures enter battlefield",
+    "creature etb lifegain trigger",
+    "soul sister lifegain engine"
+  ],
+  "lifegain-to-damage": [
+    "opponents lose life when you gain life",
+    "convert lifegain into drain or damage"
+  ],
+  "hate-tutor": [
+    "prevent opponents from searching libraries",
+    "punish enemy tutoring and fetchlands",
+    "anti search stax effect"
+  ],
+  "hate-etb": [
+    "prevent creature enters abilities from triggering",
+    "shut off etb triggers globally",
+    "creatures entering do not trigger abilities"
+  ],
+  "hate-lifegain": [
+    "prevent players from gaining life",
+    "stop lifegain or turn it into life loss",
+    "anti lifegain punishment"
+  ],
+  "hate-activation": [
+    "activated abilities of artifacts cannot be activated",
+    "shut off artifact and permanent activations",
+    "null rod stax turning off activated abilities"
+  ],
+  "hate-artifact": [
+    "shut down or punish enemy artifacts",
+    "anti artifact stax disruption"
+  ],
+  "rule-of-law": [
+    "each player may cast only one spell per turn",
+    "restrict storm and multi spell turns",
+    "limit everyone to single spell each turn"
+  ],
+  "hate-free-spell": [
+    "prevent casting spells without paying mana",
+    "counter free cascade or zero mana spells",
+    "hate on free spells"
+  ],
+  "hate-nonbasic-land": [
+    "punish or shut off nonbasic lands",
+    "hurt players using nonbasic lands",
+    "turn nonbasic lands into basics"
+  ],
+  "trigger-doubler": [
+    "triggered abilities happen an additional time",
+    "double enters battlefield or attack triggers",
+    "panharmonicon trigger multiplier"
+  ],
+  "token-doubler": [
+    "create twice as many tokens",
+    "double creature or treasure tokens generated",
+    "token multiplier replacement effect"
+  ],
+  "counter-doubler": [
+    "place twice as many +1/+1 counters",
+    "double counters put on permanents",
+    "add extra counters multiplier"
+  ],
+  "extra-combat-phase": [
+    "take an additional combat phase this turn",
+    "extra attack step untapping creatures",
+    "multiple battle phases in one turn"
+  ],
+  "extra-turn": [
+    "take an extra turn after this one",
+    "additional turn time walk spell"
+  ],
+  "gives-flash": [
+    "cast spells at instant speed as though they had flash",
+    "play sorceries and creatures on opponent turns",
+    "grant flash to spells"
+  ],
+  "gives-haste": [
+    "creatures attack the turn they enter",
+    "grant haste to your creatures",
+    "attack immediately upon entering play"
+  ],
+  "gives-unblockable": [
+    "creatures cannot be blocked",
+    "make creature unblockable past defenders"
+  ],
+  "gives-evasion": [
+    "grant flying or evasion over blockers",
+    "help creatures get past enemy blockers"
+  ],
+  "clone": [
+    "enter as a copy of target creature",
+    "duplicate best creature on battlefield",
+    "shapeshifter creature clone"
+  ],
+  "copy-spell": [
+    "copy instant or sorcery spell on stack",
+    "duplicate spells you cast fork"
+  ],
+  "theft": [
+    "gain control of opponent creatures permanently",
+    "steal enemy permanents mind control"
+  ],
+  "nightveil-theft": [
+    "exile cards from opponent library and cast them",
+    "steal and play spells from enemy decks"
+  ],
+  "theft-cast": [
+    "cast spells owned by opponents",
+    "play stolen spells from exile or graveyard"
+  ],
+  "tutor-artifact-equipment": [
+    "search library for equipment card",
+    "find specific equipment from deck"
+  ],
+  "tutor-artifact": [
+    "search library for artifact card",
+    "tutor artifact into hand or battlefield"
+  ],
+  "tutor-enchantment": [
+    "search library for enchantment card",
+    "tutor enchantment from deck"
+  ],
+  "tutor-land-to-battlefield": [
+    "search library for land onto battlefield",
+    "ramp lands straight into play"
+  ],
+  "repeatable-treasures": [
+    "create treasure tokens repeatedly",
+    "treasure generation ramp engine"
+  ],
+  "landfall": [
+    "trigger rewards whenever land enters battlefield",
+    "landfall value engine tokens or draw"
+  ],
+  "gives-castable-from-graveyard": [
+    "cast spells directly from graveyard",
+    "play cards out of graveyard"
+  ],
+  "burn-player-each": [
+    "deal damage to each opponent",
+    "burn every opponent simultaneously"
+  ],
+  "free-cast-another": [
+    "cast spells without paying mana costs",
+    "cheat spells into play for free"
+  ],
+  "platinum-angel-effect": [
+    "prevent losing the game at zero life",
+    "life total cannot change"
+  ]
+}

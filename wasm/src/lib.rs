@@ -1,5 +1,6 @@
 //! `scrylens_wasm` — Compact Rust -> WASM search & deck analysis engine (`extern "C"` linear-memory bridge).
 
+pub mod combos;
 pub mod dense;
 pub mod gaps;
 pub mod index;
@@ -8,6 +9,7 @@ pub mod pack;
 pub mod query;
 pub mod text;
 
+use combos::ComboIndex;
 use dense::{DenseModels, QuantizedMatrix};
 use index::SearchIndex;
 use pack::Pack;
@@ -20,6 +22,7 @@ struct EngineState {
     pack: Option<Pack>,
     index: Option<SearchIndex>,
     dense: DenseModels,
+    combos: Option<ComboIndex>,
     js_mask: Option<Vec<u8>>,
     out_buf: Vec<u8>,
 }
@@ -30,6 +33,7 @@ impl EngineState {
             pack: None,
             index: None,
             dense: DenseModels::new(),
+            combos: None,
             js_mask: None,
             out_buf: Vec::new(),
         }
@@ -129,6 +133,7 @@ pub extern "C" fn load_pack(ptr: *const u8, len: usize) -> i32 {
                 s.pack = Some(p);
                 s.index = None;
                 s.dense.clear();
+                s.combos = None;
                 s.js_mask = None;
                 s.set_ok(&meta)
             }
@@ -202,7 +207,7 @@ pub extern "C" fn find(ptr: *const u8, len: usize) -> i32 {
         let Some(ref p) = s.pack else {
             return s.set_err("Pack not loaded");
         };
-        let res = query::run_find(p, s.index.as_ref(), &req, s.js_mask.as_deref());
+        let res = query::run_find(p, s.index.as_ref(), s.combos.as_ref(), &req, s.js_mask.as_deref());
         match res {
             Ok(val) => s.set_ok(&val),
             Err(e) => s.set_err(&e),
@@ -330,6 +335,55 @@ pub extern "C" fn model_status() -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn load_combos_owned(ptr: *mut u8, len: usize) -> i32 {
+    let buf = take_owned_vec(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let (n_cards, key_hash) = match s.pack {
+            Some(ref p) => (p.n_cards, p.meta.card_keys_sha12.clone()),
+            None => return s.set_err("Pack not loaded"),
+        };
+        match ComboIndex::from_slcb_bytes(&buf, n_cards, &key_hash) {
+            Ok(cidx) => {
+                let info = json!({
+                    "loaded": true,
+                    "n_variants": cidx.n_variants,
+                    "snapshot_date": cidx.snapshot_date,
+                });
+                s.combos = Some(cidx);
+                s.set_ok(&info)
+            }
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct CheckCombosReq {
+    deck: String,
+    limit: Option<usize>,
+}
+
+#[no_mangle]
+pub extern "C" fn check_combos(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let req: CheckCombosReq = match serde_json::from_slice(bytes) {
+            Ok(r) => r,
+            Err(e) => return s.set_err(&format!("Invalid check_combos JSON: {e}")),
+        };
+        let (Some(ref p), Some(ref cidx)) = (&s.pack, &s.combos) else {
+            return s.set_err("Combo index not loaded");
+        };
+        match cidx.scan_deck_text(p, &req.deck, req.limit.unwrap_or(30)) {
+            Ok(rep) => s.set_ok(&rep),
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn discover(ptr: *const u8, len: usize) -> i32 {
     let bytes = read_input_slice(ptr, len);
     STATE.with(|st| {
@@ -341,7 +395,7 @@ pub extern "C" fn discover(ptr: *const u8, len: usize) -> i32 {
         let (Some(ref p), Some(ref idx)) = (&s.pack, &s.index) else {
             return s.set_err("Index not ready yet");
         };
-        let res = query::run_discover(p, idx, &s.dense, &req, s.js_mask.as_deref());
+        let res = query::run_discover(p, idx, &s.dense, s.combos.as_ref(), &req, s.js_mask.as_deref());
         match res {
             Ok(val) => s.set_ok(&val),
             Err(e) => s.set_err(&e),
@@ -631,7 +685,7 @@ mod tests {
             top: Some(3),
             ..Default::default()
         };
-        let disc = query::run_discover(&p, &sidx, &DenseModels::new(), &req, None).expect("discover ok");
+        let disc = query::run_discover(&p, &sidx, &DenseModels::new(), None, &req, None).expect("discover ok");
         assert_eq!(disc.top[0].name, "Gixian Puppeteer");
 
         let sim_req = QueryRequest {
@@ -706,13 +760,113 @@ mod tests {
             top: Some(3),
             ..Default::default()
         };
-        let disc_pot = query::run_discover(&p, &sidx, &dm, &pot_req, None).expect("discover with potion");
+        let disc_pot = query::run_discover(&p, &sidx, &dm, None, &pot_req, None).expect("discover with potion");
         assert_eq!(disc_pot.active_models, vec!["potion"]);
         assert_eq!(disc_pot.top[0].name, "Ominous Seas");
+
+        // Deck CI intersection guard: passing explicit `ci="WUBRG"` with an Orzhov (WB) commander
+        // must intersect to WB and NEVER leak Blue card ("Ominous Seas")!
+        let deck_ci_req = QueryRequest {
+            for_deck_text: Some("Commander\n1 Tymna the Weaver\n".into()),
+            ci: Some("WUBRG".into()),
+            top: Some(5),
+            ..Default::default()
+        };
+        let disc_deck = query::run_discover(&p, &sidx, &dm, None, &deck_ci_req, None).expect("discover deck ci ok");
+        assert!(
+            disc_deck.top.iter().all(|c| !c.color_identity.contains('U')),
+            "Off-color card leaked when explicit ci=WUBRG combined with WB commander: {:?}",
+            disc_deck.top.iter().map(|c| (&c.name, &c.color_identity)).collect::<Vec<_>>()
+        );
 
         let rep = gaps::analyze_gaps(&p, "Commander\n1 Tymna the Weaver\n\nDeck\n1 Black Lotus\n").expect("gaps ok");
         assert!(rep.missing_from_oracle.is_empty());
         assert!(rep.legality_issues.iter().any(|s| s.contains("not Commander-legal")));
+
+        // Build a synthetic SLCB v1 buffer for the 3-card test pack:
+        // Variant 0: 2-card exact combo [0: Tymna, 1: Gixian Puppeteer], bracket E (3), pop=500, res="Infinite lifeloss"
+        // Variant 1: 2-card template combo [0: Tymna, 2: Ominous Seas], tid0=42 (conditional)
+        // Variant 2: 2-card exact combo [0: Tymna, 2: Ominous Seas] (off-color U for Tymna WB!)
+        let mut slcb = Vec::new();
+        slcb.extend_from_slice(combos::SLCB_MAGIC);
+        slcb.extend_from_slice(&combos::SLCB_VERSION.to_le_bytes());
+        slcb.extend_from_slice(&3u32.to_le_bytes()); // n_variants
+        slcb.extend_from_slice(&3u32.to_le_bytes()); // n_cards
+        slcb.extend_from_slice(&1u32.to_le_bytes()); // n_results
+        slcb.extend_from_slice(&6u32.to_le_bytes()); // total_refs
+        let mut kh12 = [0u8; 12];
+        kh12.copy_from_slice(b"abc123def456");
+        slcb.extend_from_slice(&kh12);
+        slcb.extend_from_slice(b"20261227");
+        for cid in [100u32, 200u32, 300u32] {
+            slcb.extend_from_slice(&cid.to_le_bytes());
+        }
+        slcb.extend(write_str_col(&["Infinite lifeloss"]));
+        slcb.extend_from_slice(&[2u8, 2u8, 2u8]); // n_pieces
+        // flags: v0=(bracket 3<<4)=48, v1=(bracket 2<<4 | FLAG_HAS_TEMPLATE)=33, v2=(bracket 3<<4)=48
+        slcb.extend_from_slice(&[3u8 << 4, (2u8 << 4) | combos::FLAG_HAS_TEMPLATE, 3u8 << 4]);
+        slcb.extend_from_slice(&[0u8, 0u8, 0u8]); // cmdr_bits
+        for pop in [500u16, 100u16, 50u16] {
+            slcb.extend_from_slice(&pop.to_le_bytes());
+        }
+        for rid in [0u16, 0u16, 0u16] {
+            slcb.extend_from_slice(&rid.to_le_bytes());
+        }
+        for t0 in [0u16, 42u16, 0u16] {
+            slcb.extend_from_slice(&t0.to_le_bytes());
+        }
+        for t1 in [0u16, 0u16, 0u16] {
+            slcb.extend_from_slice(&t1.to_le_bytes());
+        }
+        for pc in [0u16, 1u16, 0u16, 2u16, 0u16, 2u16] {
+            slcb.extend_from_slice(&pc.to_le_bytes());
+        }
+
+        // Hash & card-count mismatch rejected
+        assert!(ComboIndex::from_slcb_bytes(&slcb, 3, "deadbeef0000").is_err());
+        assert!(ComboIndex::from_slcb_bytes(&slcb, 4, "abc123def456").is_err());
+        let cidx = ComboIndex::from_slcb_bytes(&slcb, 3, "abc123def456").expect("valid SLCB");
+
+        // Deck with ONLY Tymna (WB):
+        // - Variant 0 (Tymna + Gixian Puppeteer, B <= WB) -> one_card_away!
+        // - Variant 1 (template) -> ignored in one_card_away
+        // - Variant 2 (Tymna + Ominous Seas, U not in WB) -> filtered out of one_card_away!
+        let crep = cidx.scan_deck_text(&p, "Commander\n1 Tymna the Weaver\n", 10).expect("scan ok");
+        assert_eq!(crep.present_count, 0);
+        assert_eq!(crep.one_card_away_count, 1);
+        assert_eq!(crep.one_card_away[0].id, "100-200");
+        assert_eq!(crep.one_card_away[0].url, "https://commanderspellbook.com/combo/100-200/");
+        assert_eq!(crep.one_card_away[0].missing_card.as_deref(), Some("Gixian Puppeteer"));
+
+        // Deck with Tymna + Gixian Puppeteer -> present!
+        let crep2 = cidx
+            .scan_deck_text(&p, "Commander\n1 Tymna the Weaver\n\nDeck\n1 Gixian Puppeteer\n", 10)
+            .expect("scan2 ok");
+        assert_eq!(crep2.present_count, 1);
+        assert_eq!(crep2.two_card_present_count, 1);
+        assert_eq!(crep2.present[0].bracket_tag, "E");
+
+        // Discover & Find with exclude_two_card_combos=true excludes Gixian Puppeteer BEFORE top-K
+        let no2c_req = QueryRequest {
+            concept: Some("second card each turn opponent loses life".into()),
+            combo_deck_text: Some("Commander\n1 Tymna the Weaver\n".into()),
+            exclude_two_card_combos: Some(true),
+            top: Some(5),
+            ..Default::default()
+        };
+        let disc_no2c = query::run_discover(&p, &sidx, &dm, Some(&cidx), &no2c_req, None).expect("discover no2c");
+        assert!(disc_no2c.top.iter().all(|c| c.name != "Gixian Puppeteer"));
+
+        // With exclude_two_card_combos=false, Gixian Puppeteer is kept AND annotated with two_card_combo_with=["Tymna the Weaver"]
+        let badge_req = QueryRequest {
+            combo_deck_text: Some("Commander\n1 Tymna the Weaver\n".into()),
+            exclude_two_card_combos: Some(false),
+            top: Some(5),
+            ..Default::default()
+        };
+        let find_badge = query::run_find(&p, Some(&sidx), Some(&cidx), &badge_req, None).expect("find badge");
+        let gix = find_badge.top.iter().find(|c| c.name == "Gixian Puppeteer").expect("gix present");
+        assert_eq!(gix.two_card_combo_with.as_deref(), Some(&["Tymna the Weaver".to_string()][..]));
     }
 
     #[test]

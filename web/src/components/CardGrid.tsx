@@ -216,6 +216,15 @@ function GridCardTile({
               SLEEPER
             </Badge>
           )}
+          {card.two_card_combo_with && card.two_card_combo_with.length > 0 && (
+            <Badge
+              variant="outline"
+              title={`Completes a known 2-card Spellbook combo with: ${card.two_card_combo_with.join(", ")}`}
+              className="border-amber-500/50 bg-amber-500/15 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
+            >
+              2-card w/ {card.two_card_combo_with[0].split(",")[0].split(" // ")[0]}
+            </Badge>
+          )}
         </div>
 
         <div className="mt-auto hidden grid-cols-4 gap-1 pt-1.5 sm:grid">
@@ -314,6 +323,15 @@ function ListCardRow({
               className="border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
             >
               {edhBadge}
+            </Badge>
+          )}
+          {card.two_card_combo_with && card.two_card_combo_with.length > 0 && (
+            <Badge
+              variant="outline"
+              title={`Completes a known 2-card Spellbook combo with: ${card.two_card_combo_with.join(", ")}`}
+              className="border-amber-500/50 bg-amber-500/15 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
+            >
+              2-card w/ {card.two_card_combo_with[0].split(",")[0].split(" // ")[0]}
             </Badge>
           )}
         </div>

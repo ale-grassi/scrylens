@@ -132,3 +132,26 @@ def test_find_similar_cards(sample_cache: Path):
     assert "Gixian Puppeteer" not in names
     assert "Deep Sleeper Draw Burn" in names or "Popular 2025 Staple" in names
     assert "sim_breakdown" in res["top"][0]
+
+
+def test_for_deck_intersects_explicit_ci_preventing_illegal_cards(sample_cache: Path, sample_deck: Path):
+    """Explicit `--ci WUBRG` with `--for-deck` must intersect with commander CI (WUB), never leaking off-color cards."""
+    sidx = CardSearchIndex(cache_dir=sample_cache, load_dense=False, quiet=True)
+    res_wide = discover_mod.run_discovery(
+        sidx,
+        for_deck=sample_deck,
+        ci="WUBRG",
+        top_k=25,
+    )
+    for row in res_wide["top"]:
+        assert set(row["color_identity"]) <= {"W", "U", "B", "C"}, f"Illegal card leaked: {row['name']} ({row['color_identity']})"
+
+    # Narrowing explicit CI inside deck CI (e.g. UB inside Esper WUB) works cleanly
+    res_narrow = discover_mod.run_discovery(
+        sidx,
+        for_deck=sample_deck,
+        ci="UB",
+        top_k=25,
+    )
+    for row in res_narrow["top"]:
+        assert set(row["color_identity"]) <= {"U", "B", "C"}

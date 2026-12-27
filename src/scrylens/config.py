@@ -46,6 +46,14 @@ class CachePaths:
         return self.root / "manifest.json"
 
     @property
+    def first_printings_json(self) -> Path:
+        return self.root / "first_printings.json"
+
+    @property
+    def spellbook_variants_gz(self) -> Path:
+        return self.root / "spellbook-variants.json.gz"
+
+    @property
     def slim_cards_json(self) -> Path:
         return self.root / "search_cards_slim.json"
 

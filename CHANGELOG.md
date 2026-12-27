@@ -2,6 +2,17 @@
 
 All notable changes to `scrylens` will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Local Commander Spellbook Combo Engine (`SLCB` v1):** Compiles all ~130,260 Commander-legal Commander Spellbook variants into a ~650 KB gzipped binary index (~5 ms full-database scan in Rust WASM, 100% URL reconstruction). Integrated into CLI (`scrylens refresh --with-combos`, `scrylens check --local-combos`, `scrylens discover --no-two-card-combos`), Python SDK (`client.combos()`), and the static Web UI (lazy-loaded **Commander Spellbook Combos (Local)** panel in Deck Gaps, **"Hide known 2-card combo completions"** filter, and 2-card combo partner badges — 0 bytes downloaded on cold load).
+- **Tag-Phrase Expansion Pack (`tag_phrases.json`):** Curated everyday player phrasing -> core Scryfall functional tag expansion shared identically between Python and Rust WASM (`+24%` Recall@20 on natural-language paraphrases with zero polarity regression).
+- **Source-Agnostic Synergy Lab (`scrylens.synergy_lab`):** Leak-free evaluation and modeling framework with MinHash/Jaccard clone-family deduplication, author-grouped splits, true first-printing chronology builder (`scrylens refresh --with-chronology`), 4-quadrant full-catalog ranking benchmarks, `ConditionalPopularityModel`, clean zero-deck `MechanicalSynergyV0`, `CorrectedPPMISVD`, RAM-safe `SparseEASE`, `ELSA`, and centered damped-norm `ColdStartProjector` (with-tags & no-tags ablations).
+- **Opt-In Browser Dense Models (`SLMV` v1 / `SLPT` v1):** On-demand async Web Worker loader for quantized `SVD-192` and `Potion-32M` (with pure-JS WordPiece tokenizer, SHA-256 verification, separate Cache API storage, and header `Models` popover).
+
+### Fixed
+- **Deck Color-Identity Intersection:** Passing an explicit `--ci` / `ci` wider than a deck's commander color identity (e.g. `ci=WUBRG` with an Esper commander) now intersects cleanly with the deck's commander CI in both Python and Rust WASM instead of leaking illegal off-color cards.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

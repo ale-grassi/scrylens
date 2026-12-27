@@ -62,6 +62,7 @@ import { buildCommanderEdhrecSpec, edhrecSpecsMatch, fetchEdhrecInput, MAX_EDHRE
 import type {
   CardHit,
   CommittedDeck,
+  DeckCombosReport,
   EdhrecPageData,
   GapQuerySpec,
   GapReport,
@@ -240,6 +241,10 @@ export function App() {
   // Deck state
   const [deckText, setDeckText] = useState("");
   const [committedDeck, setCommittedDeck] = useState<CommittedDeck | null>(null);
+  const [deckCombos, setDeckCombos] = useState<DeckCombosReport | null>(null);
+  const [combosLoading, setCombosLoading] = useState(false);
+  const [combosError, setCombosError] = useState("");
+  const combosSeqRef = useRef(0);
   const lastHashDeckRef = useRef<string | null>(null);
 
   // Tags tab query
@@ -431,6 +436,8 @@ export function App() {
         not_tags: st.notTags.length ? st.notTags : null,
         like: st.like.length ? st.like : null,
         for_deck_text: useDeck && activeDeck ? activeDeck.text : null,
+        combo_deck_text: activeDeck ? activeDeck.text : null,
+        exclude_two_card_combos: Boolean(st.no2c && activeDeck),
         edhrec: fetchedEdhrec.length ? fetchedEdhrec : null,
         edhrec_top: 60,
         oracle_regex: st.rx || null,
@@ -456,6 +463,12 @@ export function App() {
 
       const op = hasRankChannel ? "discover" : "find";
       try {
+        if (st.no2c && activeDeck) {
+          setDiscoverLoadingLabel("Loading local combos…");
+          await engine.ensureCombos();
+          if (seq !== discoverSeqRef.current) return;
+          setDiscoverLoadingLabel("Searching…");
+        }
         const res = await engine.call<SearchResponse>(op, payload);
         if (seq !== discoverSeqRef.current) return;
         const ms = Math.round(performance.now() - t0);
@@ -576,6 +589,38 @@ export function App() {
     [engine, simCi, simMv, simNoGc, simNoLands, simType, viewMode]
   );
 
+  // Lazy local Commander Spellbook combo scan (0 bytes until a deck is analyzed)
+  const runDeckCombos = useCallback(
+    async (textToScan: string) => {
+      if (!engine.manifest?.combos) {
+        setDeckCombos(null);
+        setCombosLoading(false);
+        setCombosError("");
+        return;
+      }
+      const seq = ++combosSeqRef.current;
+      setDeckCombos(null);
+      setCombosLoading(true);
+      setCombosError("");
+      try {
+        await engine.ensureCombos();
+        if (seq !== combosSeqRef.current) return;
+        const rep = await engine.call<DeckCombosReport>("check_combos", { deck: textToScan, limit: 30 });
+        if (seq !== combosSeqRef.current) return;
+        setDeckCombos(rep);
+      } catch (err) {
+        if (seq !== combosSeqRef.current) return;
+        setCombosError(err instanceof Error ? err.message : String(err));
+        setDeckCombos(null);
+      } finally {
+        if (seq === combosSeqRef.current) {
+          setCombosLoading(false);
+        }
+      }
+    },
+    [engine]
+  );
+
   // Analyze deck text
   const analyzeDeckText = useCallback(
     async (textToAnalyze: string, { fromHash = false }: { fromHash?: boolean } = {}): Promise<{ ok: boolean; err: string | null; deck: CommittedDeck | null }> => {
@@ -595,7 +640,8 @@ export function App() {
           clearDeckHashFromUrl();
           lastHashDeckRef.current = null;
         }
-        if (!fromHash && searchRef.current.useDeck) {
+        runDeckCombos(trimmed);
+        if (!fromHash && (searchRef.current.useDeck || searchRef.current.no2c)) {
           executeDiscover(searchRef.current, discoverLimit, { deckOverride: committed });
         }
         return { ok: true, err: null, deck: committed };
@@ -605,7 +651,7 @@ export function App() {
         return { ok: false, err: msg, deck: null };
       }
     },
-    [discoverLimit, engine, executeDiscover]
+    [discoverLimit, engine, executeDiscover, runDeckCombos]
   );
 
   // Load #deck=... fragment
@@ -909,13 +955,19 @@ export function App() {
   };
 
   const handleClearDeck = () => {
+    combosSeqRef.current += 1;
     setDeckText("");
     setCommittedDeck(null);
+    setDeckCombos(null);
+    setCombosLoading(false);
+    setCombosError("");
     committedDeckRef.current = null;
     lastHashDeckRef.current = null;
     clearDeckHashFromUrl();
-    if (search.useDeck) {
-      updateSearch({ useDeck: false }, { push: false });
+    if (search.useDeck || search.no2c) {
+      updateSearch({ useDeck: false, no2c: false }, { push: false });
+    } else if (discoverItems.some((c) => c.two_card_combo_with && c.two_card_combo_with.length > 0)) {
+      executeDiscover(searchRef.current, discoverLimit, { deckOverride: null });
     }
   };
 
@@ -1114,6 +1166,9 @@ export function App() {
     }
     if (search.noGc) list.push({ key: "nogc", label: "No Game Changers", clear: () => updateSearch({ noGc: false }) });
     if (search.noLands) list.push({ key: "nolands", label: "No Lands", clear: () => updateSearch({ noLands: false }) });
+    if (search.no2c && committedDeck) {
+      list.push({ key: "no2c", label: "No 2-card combos", clear: () => updateSearch({ no2c: false }) });
+    }
     if (search.newOnly) list.push({ key: "new", label: "First printings", clear: () => updateSearch({ newOnly: false }) });
     if (search.noPop) list.push({ key: "nopop", label: "Ignore popularity", clear: () => updateSearch({ noPop: false }) });
     if (search.useDeck && committedDeck) {
@@ -1139,6 +1194,7 @@ export function App() {
     (search.releasedAfter ? 1 : 0) +
     (search.noGc ? 1 : 0) +
     (search.noLands ? 1 : 0) +
+    (search.no2c && committedDeck ? 1 : 0) +
     (search.newOnly ? 1 : 0) +
     (search.noPop ? 1 : 0) +
     (search.useDeck && committedDeck ? 1 : 0) +
@@ -1834,6 +1890,30 @@ export function App() {
                             <label
                               className={cn(
                                 "flex items-center gap-2 text-sm",
+                                committedDeck || search.no2c ? "cursor-pointer" : "cursor-not-allowed opacity-55"
+                              )}
+                              title={
+                                committedDeck
+                                  ? "Hide cards that complete a known 2-card Commander Spellbook combo with your active deck"
+                                  : "Analyze a decklist in Deck Gaps first to filter 2-card combo completions"
+                              }
+                            >
+                              <Checkbox
+                                id="chk-no-2c-combos"
+                                checked={search.no2c}
+                                disabled={!committedDeck && !search.no2c}
+                                onCheckedChange={(v) => updateSearch({ no2c: v === true })}
+                              />
+                              <span>
+                                Hide known 2-card combo completions
+                                {!committedDeck && (
+                                  <span className="ml-1 text-xs text-muted-foreground">(load a deck)</span>
+                                )}
+                              </span>
+                            </label>
+                            <label
+                              className={cn(
+                                "flex items-center gap-2 text-sm",
                                 hasActiveRankingChannel || search.noPop ? "cursor-pointer" : "cursor-not-allowed opacity-55"
                               )}
                               title={
@@ -2316,6 +2396,13 @@ export function App() {
                 deckText={deckText}
                 onDeckTextChange={setDeckText}
                 committedDeck={committedDeck}
+                deckCombos={deckCombos}
+                combosLoading={combosLoading}
+                combosError={combosError}
+                hasCombosManifest={Boolean(engine.manifest?.combos)}
+                onRetryCombos={() => {
+                  if (committedDeck) runDeckCombos(committedDeck.text);
+                }}
                 onAnalyze={async () => {
                   const res = await analyzeDeckText(deckText);
                   return res.err;
@@ -2347,7 +2434,7 @@ export function App() {
         <footer className="border-t px-4 py-3 text-xs text-muted-foreground">
           <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
             <span>
-              Runs locally in WebAssembly (BM25 + TF-IDF + Functional Tag-IDF + live EDHREC + opt-in SVD-192 &amp; Potion-32M). CLI adds BGE-small &amp; Spellbook. Unofficial Fan Content · Card data &amp; art © Scryfall / Wizards of the Coast.
+              Runs locally in WebAssembly (BM25 + TF-IDF + Functional Tag-IDF + live EDHREC + local Commander Spellbook combos + opt-in SVD-192 &amp; Potion-32M). Unofficial Fan Content · Card data &amp; art © Scryfall / Wizards of the Coast.
             </span>
             {engine.manifest && (
               <span id="footer-meta">

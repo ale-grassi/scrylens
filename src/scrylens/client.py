@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from . import combos as combos_mod
 from . import discovery as discover_mod
 from . import find as find_mod
 from . import gaps as gaps_mod
@@ -151,6 +152,7 @@ class Scrylens:
                 "svd_192": paths.svd_cache.exists(),
                 "potion_32m": paths.potion_cache.exists(),
                 "bge_cache": paths.bge_cache.exists(),
+                "spellbook_combos": paths.spellbook_variants_gz.exists(),
             },
             "counts": {
                 "oracle_cards": manifest.get("oracle_cards_count"),
@@ -295,6 +297,7 @@ class Scrylens:
         new_only: bool = False,
         no_gc: bool = False,
         exclude_lands: bool = False,
+        exclude_two_card_combos: bool = False,
         exclude_deck: Deck | Path | str | None = None,
         exclude_names: set[str] | None = None,
         use_bge: bool = False,
@@ -316,6 +319,7 @@ class Scrylens:
             ci=ci,
             no_gc=no_gc,
             exclude_lands=exclude_lands,
+            exclude_two_card_combos=exclude_two_card_combos,
             exclude_names=excl or None,
             mv_min=mv_min,
             mv_max=mv_max,
@@ -422,11 +426,51 @@ class Scrylens:
         )
         return GapReport.from_dict(raw)
 
+    def combos(
+        self,
+        deck: Deck | Path | str,
+        *,
+        limit: int = 30,
+        refresh_deck: bool = False,
+    ) -> dict[str, Any]:
+        """Instant offline Commander Spellbook combo scan using the local `SLCB` v1 index."""
+        sidx, _, _ = self.engine.ensure_ready()
+        cidx = combos_mod.load_local_combos(sidx.cards, cache_dir=self.cache_dir)
+        if cidx is None:
+            raise FileNotFoundError(
+                "Local Commander Spellbook combo database not cached. Run: scrylens refresh --with-combos"
+            )
+        resolved = resolve_deck(deck, cache_dir=self.cache_dir, refresh=refresh_deck)
+        deck_idxs: set[int] = set()
+        cmdr_idxs: set[int] = set()
+        deck_ci: set[str] = set()
+        for nm in resolved.commanders:
+            i = discover_mod._lookup_card_idx(sidx, nm)
+            if i is not None:
+                deck_idxs.add(i)
+                cmdr_idxs.add(i)
+                deck_ci.update(sidx.cards[i].get("color_identity") or [])
+        for nm, _ in resolved.mainboard:
+            i = discover_mod._lookup_card_idx(sidx, nm)
+            if i is not None:
+                deck_idxs.add(i)
+        card_names = [c["name"] for c in sidx.cards]
+        card_cis = [set(c.get("color_identity") or []) for c in sidx.cards]
+        return cidx.scan_deck(
+            deck_idxs,
+            cmdr_idxs,
+            card_names,
+            deck_ci=deck_ci if cmdr_idxs else None,
+            card_cis=card_cis,
+            limit=limit,
+        )
+
     def check(
         self,
         deck: Deck | Path | str,
         *,
         combos: bool = False,
+        local_combos: bool = False,
         test_add: list[str] | None = None,
         refresh_deck: bool = False,
     ) -> CheckResult:
@@ -434,7 +478,10 @@ class Scrylens:
         resolved = resolve_deck(deck, cache_dir=self.cache_dir, refresh=refresh_deck)
         gap_rep = self.gaps(resolved)
         sb_res: dict[str, Any] | None = None
+        local_res: dict[str, Any] | None = None
         upstream_ok = True
+        if local_combos:
+            local_res = self.combos(resolved)
         if combos:
             _, all_by_name, _ = self.engine.ensure_ready()
             try:
@@ -463,6 +510,7 @@ class Scrylens:
             "composition": gap_rep.composition,
             "gaps": gap_rep,
             "spellbook": sb_res,
+            "local_combos": local_res,
         })
 
     def upgrade(

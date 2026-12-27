@@ -1021,3 +1021,232 @@ const fs = require("fs");
     assert res["unlSvd"]["data"]["svd"] is False
     assert res["unlSvd"]["data"]["potion"] is True
     assert res["unlAll"]["data"]["active"] == []
+
+
+def test_tag_phrases_and_slcb_combos_python_wasm_parity(sample_cache: Path, sample_deck: Path, tmp_path: Path):
+    """Verify Tag-Phrase expansion + SLCB v1 combo builder, CLI/SDK 2-card exclusion, and Rust WASM parity."""
+    import gzip
+    import shutil
+
+    from scrylens import combos as combos_mod
+    from scrylens import lexicon as lex_mod
+
+    # 1. Tag-Phrase expansion bridges everyday paraphrases while skipping explicit rules triggers
+    tp_hits = lex_mod.match_tag_phrases("force enemies to pay mana to swing at me")
+    assert "tax-attack" in {sl for sl, _ in tp_hits}
+    # Explicit rules trigger query must skip tag-phrase expansion to preserve polarity precision
+    tp_skip = lex_mod.match_tag_phrases("whenever you draw a card opponents lose life")
+    assert tp_skip == []
+
+    # 2. Synthetic Spellbook variants.json.gz aligned to sample_cache cards
+    oracle = json.loads((sample_cache / "oracle-cards.json").read_text(encoding="utf-8"))
+    by_nm = {c["name"]: c for c in oracle}
+    variants_payload = {
+        "timestamp": "2026-12-27T12:00:00Z",
+        "variants": [
+            # Present 2-card exact combo in sample_deck (Tymna + Sol Ring)
+            {
+                "id": "101-102",
+                "status": "OK",
+                "legalities": {"commander": True},
+                "bracketTag": "E",
+                "popularity": 420,
+                "notablePrerequisites": "",
+                "requires": [],
+                "produces": [{"feature": {"name": "Infinite colored mana"}}],
+                "uses": [
+                    {"card": {"id": 101, "name": "Tymna the Weaver", "oracleId": by_nm["Tymna the Weaver"]["oracle_id"]}, "quantity": 1, "mustBeCommander": True},
+                    {"card": {"id": 102, "name": "Sol Ring", "oracleId": by_nm["Sol Ring"]["oracle_id"]}, "quantity": 1, "mustBeCommander": False},
+                ],
+            },
+            # 1-card-away 2-card exact combo (Tymna + Gixian Puppeteer — Gixian is NOT in sample_deck!)
+            {
+                "id": "101-103",
+                "status": "OK",
+                "legalities": {"commander": True},
+                "bracketTag": "S",
+                "popularity": 300,
+                "notablePrerequisites": "Need 2 life",
+                "requires": [],
+                "produces": [{"feature": {"name": "Infinite lifeloss"}}],
+                "uses": [
+                    {"card": {"id": 101, "name": "Tymna the Weaver", "oracleId": by_nm["Tymna the Weaver"]["oracle_id"]}, "quantity": 1, "mustBeCommander": False},
+                    {"card": {"id": 103, "name": "Gixian Puppeteer", "oracleId": by_nm["Gixian Puppeteer"]["oracle_id"]}, "quantity": 1, "mustBeCommander": False},
+                ],
+            },
+            # Conditional (template-required) present combo (Tymna + Sol Ring + template #55)
+            {
+                "id": "101-102--55",
+                "status": "OK",
+                "legalities": {"commander": True},
+                "bracketTag": "R",
+                "popularity": 150,
+                "notablePrerequisites": "",
+                "requires": [{"template": {"id": 55, "name": "Any sacrifice outlet"}}],
+                "produces": [{"feature": {"name": "Infinite death triggers"}}],
+                "uses": [
+                    {"card": {"id": 101, "name": "Tymna the Weaver", "oracleId": by_nm["Tymna the Weaver"]["oracle_id"]}, "quantity": 1, "mustBeCommander": False},
+                    {"card": {"id": 102, "name": "Sol Ring", "oracleId": by_nm["Sol Ring"]["oracle_id"]}, "quantity": 1, "mustBeCommander": False},
+                ],
+            },
+            # Off-color 1-card-away combo (Tymna + Red card) -> must be excluded from 1-card-away for Esper!
+            {
+                "id": "101-104",
+                "status": "OK",
+                "legalities": {"commander": True},
+                "bracketTag": "E",
+                "popularity": 90,
+                "notablePrerequisites": "",
+                "requires": [],
+                "produces": [{"feature": {"name": "Infinite damage"}}],
+                "uses": [
+                    {"card": {"id": 101, "name": "Tymna the Weaver", "oracleId": by_nm["Tymna the Weaver"]["oracle_id"]}, "quantity": 1, "mustBeCommander": False},
+                    {"card": {"id": 104, "name": "Lightning Bolt", "oracleId": by_nm["Lightning Bolt"]["oracle_id"]}, "quantity": 1, "mustBeCommander": False},
+                ],
+            },
+        ],
+    }
+    gz_path = sample_cache / "spellbook-variants.json.gz"
+    gz_path.write_bytes(gzip.compress(json.dumps(variants_payload).encode("utf-8")))
+
+    client = Scrylens(cache_dir=sample_cache, load_dense=False).warm()
+    assert client.status().files["spellbook_combos"] is True
+
+    # Python local combos scan
+    py_rep = client.combos(sample_deck)
+    assert py_rep["present_count"] == 1
+    assert py_rep["two_card_present_count"] == 1
+    assert py_rep["conditional_count"] == 1
+    assert py_rep["one_card_away_count"] == 1
+    assert py_rep["present"][0]["id"] == "101-102"
+    assert py_rep["present"][0]["url"] == "https://commanderspellbook.com/combo/101-102/"
+    assert py_rep["conditional"][0]["id"] == "101-102--55"
+    assert py_rep["one_card_away"][0]["missing_card"] == "Gixian Puppeteer"
+
+    # check(local_combos=True) succeeds cleanly with zero network calls
+    chk = client.check(sample_deck, local_combos=True)
+    assert chk.ok is True
+    assert chk.local_combos is not None
+    assert chk.local_combos["present_count"] == 1
+
+    # Discover with exclude_two_card_combos=False annotates Gixian Puppeteer; True excludes it BEFORE top-K
+    disc_with = client.discover(
+        concept="second card each turn opponents lose life",
+        for_deck=sample_deck,
+        exclude_two_card_combos=False,
+        top=10,
+    )
+    gix_hit = next(r for r in disc_with.top if r.name == "Gixian Puppeteer")
+    assert gix_hit.two_card_combo_with == ["Tymna the Weaver"]
+
+    disc_without = client.discover(
+        concept="second card each turn opponents lose life",
+        for_deck=sample_deck,
+        exclude_two_card_combos=True,
+        top=10,
+    )
+    assert all(r.name != "Gixian Puppeteer" for r in disc_without.top)
+
+    # 3. Verify pack_builder exports combos-*.bin.gz and Rust WASM has 100% parity!
+    repo_root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(repo_root / "web"))
+    try:
+        import pack_builder  # type: ignore[import-not-found]
+    finally:
+        sys.path.pop(0)
+
+    out_dir = tmp_path / "dist_combos"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "index.html").write_text("<!doctype html>\n", encoding="utf-8")
+    manifest = pack_builder.build_site_bundle(out_dir, cache_dir=sample_cache, web_src_dir=repo_root / "web", include_models=False)
+    assert "combos" in manifest
+    assert manifest["combos"]["n_variants"] == 4
+    assert (out_dir / manifest["combos"]["file"]).exists()
+
+    wasm_path = repo_root / "wasm" / "target" / "wasm32-unknown-unknown" / "release" / "scrylens_wasm.wasm"
+    node_bin = shutil.which("node")
+    if not wasm_path.exists() or not node_bin:
+        pytest.skip("compiled scrylens_wasm.wasm or node not available")
+
+    slcb_raw, _ = combos_mod.build_slcb_bytes(cache_dir=sample_cache, card_keys_sha12=manifest["card_keys_sha12"])
+    bad_slcb, _ = combos_mod.build_slcb_bytes(cache_dir=sample_cache, card_keys_sha12="000000000000")
+    raw_pack, _ = pack_builder.build_pack_bytes(cache_dir=sample_cache)
+
+    pf = tmp_path / "p.slpk"
+    cf = tmp_path / "c.slcb"
+    bcf = tmp_path / "bc.slcb"
+    pf.write_bytes(raw_pack)
+    cf.write_bytes(slcb_raw)
+    bcf.write_bytes(bad_slcb)
+
+    js_probe = r"""
+const fs = require("fs");
+(async () => {
+  const w = (await WebAssembly.instantiate(fs.readFileSync(process.argv[1]), {})).instance.exports;
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const readOut = () => JSON.parse(dec.decode(new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice()));
+  const callCopy = (fn, buf) => { const p = w.alloc(buf.length); new Uint8Array(w.memory.buffer, p, buf.length).set(buf); const rc = w[fn](p, buf.length); w.dealloc(p, buf.length); return { rc, data: readOut() }; };
+  const callOwned = (fn, buf) => { const p = w.alloc(buf.length); new Uint8Array(w.memory.buffer, p, buf.length).set(buf); const rc = w[fn](p, buf.length); return { rc, data: readOut() }; };
+  const callJson = (fn, obj) => callCopy(fn, enc.encode(JSON.stringify(obj)));
+
+  callCopy("load_pack", fs.readFileSync(process.argv[2]));
+  w.build_index();
+  const deckText = fs.readFileSync(process.argv[5], "utf8");
+  const badLoad = callOwned("load_combos_owned", fs.readFileSync(process.argv[4]));
+  const okLoad = callOwned("load_combos_owned", fs.readFileSync(process.argv[3]));
+  const scan = callJson("check_combos", { deck: deckText, limit: 20 });
+  const discExcl = callJson("discover", {
+    concept: "second card each turn opponents lose life",
+    for_deck_text: deckText,
+    exclude_two_card_combos: true,
+    top: 10,
+  });
+  const discBadge = callJson("discover", {
+    concept: "second card each turn opponents lose life",
+    for_deck_text: deckText,
+    exclude_two_card_combos: false,
+    top: 10,
+  });
+  console.log(JSON.stringify({ badLoad, okLoad, scan, discExcl, discBadge }));
+})();
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", js_probe, str(wasm_path), str(pf), str(cf), str(bcf), str(sample_deck)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    out = json.loads(proc.stdout)
+    assert out["badLoad"]["rc"] == 1
+    assert out["okLoad"]["rc"] == 0
+    assert out["scan"]["rc"] == 0
+    wrep = out["scan"]["data"]
+    assert wrep["present_count"] == py_rep["present_count"] == 1
+    assert wrep["two_card_present_count"] == py_rep["two_card_present_count"] == 1
+    assert wrep["conditional_count"] == py_rep["conditional_count"] == 1
+    assert wrep["one_card_away_count"] == py_rep["one_card_away_count"] == 1
+    assert wrep["present"][0]["id"] == "101-102"
+    assert wrep["conditional"][0]["id"] == "101-102--55"
+    assert wrep["one_card_away"][0]["missing_card"] == "Gixian Puppeteer"
+    assert all(r["name"] != "Gixian Puppeteer" for r in out["discExcl"]["data"]["top"])
+    gix_w = next(r for r in out["discBadge"]["data"]["top"] if r["name"] == "Gixian Puppeteer")
+    assert gix_w["two_card_combo_with"] == ["Tymna the Weaver"]
+
+    # 4. Cache alignment & corrupt Spellbook hardening regressions (Opus 5.6 audit)
+    sidx = client.engine.ensure_ready()[0]
+    # Poison combos.slcb with wrong embedded card_keys_sha12 while leaving sidecar meta valid -> must rebuild cleanly!
+    (sample_cache / "combos.slcb").write_bytes(bad_slcb)
+    reloaded = combos_mod.load_local_combos(sidx.cards, cache_dir=sample_cache)
+    assert reloaded is not None
+    assert reloaded.card_keys_sha12 == manifest["card_keys_sha12"]
+
+    # Corrupt spellbook-variants.json.gz -> optional badges gracefully skipped, explicit exclusion fails cleanly!
+    (sample_cache / "combos.slcb").unlink(missing_ok=True)
+    gz_path.write_bytes(b"corrupt-not-gzip")
+    disc_ok = client.discover(concept="second card each turn", for_deck=sample_deck, exclude_two_card_combos=False, top=5)
+    assert len(disc_ok.top) > 0
+    with pytest.raises(RuntimeError, match="Failed to load local Commander Spellbook"):
+        client.discover(concept="second card each turn", for_deck=sample_deck, exclude_two_card_combos=True, top=5)
+
+

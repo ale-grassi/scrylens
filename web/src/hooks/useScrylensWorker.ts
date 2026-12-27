@@ -87,6 +87,7 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
 
   const workerRef = useRef<Worker | null>(null);
   const pendingRef = useRef<Map<number, PendingCall>>(new Map());
+  const pendingCombosRef = useRef<Map<number, PendingCall>>(new Map());
   const seqRef = useRef(0);
   const packReadyRef = useRef(false);
   const indexReadyRef = useRef(false);
@@ -154,6 +155,27 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
     },
     [restartBounded]
   );
+
+  /** Download & mount the local Spellbook combo pack with its own network timeout (never restarts WASM on slow network). */
+  const ensureCombos = useCallback((): Promise<void> => {
+    const w = workerRef.current;
+    if (!w || !indexReadyRef.current) {
+      return Promise.reject(new Error("Search index is still building — please wait."));
+    }
+    const id = ++seqRef.current;
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingCombosRef.current.delete(id);
+        reject(new Error("Combo pack download timed out — check your network connection and retry."));
+      }, 25000);
+      pendingCombosRef.current.set(id, {
+        resolve: () => resolve(),
+        reject,
+        timer,
+      });
+      w.postMessage({ type: "ensure_combos", id });
+    });
+  }, []);
 
   const requestModelLoad = useCallback((model: ModelId, autoRestored = false) => {
     const w = workerRef.current;
@@ -240,6 +262,11 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
       p.reject(new Error("Worker restarted"));
     });
     pendingRef.current.clear();
+    pendingCombosRef.current.forEach((p) => {
+      clearTimeout(p.timer);
+      p.reject(new Error("Worker restarted"));
+    });
+    pendingCombosRef.current.clear();
     packReadyRef.current = false;
     indexReadyRef.current = false;
     setModels({
@@ -365,6 +392,20 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
             staleManifest: Boolean(msg.staleManifest),
           },
         }));
+      } else if (msg.type === "combos_ready") {
+        const p = msg.id ? pendingCombosRef.current.get(msg.id) : undefined;
+        if (p) {
+          clearTimeout(p.timer);
+          pendingCombosRef.current.delete(msg.id);
+          p.resolve(msg.info);
+        }
+      } else if (msg.type === "combos_error") {
+        const p = msg.id ? pendingCombosRef.current.get(msg.id) : undefined;
+        if (p) {
+          clearTimeout(p.timer);
+          pendingCombosRef.current.delete(msg.id);
+          p.reject(new Error(msg.error || "Failed to load local combo pack"));
+        }
       } else if (msg.type === "model_unloaded") {
         const mid = msg.model as ModelId | "all";
         setModels((prev) => {
@@ -446,6 +487,8 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
       clearStableTimer();
       pendingRef.current.forEach((p) => clearTimeout(p.timer));
       pendingRef.current.clear();
+      pendingCombosRef.current.forEach((p) => clearTimeout(p.timer));
+      pendingCombosRef.current.clear();
       if (workerRef.current) {
         workerRef.current.terminate();
         workerRef.current = null;
@@ -483,6 +526,7 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
     activeModels,
     isDownloadingModel,
     cachedModelBytes,
+    ensureCombos,
     enableModel,
     disableModel,
     restoreSavedModels,

@@ -99,6 +99,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             "svd_192": paths.svd_cache.exists(),
             "potion_32m": paths.potion_cache.exists(),
             "bge_cache": paths.bge_cache.exists(),
+            "spellbook_combos": paths.spellbook_variants_gz.exists(),
         },
         "counts": {
             "oracle_cards": manifest.get("oracle_cards_count"),
@@ -164,6 +165,8 @@ def _cmd_refresh(args: argparse.Namespace) -> int:
         cache_dir=args.cache_dir,
         skip_embeddings=args.skip_embeddings,
         force_embeddings=args.force_embeddings,
+        with_combos=args.with_combos,
+        with_chronology=args.with_chronology,
     )
     if args.json:
         print(json.dumps(manifest, indent=2, ensure_ascii=False))
@@ -350,6 +353,7 @@ def _cmd_discover(args: argparse.Namespace) -> int:
         ci=args.ci,
         no_gc=args.no_gc,
         exclude_lands=args.exclude_lands,
+        exclude_two_card_combos=args.no_two_card_combos,
         exclude_names=excl or None,
         mv_min=args.mv_min,
         mv_max=args.mv_max,
@@ -636,13 +640,33 @@ def _cmd_check(args: argparse.Namespace) -> int:
         raise ValueError("--test-add requires --combos")
     fresh = check_cache_freshness(strict=args.strict_freshness, warn=not args.json, cache_dir=args.cache_dir)
     client = Scrylens(cache_dir=args.cache_dir, load_dense=False, quiet=args.json)
-    res = client.check(args.deck, combos=args.combos, test_add=args.test_add or None, refresh_deck=args.refresh_deck)
+    res = client.check(
+        args.deck,
+        combos=args.combos,
+        local_combos=args.local_combos,
+        test_add=args.test_add or None,
+        refresh_deck=args.refresh_deck,
+    )
     payload = dict(res)
     _attach_stale_meta(payload, fresh)
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
         render_mod.render_check(payload, plain=args.plain)
+        lc = payload.get("local_combos")
+        if isinstance(lc, dict):
+            print(
+                f"\n=== Local Commander Spellbook Combos ({lc.get('snapshot_date') or 'cached'}, "
+                f"{lc.get('n_variants_indexed', 0):,} variants) ==="
+            )
+            print(
+                f"  Present: {lc.get('present_count', 0)} ({lc.get('two_card_present_count', 0)} 2-card) | "
+                f"Conditional: {lc.get('conditional_count', 0)} | "
+                f"1-card-away: {lc.get('one_card_away_count', 0)} ({lc.get('two_card_completer_count', 0)} 2-card completers)"
+            )
+            for item in (lc.get("present") or [])[:10]:
+                bt = f"[{item['bracket_tag']}] " if item.get("bracket_tag") else ""
+                print(f"    + {bt}{' + '.join(item['cards'])} -> {item['result']} ({item['url']})")
     if not res.upstream_ok:
         return 2
     return 0 if res.ok else 1
@@ -926,6 +950,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rf.add_argument("--skip-embeddings", action="store_true", help="Download Scryfall data without building embeddings or sparse index.")
     p_rf.add_argument("--force-embeddings", action="store_true", help="Force embedding rebuild even if cache aligns.")
     p_rf.add_argument("--embeddings-only", action="store_true", help="Rebuild local embeddings without re-downloading Scryfall bulk data.")
+    p_rf.add_argument("--with-combos", action="store_true", help="Also download Commander Spellbook bulk variants for instant offline combo screening.")
+    p_rf.add_argument("--with-chronology", action="store_true", help="Also build true first-printing chronology table (first_printings.json) from Scryfall default_cards.")
     p_rf.add_argument("--json", action="store_true", help="Output JSON manifest.")
     p_rf.set_defaults(func=_cmd_refresh)
 
@@ -957,6 +983,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_shared_cache_arg(p_chk)
     p_chk.add_argument("deck", help="Decklist file path, Archidekt/Moxfield URL, or '-' for stdin.")
     p_chk.add_argument("--combos", action="store_true", help="Also run live Commander Spellbook combo & bracket check.")
+    p_chk.add_argument("--local-combos", action="store_true", help="Run instant offline Commander Spellbook combo scan using cached bulk variants.")
     p_chk.add_argument("--test-add", nargs="*", default=[], help="With --combos, test adding card(s) to the deck.")
     p_chk.add_argument("--refresh-deck", action="store_true")
     p_chk.add_argument("--plain", action="store_true")
@@ -1030,6 +1057,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--toughness-min", type=float, default=None)
     p_dc.add_argument("--keyword", nargs="+", action="append", default=[])
     p_dc.add_argument("--spellbook", default=None, help="Check live Commander Spellbook combos against this decklist/URL.")
+    p_dc.add_argument(
+        "--no-two-card-combos",
+        action="store_true",
+        help="Hide known 2-card Commander Spellbook combo completions for --for-deck / --spellbook (uses local SLCB index).",
+    )
     p_dc.add_argument("--triage", type=Path, default=None, help="Ingest candidates directly into this triage.json ledger.")
     p_dc.add_argument("--gap", default=None, help="Gap ID when using --triage.")
     p_dc.add_argument("--sort", choices=("rrf", "agreement", "sleeper", "newest", "mv"), default="rrf")

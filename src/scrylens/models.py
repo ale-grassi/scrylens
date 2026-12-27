@@ -149,6 +149,7 @@ class CardHit(Record):
     commander_legal: bool | None
     completes_spellbook_combos: int | None
     combo_partners: list[list[str]] | None
+    two_card_combo_with: list[str] | None
     error: str | None
 
 
@@ -281,6 +282,7 @@ class CheckResult(Record):
     composition: DeckComposition
     gaps: GapReport
     spellbook: SpellbookSummary | None
+    local_combos: dict[str, Any] | None
     cache_stale: bool | None
     cache_age_days: float | None
 

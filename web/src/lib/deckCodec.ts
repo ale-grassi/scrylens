@@ -72,6 +72,7 @@ export const SEARCH_DEFAULTS: SearchState = {
   sort: "rrf",
   noGc: false,
   noLands: false,
+  no2c: false,
   newOnly: false,
   noPop: false,
   useDeck: false,
@@ -201,6 +202,7 @@ export function readStateFromUrl(): {
   if (params.get("sort")) next.sort = params.get("sort")!;
   if (params.get("nogc") === "1") next.noGc = true;
   if (params.get("nolands") === "1") next.noLands = true;
+  if (params.get("no2c") === "1") next.no2c = true;
   if (params.get("new") === "1") next.newOnly = true;
   if (params.get("nopop") === "1") next.noPop = true;
   if (params.get("deck") === "1") next.useDeck = true;
@@ -245,6 +247,7 @@ export function writeStateToUrl(
   if (state.sort && state.sort !== "rrf") params.set("sort", state.sort);
   if (state.noGc) params.set("nogc", "1");
   if (state.noLands) params.set("nolands", "1");
+  if (state.no2c) params.set("no2c", "1");
   if (state.newOnly) params.set("new", "1");
   if (state.noPop) params.set("nopop", "1");
   if (state.useDeck) params.set("deck", "1");

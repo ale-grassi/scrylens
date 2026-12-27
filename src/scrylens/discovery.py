@@ -8,10 +8,11 @@ from typing import Any
 
 import numpy as np
 
+from . import combos as combos_mod
 from . import find as find_mod
 from . import lexicon as lex_mod
 from . import screen as scr
-from .cards import base_name, card_oracle_text
+from .cards import base_name, card_oracle_text, parse_color_identity
 from .deck_sources import Deck, resolve_deck
 from .index import (
     CONCEPT_RRF_WEIGHTS,
@@ -164,6 +165,7 @@ def run_discovery(
     ci: str | None = None,
     no_gc: bool = False,
     exclude_lands: bool = False,
+    exclude_two_card_combos: bool = False,
     exclude_names: set[str] | None = None,
     mv_min: float | None = None,
     mv_max: float | None = None,
@@ -211,6 +213,8 @@ def run_discovery(
     """Run multi-channel RRF card discovery and return structured results + exit status."""
     excl_all: set[str] = set(exclude_names or set())
     deck_seed_idxs: list[int] = []
+    deck_all_idxs: set[int] = set()
+    deck_cmdr_idxs: set[int] = set()
     unresolved_deck_cards: list[str] = []
     if for_deck:
         resolved_d = resolve_deck(for_deck, cache_dir=sidx.cache_dir, refresh=refresh_deck)
@@ -223,11 +227,19 @@ def run_discovery(
             ci_i = _lookup_card_idx(sidx, nm)
             if ci_i is not None:
                 d_cmdr_idxs.append(ci_i)
+                deck_all_idxs.add(ci_i)
+                deck_cmdr_idxs.add(ci_i)
                 d_ci_set.update(sidx.cards[ci_i].get("color_identity") or [])
             else:
                 unresolved_deck_cards.append(nm)
-        if ci is None and d_ci_set:
-            ci = "".join(c for c in "WUBRG" if c in d_ci_set) or "C"
+        if d_cmdr_idxs:
+            if ci is None:
+                ci = "".join(c for c in "WUBRG" if c in d_ci_set) or "C"
+            else:
+                # Intersect explicit CI filter with deck commander CI so --for-deck never recommends illegal off-color cards
+                req_ci_set = parse_color_identity(ci)
+                eff_ci_set = req_ci_set & d_ci_set
+                ci = "".join(c for c in "WUBRG" if c in eff_ci_set) or "C"
         d_nonlands: list[int] = []
         seen_d: set[int] = set(d_cmdr_idxs)
         for nm, _cat in d_main:
@@ -237,6 +249,7 @@ def run_discovery(
             if ci_i is None:
                 unresolved_deck_cards.append(nm)
                 continue
+            deck_all_idxs.add(ci_i)
             if ci_i in seen_d:
                 continue
             tl = (sidx.cards[ci_i].get("type_line") or "").split(" // ")[0]
@@ -274,6 +287,48 @@ def run_discovery(
         released_after=released_after,
         new_only=new_only,
     )
+
+    # Local Spellbook 2-card combo exclusion (applied BEFORE ranking & truncation) and partner annotation
+    two_card_partners: dict[int, list[str]] = {}
+    combo_deck_src = for_deck or spellbook_deck
+    if not deck_all_idxs and combo_deck_src:
+        cd = resolve_deck(combo_deck_src, cache_dir=sidx.cache_dir, refresh=refresh_deck)
+        for nm in cd.commanders:
+            ci_i = _lookup_card_idx(sidx, nm)
+            if ci_i is not None:
+                deck_all_idxs.add(ci_i)
+                deck_cmdr_idxs.add(ci_i)
+        for nm, _ in cd.mainboard:
+            ci_i = _lookup_card_idx(sidx, nm)
+            if ci_i is not None:
+                deck_all_idxs.add(ci_i)
+
+    if deck_all_idxs:
+        local_cidx = None
+        try:
+            local_cidx = combos_mod.load_local_combos(sidx.cards, cache_dir=sidx.cache_dir)
+        except Exception as exc:
+            if exclude_two_card_combos:
+                raise RuntimeError(
+                    f"Failed to load local Commander Spellbook combo cache ({exc}). "
+                    "Re-download with: scrylens refresh --with-combos"
+                ) from exc
+            print(f"[warn] Skipping optional local combo badges (corrupt Spellbook cache: {exc})", file=sys.stderr)
+        if exclude_two_card_combos and local_cidx is None:
+            raise FileNotFoundError(
+                "Local Commander Spellbook combo database not cached. Run: scrylens refresh --with-combos"
+            )
+        if local_cidx is not None:
+            card_names = [c["name"] for c in sidx.cards]
+            completers, pmap = local_cidx.two_card_completers_for_deck(deck_all_idxs, deck_cmdr_idxs, card_names)
+            if exclude_two_card_combos:
+                for ci_i in completers:
+                    vmask[ci_i] = False
+                    excl_all.add(card_names[ci_i])
+            else:
+                two_card_partners = pmap
+    elif exclude_two_card_combos:
+        raise ValueError("--no-two-card-combos requires --for-deck or --spellbook <decklist>.")
 
     neg_oracle_res = [re.compile(pat, re.IGNORECASE) for pat in (not_oracle_regexes or [])]
     if power_min is not None or power_max is not None or toughness_min is not None or keywords or neg_oracle_res:
@@ -602,6 +657,8 @@ def run_discovery(
         }
         if ci_i in edhrec_meta:
             extra.update(edhrec_meta[ci_i])
+        if ci_i in two_card_partners:
+            extra["two_card_combo_with"] = two_card_partners[ci_i]
         row = sidx.format_card_row(ci_i, extra=extra, include_tags=True)
         cname = row["name"]
         bn = base_name(cname)

@@ -1,5 +1,6 @@
 //! Query handlers (`find`, `discover`, `similar`, `tags`, `card_detail`) operating on `Pack` + `SearchIndex`.
 
+use crate::combos::ComboIndex;
 use crate::dense::DenseModels;
 use crate::gaps::parse_decklist_text;
 use crate::index::{rrf_fuse, top_indices, SearchIndex, DEFAULT_POP_TIEBREAK_WEIGHT, DEFAULT_RRF_K};
@@ -36,6 +37,7 @@ pub struct QueryRequest {
     pub not_tags: Option<Vec<String>>,
     pub like: Option<Vec<String>>,
     pub for_deck_text: Option<String>,
+    pub combo_deck_text: Option<String>,
     pub edhrec: Option<Vec<EdhrecPage>>,
     pub edhrec_top: Option<usize>,
     pub ci: Option<String>,
@@ -51,6 +53,7 @@ pub struct QueryRequest {
     pub new_only: Option<bool>,
     pub no_gc: Option<bool>,
     pub exclude_lands: Option<bool>,
+    pub exclude_two_card_combos: Option<bool>,
     pub exclude_names: Option<Vec<String>>,
     pub strict_structured: Option<bool>,
     pub no_pop_tiebreak: Option<bool>,
@@ -98,6 +101,8 @@ pub struct CardHitOut {
     pub edhrec_num_decks: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edhrec_pages: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub two_card_combo_with: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -191,6 +196,7 @@ pub fn format_hit(pack: &Pack, idx_opt: Option<&SearchIndex>, i: usize) -> CardH
         edhrec_lift: None,
         edhrec_num_decks: None,
         edhrec_pages: None,
+        two_card_combo_with: None,
     }
 }
 
@@ -206,7 +212,8 @@ fn build_mask(
     let mut mask = vec![true; n];
 
     let allowed_ci = match (&req.ci, ci_override) {
-        (Some(raw), _) if !raw.trim().is_empty() => Some(parse_color_identity_bits(raw)?),
+        (Some(raw), Some(ov)) if !raw.trim().is_empty() => Some(parse_color_identity_bits(raw)? & ov),
+        (Some(raw), None) if !raw.trim().is_empty() => Some(parse_color_identity_bits(raw)?),
         (_, Some(ov)) => Some(ov),
         _ => None,
     };
@@ -400,9 +407,47 @@ fn build_mask(
     Ok(mask)
 }
 
-pub fn run_find(pack: &Pack, idx_opt: Option<&SearchIndex>, req: &QueryRequest, js_mask: Option<&[u8]>) -> Result<SearchResponse, String> {
-    let empty_excl = HashSet::new();
-    let mask = build_mask(pack, req, None, &empty_excl, js_mask, true)?;
+pub fn run_find(
+    pack: &Pack,
+    idx_opt: Option<&SearchIndex>,
+    combos: Option<&ComboIndex>,
+    req: &QueryRequest,
+    js_mask: Option<&[u8]>,
+) -> Result<SearchResponse, String> {
+    let mut excl_set = HashSet::new();
+    let mut two_card_partners: HashMap<usize, Vec<String>> = HashMap::new();
+    if let (Some(cidx), Some(dtext)) = (
+        combos,
+        req.combo_deck_text
+            .as_deref()
+            .or(req.for_deck_text.as_deref())
+            .filter(|s| !s.trim().is_empty()),
+    ) {
+        if let Ok(parsed) = parse_decklist_text(dtext) {
+            let mut deck_all = HashSet::new();
+            let mut deck_cmdrs = HashSet::new();
+            for nm in &parsed.commanders {
+                if let Some(i) = pack.lookup_card(nm) {
+                    deck_all.insert(i);
+                    deck_cmdrs.insert(i);
+                }
+            }
+            for (nm, _) in &parsed.mainboard {
+                if let Some(i) = pack.lookup_card(nm) {
+                    deck_all.insert(i);
+                }
+            }
+            if !deck_all.is_empty() {
+                let (completers, pmap) = cidx.two_card_completers_for_deck(pack, &deck_all, &deck_cmdrs);
+                if req.exclude_two_card_combos.unwrap_or(false) {
+                    excl_set.extend(completers);
+                } else {
+                    two_card_partners = pmap;
+                }
+            }
+        }
+    }
+    let mask = build_mask(pack, req, None, &excl_set, js_mask, true)?;
     let mut idxs: Vec<usize> = (0..pack.n_cards).filter(|&i| mask[i]).collect();
 
     let mut rel_scores: Option<Vec<f32>> = None;
@@ -466,6 +511,9 @@ pub fn run_find(pack: &Pack, idx_opt: Option<&SearchIndex>, req: &QueryRequest, 
             if let Some(ref rs) = rel_scores {
                 hit.relevance = Some((rs[i] * 10000.0).round() / 10000.0);
             }
+            if let Some(cp) = two_card_partners.get(&i) {
+                hit.two_card_combo_with = Some(cp.clone());
+            }
             hit
         })
         .collect();
@@ -526,11 +574,14 @@ pub fn run_discover(
     pack: &Pack,
     sidx: &SearchIndex,
     dense: &DenseModels,
+    combos: Option<&ComboIndex>,
     req: &QueryRequest,
     js_mask: Option<&[u8]>,
 ) -> Result<SearchResponse, String> {
     let mut excl_set = HashSet::new();
     let mut deck_seeds = Vec::new();
+    let mut deck_all_idxs: HashSet<usize> = HashSet::new();
+    let mut deck_cmdr_idxs: HashSet<usize> = HashSet::new();
     let mut ci_auto: Option<u8> = None;
 
     if let Some(dtext) = req.for_deck_text.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -540,6 +591,8 @@ pub fn run_discover(
         for nm in &parsed.commanders {
             if let Some(i) = pack.lookup_card(nm) {
                 excl_set.insert(i);
+                deck_all_idxs.insert(i);
+                deck_cmdr_idxs.insert(i);
                 cmdr_idxs.push(i);
                 ci_b |= pack.ci_bits[i];
             }
@@ -552,6 +605,7 @@ pub fn run_discover(
         for (nm, _) in &parsed.mainboard {
             if let Some(i) = pack.lookup_card(nm) {
                 excl_set.insert(i);
+                deck_all_idxs.insert(i);
                 if seen.insert(i) && (pack.flags[i] & FLAG_IS_LAND == 0) {
                     nonlands.push(i);
                 }
@@ -567,6 +621,35 @@ pub fn run_discover(
             deck_seeds.extend(non_staples);
         } else {
             deck_seeds.extend(nonlands);
+        }
+    }
+
+    let mut two_card_partners: HashMap<usize, Vec<String>> = HashMap::new();
+    if let Some(cidx) = combos {
+        if deck_all_idxs.is_empty() {
+            if let Some(dtext) = req.combo_deck_text.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Ok(parsed) = parse_decklist_text(dtext) {
+                    for nm in &parsed.commanders {
+                        if let Some(i) = pack.lookup_card(nm) {
+                            deck_all_idxs.insert(i);
+                            deck_cmdr_idxs.insert(i);
+                        }
+                    }
+                    for (nm, _) in &parsed.mainboard {
+                        if let Some(i) = pack.lookup_card(nm) {
+                            deck_all_idxs.insert(i);
+                        }
+                    }
+                }
+            }
+        }
+        if !deck_all_idxs.is_empty() {
+            let (completers, pmap) = cidx.two_card_completers_for_deck(pack, &deck_all_idxs, &deck_cmdr_idxs);
+            if req.exclude_two_card_combos.unwrap_or(false) {
+                excl_set.extend(completers);
+            } else {
+                two_card_partners = pmap;
+            }
         }
     }
 
@@ -955,6 +1038,9 @@ pub fn run_discover(
                 hit.edhrec_lift = em.lift;
                 hit.edhrec_num_decks = em.num_decks;
                 hit.edhrec_pages = Some(em.pages.clone());
+            }
+            if let Some(cp) = two_card_partners.get(&i) {
+                hit.two_card_combo_with = Some(cp.clone());
             }
             hit
         })

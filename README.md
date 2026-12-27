@@ -6,7 +6,7 @@
 
 `scrylens` fuses exact Scryfall Oracle Tags, MTG-aware BM25, Word 1–3 n-gram TF-IDF, Functional Oracle-Tag IDF, TruncatedSVD LSA, optional neural embeddings (`Potion-32M` and `BAAI/bge-small-en-v1.5`), cached EDHREC synergy pages, and paginated Commander Spellbook combo checks across four interfaces:
 
-- **Static Browser Web UI (`https://ale-grassi.github.io/scrylens/`):** Runs 100% client-side in Rust WebAssembly (~3 MB gzipped binary card pack cached in your browser, refreshed daily via GitHub Actions) with live client-side EDHREC synergy lookups (`json.edhrec.com`) and opt-in on-demand **SVD-192** & **Potion-32M** local WASM models (cached separately in the browser Cache API). Launch any CLI/URL deck straight into the browser with `scrylens open <deck-or-url>`.
+- **Static Browser Web UI (`https://ale-grassi.github.io/scrylens/`):** Runs 100% client-side in Rust WebAssembly (~3 MB gzipped binary card pack cached in your browser, refreshed daily via GitHub Actions) with live client-side EDHREC synergy lookups (`json.edhrec.com`), lazy-loaded local **Commander Spellbook** combo screening (~650 KB gz for ~130k Commander-legal variants, 0 bytes until you analyze a deck) + **"Hide known 2-card combo completions"**, and opt-in on-demand **SVD-192** & **Potion-32M** local WASM models. Launch any CLI/URL deck straight into the browser with `scrylens open <deck-or-url>`.
 - **Ergonomic CLI (`scrylens`):** Quick shortcuts (`ask`, `check`, `upgrade`, `open`), power-user discovery (`discover`, `find`, `similar`, `gaps`, `screen`, `tags`, `triage`), rich colored terminal output (auto-bypassed for pipes, `--json`, `--plain`, and `NO_COLOR`), MTG color names (`--ci esper`, `sultai`, `five-color`, `colorless`), and direct Archidekt/Moxfield URL or `-` stdin decklists.
 - **Typed Python SDK (`Scrylens`):** Single warm-index client (`client.ask()`, `client.check()`, `client.upgrade()`, `client.discover()`, `client.find()`, `client.similar()`, `client.gaps()`, `client.screen()`, `client.triage()`) returning dict-compatible `Record` models (`res.top is res["top"]`).
 - **Official MCP Server (`scrylens mcp`):** Warm-index Model Context Protocol stdio server (`scrylens[mcp]`) for Claude Desktop, Claude Code, Cursor, and other MCP clients.
@@ -73,14 +73,14 @@ scrylens open my_deck.txt
 | Command | Purpose |
 |---|---|
 | `scrylens ask "<concept>"` | Quick natural-language concept search (shortcut for `discover --concept`). |
-| `scrylens check <deck\|url\|->` | Deck legality, CR 702.124 commander pairing, Game Changers, and optional `--combos` Spellbook check (exits `1` on legality issues). |
+| `scrylens check <deck\|url\|->` | Deck legality, CR 702.124 commander pairing, Game Changers, optional `--local-combos` (instant offline `SLCB`), and live `--combos` Spellbook check (exits `1` on legality issues). |
 | `scrylens upgrade <deck\|url\|->` | End-to-end gap analysis + targeted gap fixes + whole-deck synergy, sleeper, and new-release picks. |
 | `scrylens open <deck\|url\|->` | Compress any deck into `#deck=...` and open it in the static GitHub Pages WASM UI (`--no-browser` prints the URL). |
 | `scrylens mcp` | Run the warm-index Model Context Protocol (MCP) stdio server (requires `scrylens[mcp]`). |
 | `scrylens status` | Check cache freshness, card/tag counts, built indices, and installed optional extras. |
-| `scrylens refresh` | Atomically download Scryfall `oracle_cards`, `oracle_tags`, live `is:gamechanger`, and build local SVD + sparse indices. |
+| `scrylens refresh` | Atomically download Scryfall `oracle_cards`, `oracle_tags`, live `is:gamechanger`, optional `--with-combos` (Commander Spellbook bulk) & `--with-chronology` (true first printings), and build local SVD + sparse indices. |
 | `scrylens tags <query>` | Search Scryfall Oracle Tags (`--expand` inspects ancestors & child tags for an exact slug). |
-| `scrylens discover` | Multi-channel Reciprocal Rank Fusion over structured tags/regexes, concepts, seed cards (`--like`), whole decks (`--for-deck`), and EDHREC pages. |
+| `scrylens discover` | Multi-channel Reciprocal Rank Fusion over structured tags/regexes, concepts, seed cards (`--like`), whole decks (`--for-deck`), `--no-two-card-combos`, and EDHREC pages. |
 | `scrylens find` | Deterministic structured search over tags (with child expansion), oracle regexes, trigger subject (`you`/`opponent`/`any`), stats (`--mv-max`, `--power-min`), and optional BM25/TF-IDF `--concept` sorting. |
 | `scrylens similar <card...>` | Multi-view similarity search (`TF-IDF + Functional Tag-IDF + SVD-192 + optional Potion/BGE`) for one or more seed cards. |
 | `scrylens gaps <deck\|url\|->` | Commander legality & CR 702.124 pairing checks, curve + effective sorcery-speed 4-drops, role coverage, top functional tags, and actionable `scrylens` queries. |
@@ -190,7 +190,7 @@ python -m http.server 4312 --bind 127.0.0.1 --directory web/dist
 
 1. **MTG-Aware Okapi BM25:** Preserves mana symbols (`{2}{B}`), P/T modifiers (`+1/+1`), exact verb/number inflection (`draws` vs `draw`), word bigrams, and functional tag phrases.
 2. **Word 1–3 n-gram TF-IDF:** Captures multi-word rules clauses with unified self-name normalization (`CARDNAME`) across all faces.
-3. **Functional Scryfall Oracle-Tag IDF:** Weights direct functional tags (`1.0`) and ancestor tags (`0.5`) while stripping non-gameplay trivia/cycle/errata subtrees (`cycle-*`, `card-names`, `un-design`, etc.), plus automatic Tag Pseudo-Relevance Feedback (Tag-PRF) for free-text queries.
+3. **Functional Scryfall Oracle-Tag IDF + Tag-Phrase Expansion:** Weights direct functional tags (`1.0`) and ancestor tags (`0.5`) while stripping non-gameplay trivia/cycle/errata subtrees (`cycle-*`, `card-names`, `un-design`, etc.), bridges everyday player phrasings to core functional tags via a curated Tag-Phrase Expansion Pack, and adds automatic Tag Pseudo-Relevance Feedback (Tag-PRF) for free-text queries.
 4. **TruncatedSVD-192 LSA (+ optional `Potion-32M` & Stage-2 `BGE-small-en-v1.5`):** Captures dense semantic similarity across rules paraphrases and degrades cleanly to SVD-192 if optional dense extras aren't installed or Hugging Face is offline.
 5. **Same-Ability Fit & Protected Tiebreaking:** Uses CR 603.1 comma-bounded trigger matching (`Whenever <trigger>, <effect>`) to boost cards where trigger and payoff occur in the same ability paragraph, plus a relevance-gated playability tiebreaker with smooth protection for newly released non-reprints.
 
@@ -200,7 +200,7 @@ python -m http.server 4312 --bind 127.0.0.1 --directory web/dist
 
 - Card metadata, oracle text, card images, and oracle tags are sourced from **[Scryfall](https://scryfall.com/)** (`oracle_cards`, `oracle_tags`, `cards.scryfall.io`). Please respect Scryfall's bulk-data guidelines and refresh at most daily/weekly rather than polling on every query.
 - Optional synergy pulls use **[EDHREC](https://edhrec.com/)** JSON pages (cached locally for 24 hours by default; pass `--no-cache` to disable disk caching).
-- Optional combo and bracket checks use **[Commander Spellbook](https://commanderspellbook.com/)**.
+- Local and live combo checks use **[Commander Spellbook](https://commanderspellbook.com/)**; the static web app distributes a compact derived variant index (`SLCB` v1, linking directly to Commander Spellbook for full combo steps and prerequisites).
 - `scrylens` is unofficial Fan Content permitted under the Wizards of the Coast Fan Content Policy. Not approved/endorsed by Wizards. Portions of the materials used are property of Wizards of the Coast. ©Wizards of the Coast LLC.
 
 ---

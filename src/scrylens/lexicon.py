@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 _LEXICON_PATH = Path(__file__).resolve().parent / "data" / "mtg_lexicon.json"
+_TAG_PHRASES_PATH = Path(__file__).resolve().parent / "data" / "tag_phrases.json"
 
 _WORD_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 _DESC_STOPWORDS = frozenset({
@@ -124,6 +127,225 @@ def _find_subseq_spans(haystack: list[str], needle: list[str]) -> list[tuple[int
     return spans
 
 
+_PHRASE_STOPWORDS = frozenset({
+    "a", "an", "and", "any", "are", "as", "at", "be", "but", "by", "can", "card", "cards",
+    "each", "effect", "effects", "for", "from", "get", "has", "have", "i", "in", "into",
+    "is", "it", "its", "let", "make", "me", "more", "my", "of", "on", "or", "other",
+    "out", "per", "piece", "some", "something", "that", "the", "their", "them", "they",
+    "thing", "things", "this", "to", "up", "way", "ways", "when", "whenever", "with",
+    "you", "your",
+})
+
+# General everyday-player -> canonical-MTG token normalizer for Tag-Phrase BM25
+_PHRASE_SYNONYMS: dict[str, str] = {
+    "enemies": "opponent",
+    "enemy": "opponent",
+    "foe": "opponent",
+    "foes": "opponent",
+    "opponents": "opponent",
+    "players": "player",
+    "everyone": "player",
+    "anyone": "player",
+    "decks": "library",
+    "deck": "library",
+    "libraries": "library",
+    "swing": "attack",
+    "swings": "attack",
+    "swinging": "attack",
+    "attacks": "attack",
+    "attacking": "attack",
+    "attackers": "attack",
+    "attacker": "attack",
+    "battle": "combat",
+    "sac": "sacrifice",
+    "sacs": "sacrifice",
+    "saccing": "sacrifice",
+    "sacrificing": "sacrifice",
+    "board": "battlefield",
+    "table": "battlefield",
+    "wrath": "wipe",
+    "wipes": "wipe",
+    "wiping": "wipe",
+    "hits": "damage",
+    "hit": "damage",
+    "dead": "die",
+    "dies": "die",
+    "dying": "die",
+    "death": "die",
+    "creatures": "creature",
+    "permanents": "permanent",
+    "artifacts": "artifact",
+    "enchantments": "enchantment",
+    "graveyards": "graveyard",
+    "spells": "spell",
+    "lands": "land",
+    "tokens": "token",
+    "counters": "counter",
+    "abilities": "ability",
+    "triggers": "trigger",
+    "triggering": "trigger",
+    "turns": "turn",
+    "hands": "hand",
+    "targets": "target",
+    "blockers": "block",
+    "blocking": "block",
+    "blocks": "block",
+    "blocked": "block",
+    "searching": "search",
+    "searches": "search",
+    "casting": "cast",
+    "casts": "cast",
+    "entering": "enter",
+    "enters": "enter",
+    "tapping": "tap",
+    "taps": "tap",
+    "gaining": "gain",
+    "gains": "gain",
+    "drawing": "draw",
+    "draws": "draw",
+    "discarding": "discard",
+    "discards": "discard",
+    "creating": "create",
+    "creates": "create",
+    "cheaper": "cheap",
+    "cheaply": "cheap",
+    "twice": "double",
+    "harmless": "vanilla",
+    "powerless": "vanilla",
+    "weak": "vanilla",
+    "stealing": "steal",
+    "stolen": "steal",
+    "protecting": "protect",
+    "protects": "protect",
+    "shield": "protect",
+    "save": "protect",
+    "preventing": "prevent",
+    "prevents": "prevent",
+    "stop": "prevent",
+    "stopping": "prevent",
+    "shut": "prevent",
+    "keep": "prevent",
+    "punishing": "punish",
+    "punishes": "punish",
+    "hurt": "punish",
+    "hurts": "punish",
+    "paying": "pay",
+    "pays": "pay",
+    "costing": "cost",
+    "costs": "cost",
+    "copies": "copy",
+    "duplicate": "copy",
+    "returning": "return",
+    "returns": "return",
+    "bring": "return",
+    "recover": "return",
+    "destroying": "destroy",
+    "destroys": "destroy",
+    "exiling": "exile",
+    "exiles": "exile",
+    "clearing": "clear",
+    "rid": "clear",
+    "empty": "clear",
+    "fly": "flying",
+    "instants": "instant",
+    "sorceries": "sorcery",
+    "treasures": "treasure",
+    "equipments": "equipment",
+    "nonbasics": "nonbasic",
+    "reanimate": "reanimation",
+    "resurrect": "reanimation",
+    "find": "search",
+    "fetch": "search",
+    "tutoring": "tutor",
+    "tutors": "tutor",
+    "bouncing": "bounce",
+    "send": "return",
+    "additional": "extra",
+    "another": "extra",
+    "unlimited": "nomax",
+    "maximum": "nomax",
+}
+
+
+def _phrase_tokens(s: str) -> list[str]:
+    out: list[str] = []
+    for raw in _norm_tokens(s):
+        if raw in _PHRASE_STOPWORDS:
+            continue
+        tok = _PHRASE_SYNONYMS.get(raw, raw)
+        if len(tok) < 2 or tok in _PHRASE_STOPWORDS:
+            continue
+        out.append(tok)
+    return out
+
+
+@lru_cache(maxsize=1)
+def _tag_phrase_bm25_index() -> tuple[list[tuple[str, list[set[str]]]], dict[str, float]]:
+    """Build tiny per-phrase IDF index over `tag_phrases.json` (~80 functional Scryfall tags)."""
+    raw: dict[str, list[str]] = json.loads(_TAG_PHRASES_PATH.read_text(encoding="utf-8"))
+    entries: list[tuple[str, list[set[str]]]] = []
+    df: Counter[str] = Counter()
+    for slug in sorted(raw):
+        phrase_sets: list[set[str]] = []
+        slug_toks = set(_phrase_tokens(slug.replace("-", " ")))
+        if len(slug_toks) >= 2:
+            phrase_sets.append(slug_toks)
+        tag_vocab: set[str] = set(slug_toks)
+        for ph in raw[slug]:
+            pt = set(_phrase_tokens(str(ph)))
+            if len(pt) >= 2:
+                phrase_sets.append(pt)
+                tag_vocab.update(pt)
+        if not phrase_sets:
+            continue
+        entries.append((slug, phrase_sets))
+        for t in tag_vocab:
+            df[t] += 1
+    n_docs = max(1, len(entries))
+    idf = {t: math.log(1.0 + (n_docs - d + 0.5) / (d + 0.5)) for t, d in df.items()}
+    return entries, idf
+
+
+def match_tag_phrases(query: str, *, limit: int = 2) -> list[tuple[str, float]]:
+    """Score a casual player query against per-phrase tag descriptions (high-precision IDF + phrase recall)."""
+    q_low = _clean_apostrophes((query or "").strip()).lower()
+    if q_low.startswith(("whenever ", "when ", "at the beginning ")):
+        return []
+    q_toks = _phrase_tokens(q_low)
+    if len(q_toks) < 2:
+        return []
+    entries, idf = _tag_phrase_bm25_index()
+    q_uniq = set(q_toks)
+    scored: list[tuple[float, float, str]] = []
+    for slug, phrase_sets in entries:
+        best_sc = 0.0
+        best_cov = 0.0
+        for pset in phrase_sets:
+            ov = q_uniq & pset
+            if len(ov) < 2:
+                continue
+            cov = len(ov) / len(pset)
+            if cov < 0.55:
+                continue
+            idf_sum = sum(idf.get(t, 0.0) for t in ov)
+            sc = idf_sum * (0.65 + 0.35 * cov)
+            if sc > best_sc:
+                best_sc = sc
+                best_cov = cov
+        if best_sc >= 4.2:
+            scored.append((best_sc, best_cov, slug))
+    if not scored:
+        return []
+    scored.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    best = scored[0][0]
+    out: list[tuple[str, float]] = []
+    for rank, (sc, _cov, slug) in enumerate(scored[:limit]):
+        if rank > 0 and sc < 0.78 * best:
+            break
+        out.append((slug, 0.90 if rank == 0 else 0.70))
+    return out
+
+
 def expand_concept_query(
     query: str,
     *,
@@ -184,6 +406,10 @@ def expand_concept_query(
             if slug:
                 claimed.append((i, i + span))
                 _add_tag(slug, 1.0 if span >= 2 else 0.7)
+
+    # 2.5 Tag-Phrase Expansion matcher (high-precision per-phrase IDF + coverage; bridges casual phrasing to tags)
+    for slug_cand, w_ph in match_tag_phrases(clean, limit=2):
+        _add_tag(slug_cand, w_ph)
 
     # 3. High-precision Scryfall tag description matching (requires >=2 distinct content words matching)
     if tag_descs and not tag_weights:

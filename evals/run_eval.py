@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from scrylens import Scrylens
+from scrylens import lexicon as lex_mod
 
 
 def _dcg(rels: list[int]) -> float:
@@ -299,6 +300,27 @@ def summarize(label: str, queries: list[dict[str, Any]], results: dict[str, list
     ov_pol = sum(r["pol_clean10"] for r in pol_rows) / max(1, len(pol_rows))
     print("-" * 68)
     print(f"{'OVERALL':<14} {n_all:>4} {ov_mrr:>7.3f} {ov_ndcg:>9.3f} {ov_rec:>8.3f} {ov_pol:>12.3f}")
+
+    # Honest non-overlapping paraphrase slice (queries NOT hitting any shipped tag phrase!)
+    para_non_ov = [
+        sc
+        for q, sc, _ in all_rows
+        if q["category"] == "paraphrase" and not lex_mod.match_tag_phrases(q.get("concept") or "")
+    ]
+    para_ov = [
+        sc
+        for q, sc, _ in all_rows
+        if q["category"] == "paraphrase" and lex_mod.match_tag_phrases(q.get("concept") or "")
+    ]
+    if para_non_ov and para_ov:
+        print(
+            f"  paraphrase split -> tag-phrase hit (n={len(para_ov)}): "
+            f"MRR={sum(r['mrr'] for r in para_ov) / len(para_ov):.3f}, "
+            f"NDCG@10={sum(r['ndcg10'] for r in para_ov) / len(para_ov):.3f} | "
+            f"no tag-phrase hit (n={len(para_non_ov)}): "
+            f"MRR={sum(r['mrr'] for r in para_non_ov) / len(para_non_ov):.3f}, "
+            f"NDCG@10={sum(r['ndcg10'] for r in para_non_ov) / len(para_non_ov):.3f}"
+        )
 
     if show_worst > 0:
         print(f"\nWorst {show_worst} queries ({label}):")

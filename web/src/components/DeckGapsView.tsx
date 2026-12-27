@@ -1,14 +1,17 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   Compass,
   Copy,
+  ExternalLink,
   FileUp,
   Layers,
+  Loader2,
   Share2,
   Sparkles,
   Trash2,
+  Zap,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -25,13 +28,18 @@ import {
   ROLE_LABELS,
   ROLE_TARGETS,
 } from "@/lib/deckCodec";
-import type { CommittedDeck, GapQuerySpec } from "@/lib/types";
+import type { ComboHit, CommittedDeck, DeckCombosReport, GapQuerySpec } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 interface DeckGapsViewProps {
   deckText: string;
   onDeckTextChange: (next: string) => void;
   committedDeck: CommittedDeck | null;
+  deckCombos: DeckCombosReport | null;
+  combosLoading: boolean;
+  combosError: string;
+  hasCombosManifest: boolean;
+  onRetryCombos: () => void;
   onAnalyze: () => Promise<string | null>;
   onLoadFile: (text: string) => Promise<string | null>;
   onLoadSample: () => Promise<void>;
@@ -50,10 +58,25 @@ const COLOR_BAR_CLS: Record<string, string> = {
   G: "bg-[#48b863]",
 };
 
+const SPELLBOOK_TAG_LABELS: Record<string, string> = {
+  R: "Ruthless (cEDH / Bracket 5)",
+  S: "Spicy (Optimized / Bracket 4)",
+  E: "Exhibition (Upgraded / Bracket 3)",
+  C: "Core (Bracket 2)",
+  P: "Precon-level",
+  O: "Oddball / Casual",
+  B: "Bans / Special",
+};
+
 export function DeckGapsView({
   deckText,
   onDeckTextChange,
   committedDeck,
+  deckCombos,
+  combosLoading,
+  combosError,
+  hasCombosManifest,
+  onRetryCombos,
   onAnalyze,
   onLoadFile,
   onLoadSample,
@@ -67,6 +90,15 @@ export function DeckGapsView({
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [expandedRole, setExpandedRole] = useState<string | null>(null);
   const [shareFallbackUrl, setShareFallbackUrl] = useState<string>("");
+  const [comboTab, setComboTab] = useState<"present" | "conditional" | "one_card_away">("present");
+
+  useEffect(() => {
+    if (!deckCombos) return;
+    if (deckCombos.present_count > 0) setComboTab("present");
+    else if (deckCombos.one_card_away_count > 0) setComboTab("one_card_away");
+    else if (deckCombos.conditional_count > 0) setComboTab("conditional");
+    else setComboTab("present");
+  }, [deckCombos]);
 
   const isDirty = Boolean(committedDeck && deckText.trim() !== committedDeck.text);
 
@@ -413,6 +445,194 @@ export function DeckGapsView({
               )}
             </CardContent>
           </Card>
+
+          {/* Local Commander Spellbook Combos */}
+          {hasCombosManifest && (
+            <Card id="deck-combos-card">
+              <CardHeader className="flex flex-col gap-2 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <CardTitle className="flex items-center gap-2 text-base">
+                    <Zap className="size-4 text-amber-500" />
+                    Commander Spellbook Combos (Local)
+                  </CardTitle>
+                  <CardDescription className="mt-0.5 text-xs">
+                    {deckCombos
+                      ? `Scanned ${deckCombos.n_variants_indexed.toLocaleString()} Commander-legal variants locally (snapshot ${deckCombos.snapshot_date || "cached"}).`
+                      : "Scanning local Commander Spellbook index…"}
+                  </CardDescription>
+                </div>
+                {deckCombos && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={comboTab === "present" ? "secondary" : "outline"}
+                      onClick={() => setComboTab("present")}
+                      className="h-7 gap-1.5 text-xs"
+                    >
+                      Present
+                      <Badge
+                        variant={deckCombos.two_card_present_count > 0 ? "destructive" : "secondary"}
+                        className="h-4 px-1.5 text-[10px]"
+                      >
+                        {deckCombos.present_count}
+                      </Badge>
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={comboTab === "conditional" ? "secondary" : "outline"}
+                      onClick={() => setComboTab("conditional")}
+                      className="h-7 gap-1.5 text-xs"
+                    >
+                      Conditional
+                      <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
+                        {deckCombos.conditional_count}
+                      </Badge>
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={comboTab === "one_card_away" ? "secondary" : "outline"}
+                      onClick={() => setComboTab("one_card_away")}
+                      className="h-7 gap-1.5 text-xs"
+                    >
+                      1-Card Away
+                      <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
+                        {deckCombos.one_card_away_count}
+                      </Badge>
+                    </Button>
+                  </div>
+                )}
+              </CardHeader>
+
+              <CardContent className="space-y-3">
+                {combosLoading ? (
+                  <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
+                    <Loader2 className="size-3.5 animate-spin" />
+                    Loading local Commander Spellbook combo pack…
+                  </div>
+                ) : combosError ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive dark:text-rose-300">
+                    <span>{combosError}</span>
+                    <Button type="button" variant="outline" size="sm" onClick={onRetryCombos} className="h-7 text-xs">
+                      Retry
+                    </Button>
+                  </div>
+                ) : deckCombos ? (
+                  (() => {
+                    const activeList: ComboHit[] =
+                      comboTab === "present"
+                        ? deckCombos.present
+                        : comboTab === "conditional"
+                        ? deckCombos.conditional
+                        : deckCombos.one_card_away;
+                    return (
+                      <>
+                        {deckCombos.two_card_present_count > 0 && (
+                          <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300">
+                            <AlertTriangle className="size-3.5 shrink-0" />
+                            <span>
+                              Detected {deckCombos.two_card_present_count} 2-card Spellbook combo
+                              {deckCombos.two_card_present_count === 1 ? "" : "s"} in this decklist (and{" "}
+                              {deckCombos.two_card_completer_count} card
+                              {deckCombos.two_card_completer_count === 1 ? "" : "s"} one card away — some require notable prerequisites; click Steps to verify).
+                            </span>
+                          </div>
+                        )}
+                        {activeList.length === 0 ? (
+                          <p className="py-1 text-xs text-muted-foreground">
+                            {comboTab === "present"
+                              ? "No exact Commander Spellbook combos detected in this decklist."
+                              : comboTab === "conditional"
+                              ? "No template-conditional combos matched."
+                              : "No in-color-identity 1-card-away combos matched."}
+                          </p>
+                        ) : (
+                          <div className="divide-y divide-border">
+                            {activeList.map((c) => (
+                              <div
+                                key={`${c.state}-${c.id}-${c.cards.join("|")}`}
+                                className="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-0.5 last:pb-0.5"
+                              >
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {c.cards.map((nm, ci) => {
+                                      const isMissing = Boolean(c.missing_card && c.missing_card === nm);
+                                      return (
+                                        <Button
+                                          key={`${nm}-${ci}`}
+                                          type="button"
+                                          variant={isMissing ? "secondary" : "outline"}
+                                          size="sm"
+                                          onClick={(e) => onInspectRoleCards(c.cards, ci, e.currentTarget)}
+                                          className={cn(
+                                            "h-6 px-2 text-xs font-medium",
+                                            isMissing &&
+                                              "border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                                          )}
+                                          title={isMissing ? "Missing piece (1 card away)" : "Click to inspect card"}
+                                        >
+                                          {isMissing ? `+ ${nm}` : nm}
+                                        </Button>
+                                      );
+                                    })}
+                                    {c.n_cards === 2 && !c.has_template && (
+                                      <Badge
+                                        variant="outline"
+                                        className="border-amber-500/40 bg-amber-500/10 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
+                                      >
+                                        2-card
+                                      </Badge>
+                                    )}
+                                    {c.bracket_tag && (
+                                      <Badge
+                                        variant="secondary"
+                                        title={SPELLBOOK_TAG_LABELS[c.bracket_tag] || `Commander Spellbook tag ${c.bracket_tag}`}
+                                        className="px-1.5 py-0 font-mono text-[10px]"
+                                      >
+                                        Tag {c.bracket_tag}
+                                      </Badge>
+                                    )}
+                                    {c.has_notable_prereq && (
+                                      <Badge variant="outline" className="px-1.5 py-0 text-[10px] text-muted-foreground">
+                                        Prereq
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <p className="m-0 text-xs text-muted-foreground">{c.result}</p>
+                                </div>
+                                {c.url && (
+                                  <Button type="button" variant="ghost" size="sm" asChild className="h-7 shrink-0 gap-1 px-2 text-xs">
+                                    <a href={c.url} target="_blank" rel="noopener noreferrer">
+                                      Steps
+                                      <ExternalLink className="size-3" />
+                                    </a>
+                                  </Button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        <p className="m-0 pt-1 text-[11px] text-muted-foreground">
+                          Combo index powered by{" "}
+                          <a
+                            href="https://commanderspellbook.com/"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline hover:text-foreground"
+                          >
+                            Commander Spellbook
+                          </a>
+                          . Click <strong>Steps</strong> to verify exact prerequisites and lines on Commander Spellbook.
+                        </p>
+                      </>
+                    );
+                  })()
+                ) : null}
+              </CardContent>
+            </Card>
+          )}
 
           {/* Role Coverage */}
           <Card>

@@ -7,6 +7,204 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 const LEXICON_JSON: &str = include_str!("../../src/scrylens/data/mtg_lexicon.json");
+const TAG_PHRASES_JSON: &str = include_str!("../../src/scrylens/data/tag_phrases.json");
+
+struct TagPhraseEntry {
+    slug: String,
+    phrase_sets: Vec<HashSet<String>>,
+}
+
+struct TagPhraseIndex {
+    entries: Vec<TagPhraseEntry>,
+    idf: HashMap<String, f32>,
+}
+
+const PHRASE_STOPWORDS: &[&str] = &[
+    "a", "an", "and", "any", "are", "as", "at", "be", "but", "by", "can", "card", "cards",
+    "each", "effect", "effects", "for", "from", "get", "has", "have", "i", "in", "into",
+    "is", "it", "its", "let", "make", "me", "more", "my", "of", "on", "or", "other",
+    "out", "per", "piece", "some", "something", "that", "the", "their", "them", "they",
+    "thing", "things", "this", "to", "up", "way", "ways", "when", "whenever", "with",
+    "you", "your",
+];
+
+fn map_phrase_synonym(w: &str) -> &str {
+    match w {
+        "enemies" | "enemy" | "foe" | "foes" | "opponents" => "opponent",
+        "players" | "everyone" | "anyone" => "player",
+        "decks" | "deck" | "libraries" => "library",
+        "swing" | "swings" | "swinging" | "attacks" | "attacking" | "attackers" | "attacker" => "attack",
+        "battle" => "combat",
+        "sac" | "sacs" | "saccing" | "sacrificing" => "sacrifice",
+        "board" | "table" => "battlefield",
+        "wrath" | "wipes" | "wiping" => "wipe",
+        "hits" | "hit" => "damage",
+        "dead" | "dies" | "dying" | "death" => "die",
+        "creatures" => "creature",
+        "permanents" => "permanent",
+        "artifacts" => "artifact",
+        "enchantments" => "enchantment",
+        "graveyards" => "graveyard",
+        "spells" => "spell",
+        "lands" => "land",
+        "tokens" => "token",
+        "counters" => "counter",
+        "abilities" => "ability",
+        "triggers" | "triggering" => "trigger",
+        "turns" => "turn",
+        "hands" => "hand",
+        "targets" => "target",
+        "blockers" | "blocking" | "blocks" | "blocked" => "block",
+        "searching" | "searches" | "find" | "fetch" => "search",
+        "casting" | "casts" => "cast",
+        "entering" | "enters" => "enter",
+        "tapping" | "taps" => "tap",
+        "gaining" | "gains" => "gain",
+        "drawing" | "draws" => "draw",
+        "discarding" | "discards" => "discard",
+        "creating" | "creates" => "create",
+        "cheaper" | "cheaply" => "cheap",
+        "twice" => "double",
+        "harmless" | "powerless" | "weak" => "vanilla",
+        "stealing" | "stolen" => "steal",
+        "protecting" | "protects" | "shield" | "save" => "protect",
+        "preventing" | "prevents" | "stop" | "stopping" | "shut" | "keep" => "prevent",
+        "punishing" | "punishes" | "hurt" | "hurts" => "punish",
+        "paying" | "pays" => "pay",
+        "costing" | "costs" => "cost",
+        "copies" | "duplicate" => "copy",
+        "returning" | "returns" | "bring" | "recover" | "send" => "return",
+        "destroying" | "destroys" => "destroy",
+        "exiling" | "exiles" => "exile",
+        "clearing" | "rid" | "empty" => "clear",
+        "fly" => "flying",
+        "instants" => "instant",
+        "sorceries" => "sorcery",
+        "treasures" => "treasure",
+        "equipments" => "equipment",
+        "nonbasics" => "nonbasic",
+        "reanimate" | "resurrect" => "reanimation",
+        "tutoring" | "tutors" => "tutor",
+        "bouncing" => "bounce",
+        "additional" | "another" => "extra",
+        "unlimited" | "maximum" => "nomax",
+        other => other,
+    }
+}
+
+fn extract_phrase_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in extract_norm_words(s) {
+        if PHRASE_STOPWORDS.contains(&raw.as_str()) {
+            continue;
+        }
+        let tok = map_phrase_synonym(&raw);
+        if tok.len() < 2 || PHRASE_STOPWORDS.contains(&tok) {
+            continue;
+        }
+        out.push(tok.to_string());
+    }
+    out
+}
+
+fn tag_phrase_index() -> &'static TagPhraseIndex {
+    static TP: OnceLock<TagPhraseIndex> = OnceLock::new();
+    TP.get_or_init(|| {
+        let raw: HashMap<String, Vec<String>> =
+            serde_json::from_str(TAG_PHRASES_JSON).expect("embedded tag_phrases.json must be valid JSON");
+        let mut slugs: Vec<String> = raw.keys().cloned().collect();
+        slugs.sort();
+        let mut entries = Vec::with_capacity(slugs.len());
+        let mut df: HashMap<String, u32> = HashMap::new();
+        for slug in slugs {
+            let mut phrase_sets: Vec<HashSet<String>> = Vec::new();
+            let slug_toks: HashSet<String> = extract_phrase_tokens(&slug.replace('-', " ")).into_iter().collect();
+            let mut tag_vocab: HashSet<String> = slug_toks.clone();
+            if slug_toks.len() >= 2 {
+                phrase_sets.push(slug_toks);
+            }
+            if let Some(phrases) = raw.get(&slug) {
+                for ph in phrases {
+                    let pt: HashSet<String> = extract_phrase_tokens(ph).into_iter().collect();
+                    if pt.len() >= 2 {
+                        tag_vocab.extend(pt.iter().cloned());
+                        phrase_sets.push(pt);
+                    }
+                }
+            }
+            if phrase_sets.is_empty() {
+                continue;
+            }
+            for t in tag_vocab {
+                *df.entry(t).or_insert(0) += 1;
+            }
+            entries.push(TagPhraseEntry { slug, phrase_sets });
+        }
+        let n_docs = entries.len().max(1) as f64;
+        let mut idf = HashMap::with_capacity(df.len());
+        for (t, d) in df {
+            let v = (1.0 + (n_docs - (d as f64) + 0.5) / ((d as f64) + 0.5)).ln() as f32;
+            idf.insert(t, v);
+        }
+        TagPhraseIndex { entries, idf }
+    })
+}
+
+fn match_tag_phrases(query: &str, limit: usize) -> Vec<(&'static str, f32)> {
+    let q_low = clean_apostrophes(query.trim()).to_ascii_lowercase();
+    if q_low.starts_with("whenever ") || q_low.starts_with("when ") || q_low.starts_with("at the beginning ") {
+        return Vec::new();
+    }
+    let q_toks = extract_phrase_tokens(&q_low);
+    if q_toks.len() < 2 {
+        return Vec::new();
+    }
+    let idx = tag_phrase_index();
+    let q_uniq: HashSet<&str> = q_toks.iter().map(String::as_str).collect();
+    let mut scored: Vec<(f32, f32, &'static str)> = Vec::new();
+    for entry in &idx.entries {
+        let mut best_sc = 0.0f32;
+        let mut best_cov = 0.0f32;
+        for pset in &entry.phrase_sets {
+            let mut hits = 0usize;
+            let mut idf_sum = 0.0f32;
+            for tok in pset {
+                if q_uniq.contains(tok.as_str()) {
+                    hits += 1;
+                    idf_sum += idx.idf.get(tok.as_str()).copied().unwrap_or(0.0);
+                }
+            }
+            if hits < 2 {
+                continue;
+            }
+            let cov = (hits as f32) / (pset.len() as f32);
+            if cov < 0.55 {
+                continue;
+            }
+            let sc = idf_sum * (0.65 + 0.35 * cov);
+            if sc > best_sc {
+                best_sc = sc;
+                best_cov = cov;
+            }
+        }
+        if best_sc >= 4.2 {
+            scored.push((best_sc, best_cov, entry.slug.as_str()));
+        }
+    }
+    if scored.is_empty() {
+        return Vec::new();
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(b.2)));
+    let best = scored[0].0;
+    let mut out = Vec::new();
+    for (rank, (sc, _cov, slug)) in scored.into_iter().take(limit).enumerate() {
+        if rank > 0 && sc < 0.78 * best {
+            break;
+        }
+        out.push((slug, if rank == 0 { 0.90 } else { 0.70 }));
+    }
+    out
+}
 
 #[derive(Debug, Deserialize)]
 struct LexiconEntry {
@@ -339,6 +537,11 @@ pub fn expand_concept_query(pack: &Pack, query: &str) -> QueryExpansion {
                 add_tag(&cand, if span >= 2 { 1.0 } else { 0.7 });
             }
         }
+    }
+
+    // 2.5 Tag-Phrase Expansion matcher (high-precision per-phrase IDF + coverage)
+    for (slug_cand, w_ph) in match_tag_phrases(&clean, 2) {
+        add_tag(slug_cand, w_ph);
     }
 
     // 3. High-precision Scryfall tag description matching when no direct tag/lexicon matched

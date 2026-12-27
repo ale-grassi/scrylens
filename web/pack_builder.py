@@ -28,6 +28,7 @@ from scrylens.cards import (
     card_pt_loyalty,
     filter_commander_paper_cards,
 )
+from scrylens.combos import build_slcb_bytes
 from scrylens.config import CachePaths
 from scrylens.decklist import _can_be_single_commander, _is_the_doctor, _partner_profile
 from scrylens.find import front_stat
@@ -544,6 +545,34 @@ def build_site_bundle(
         else {}
     )
 
+    # Optional local Commander Spellbook binary combo pack (`combos-<sha12>.bin.gz`)
+    for old_c in out.glob("combos-*.bin.gz"):
+        old_c.unlink()
+    combos_meta: dict[str, Any] | None = None
+    paths = CachePaths.from_dir(cache_dir)
+    if paths.spellbook_variants_gz.exists():
+        try:
+            slcb_raw, cmeta = build_slcb_bytes(
+                cache_dir=cache_dir,
+                card_keys_sha12=str(meta["card_keys_sha12"]),
+            )
+            slcb_gz = gzip.compress(slcb_raw, compresslevel=9, mtime=0)
+            csha = hashlib.sha256(slcb_gz).hexdigest()[:12]
+            cfile = f"combos-{csha}.bin.gz"
+            (out / cfile).write_bytes(slcb_gz)
+            combos_meta = {
+                "file": cfile,
+                "raw_bytes": len(slcb_raw),
+                "gzip_bytes": len(slcb_gz),
+                "sha256_12": csha,
+                "n_variants": cmeta["n_variants"],
+                "n_two_card_exact": cmeta["n_two_card_exact"],
+                "snapshot_date": cmeta["snapshot_date"],
+                "card_keys_sha12": cmeta["card_keys_sha12"],
+            }
+        except Exception as exc:
+            print(f"[warn] Skipping Spellbook combo pack export ({exc}).", file=sys.stderr)
+
     # Copy public runtime assets (worker.js, sample-deck.txt) without touching Vite's built index.html / assets/
     src_web = Path(web_src_dir) if web_src_dir is not None else Path(__file__).resolve().parent
     public_dir = src_web / "public"
@@ -581,6 +610,7 @@ def build_site_bundle(
         "wasm_file": wasm_filename,
         "wasm_bytes": wasm_bytes_len,
         "models": models_meta,
+        **({"combos": combos_meta} if combos_meta is not None else {}),
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if not (out / "index.html").exists():
@@ -611,10 +641,15 @@ def main() -> None:
     if "potion" in manifest.get("models", {}):
         m_parts.append(f"potion={manifest['models']['potion']['total_gzip_bytes'] / 1e6:.2f}MB gz")
     m_str = f" | models: {', '.join(m_parts)}" if m_parts else ""
+    c_str = (
+        f" | combos={manifest['combos']['n_variants']:,} ({manifest['combos']['gzip_bytes'] / 1e3:.0f} KB gz)"
+        if manifest.get("combos")
+        else ""
+    )
     print(
         f"Built {manifest['pack_file']}: {manifest['n_cards']:,} cards, {manifest['n_tags']:,} tags | "
         f"raw={manifest['pack_raw_bytes'] / 1e6:.2f} MB, gzip={manifest['pack_gzip_bytes'] / 1e6:.2f} MB | "
-        f"wasm={manifest['wasm_file']} ({manifest['wasm_bytes'] / 1e3:.1f} KB){m_str}"
+        f"wasm={manifest['wasm_file']} ({manifest['wasm_bytes'] / 1e3:.1f} KB){m_str}{c_str}"
     )
 
 

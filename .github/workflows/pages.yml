@@ -48,7 +48,6 @@ jobs:
           key: hf-potion-retrieval-32m-v1
 
       - name: Cache daily Scryfall bulk snapshot (pushes only)
-        if: github.event_name == 'push'
         id: scry
         run: echo "day=$(date -u +%F)" >> "$GITHUB_ENV"
 
@@ -59,9 +58,27 @@ jobs:
           path: .scry_cache
           key: scry-bulk-v2-${{ env.day }}
 
+      - name: Restore last good Commander Spellbook bulk snapshot (outage fallback)
+        uses: actions/cache@v4
+        with:
+          path: .scry_cache/spellbook-variants.json.gz
+          key: spellbook-combos-v1-${{ env.day }}
+          restore-keys: spellbook-combos-v1-
+
       - name: Refresh Scryfall Oracle Cards, Tags & live Game Changers
         if: github.event_name != 'push' || steps.scry-cache.outputs.cache-hit != 'true'
         run: uv run scrylens refresh --skip-embeddings
+
+      - name: Refresh Commander Spellbook bulk combos (non-fatal on upstream outage)
+        run: |
+          uv run python -c '
+          import sys
+          from scrylens.combos import download_spellbook_variants
+          try:
+              download_spellbook_variants(force=True)
+          except Exception as exc:
+              print(f"::warning::Commander Spellbook refresh failed ({exc}); continuing with cached copy if available.", file=sys.stderr)
+          '
 
       - name: Build aligned SVD-192 & Potion-32M embeddings (when stale or missing)
         run: uv run python -c "from scrylens.refresh import rebuild_embeddings; print(rebuild_embeddings())"
@@ -90,7 +107,7 @@ jobs:
       - name: Build static pack & GitHub Pages bundle
         run: uv run python web/pack_builder.py --out web/dist
 
-      - name: Verify SVD-192 & Potion-32M models were exported
+      - name: Verify SVD-192, Potion-32M & Spellbook combos were exported
         run: |
           uv run python -c '
           import json, pathlib, sys
@@ -100,6 +117,11 @@ jobs:
           if missing:
               sys.exit(f"Missing expected browser models in manifest.json: {missing}")
           print("Verified models:", {k: v.get("gzip_bytes") or v.get("total_gzip_bytes") for k, v in models.items()})
+          combos = m.get("combos")
+          if combos and combos.get("n_variants", 0) >= 50000:
+              print("Verified combos:", combos)
+          else:
+              print("::warning::Spellbook combos pack was omitted or incomplete (upstream may have been unavailable).", file=sys.stderr)
           '
 
       - uses: actions/configure-pages@v5

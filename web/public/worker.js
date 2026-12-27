@@ -2,6 +2,7 @@
 // and opt-in async model loader (`SVD-192` + `Potion-32M` with pure-JS WordPiece tokenization).
 const PACK_CACHE_NAME = "scrylens-packs-v1";
 const MODEL_CACHE_NAME = "scrylens-models-v1";
+const COMBO_CACHE_NAME = "scrylens-combos-v1";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -14,6 +15,10 @@ let nCards = 0;
 let potionVocab = null;
 let potionUnkId = 1;
 let potionLoaded = false;
+
+// Lazy on-demand local Commander Spellbook combo pack state (0 bytes on cold boot)
+let combosLoaded = false;
+let combosLoadPromise = null;
 
 // Per-model concurrency & cancellation guards
 const modelLoadGen = { svd: 0, potion: 0 };
@@ -383,6 +388,143 @@ async function fetchModelGzipBytes(filename, prefix, expectedGzipBytes, expected
   return { gz, fromCache: false };
 }
 
+async function pruneStaleCombosCache(manifest) {
+  if (!("caches" in self)) return;
+  try {
+    if (!(await caches.has(COMBO_CACHE_NAME))) return;
+    const cache = await caches.open(COMBO_CACHE_NAME);
+    const curFile = manifest && manifest.combos && manifest.combos.file ? manifest.combos.file : "";
+    const keys = await cache.keys();
+    let remaining = 0;
+    for (const k of keys) {
+      const base = new URL(k.url).pathname.split("/").pop() || "";
+      if (!curFile || base !== curFile) {
+        await cache.delete(k);
+      } else {
+        remaining += 1;
+      }
+    }
+    if (remaining === 0) {
+      await caches.delete(COMBO_CACHE_NAME);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function fetchComboGzipBytes(filename, expectedSha12) {
+  const url = new URL(`./${filename}`, self.location.href).href;
+  let cache = null;
+  if ("caches" in self) {
+    try {
+      cache = await caches.open(COMBO_CACHE_NAME);
+      const cached = await cache.match(url);
+      if (cached) {
+        const gz = new Uint8Array(await cached.arrayBuffer());
+        if (gz.byteLength > 0) {
+          const gotHash = expectedSha12 ? await sha256Hex12(gz) : null;
+          if (!expectedSha12 || !gotHash || gotHash === expectedSha12) {
+            return { gz, fromCache: true };
+          }
+        }
+        await cache.delete(url);
+      }
+    } catch {
+      cache = null;
+    }
+  }
+
+  const resp = await fetch(url);
+  if (resp.status === 404) {
+    try {
+      const mResp = await fetch("./manifest.json", { cache: "no-cache" });
+      if (mResp.ok) {
+        const fresh = await mResp.json();
+        if (
+          !currentManifest ||
+          fresh.pack_file !== currentManifest.pack_file ||
+          JSON.stringify(fresh.combos || {}) !== JSON.stringify(currentManifest.combos || {})
+        ) {
+          const err = new Error(
+            "A newer card pack was deployed while this tab was open — reload the page to check combos."
+          );
+          err.staleManifest = true;
+          throw err;
+        }
+      }
+    } catch (e) {
+      if (e && e.staleManifest) throw e;
+    }
+    throw new Error(`HTTP 404 fetching ${filename}`);
+  }
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} fetching ${filename}`);
+  }
+  const gz = new Uint8Array(await resp.arrayBuffer());
+  if (expectedSha12) {
+    const gotHash = await sha256Hex12(gz);
+    if (gotHash && gotHash !== expectedSha12) {
+      throw new Error(`Integrity check failed for ${filename} (expected ${expectedSha12}, got ${gotHash})`);
+    }
+  }
+  if (cache) {
+    try {
+      await cache.put(
+        url,
+        new Response(gz, {
+          headers: {
+            "Content-Type": "application/gzip",
+            "Content-Length": String(gz.byteLength),
+          },
+        })
+      );
+      const keys = await cache.keys();
+      for (const k of keys) {
+        if (k.url !== url) await cache.delete(k);
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return { gz, fromCache: false };
+}
+
+async function ensureCombosLoaded() {
+  if (combosLoaded) return true;
+  if (combosLoadPromise) return combosLoadPromise;
+  const spec = currentManifest && currentManifest.combos;
+  if (!spec || !spec.file) {
+    throw new Error("Local Commander Spellbook combo pack is not included in this build.");
+  }
+  combosLoadPromise = (async () => {
+    const first = await fetchComboGzipBytes(spec.file, spec.sha256_12 || "");
+    let raw;
+    try {
+      raw = await gunzipBytes(first.gz);
+    } catch (err) {
+      if (!first.fromCache) throw err;
+      if ("caches" in self) {
+        try {
+          const cache = await caches.open(COMBO_CACHE_NAME);
+          await cache.delete(new URL(`./${spec.file}`, self.location.href).href);
+        } catch {
+          // ignore
+        }
+      }
+      const retry = await fetchComboGzipBytes(spec.file, spec.sha256_12 || "");
+      raw = await gunzipBytes(retry.gz);
+    }
+    const info = callOwned("load_combos_owned", raw);
+    combosLoaded = true;
+    return info;
+  })();
+  try {
+    return await combosLoadPromise;
+  } finally {
+    combosLoadPromise = null;
+  }
+}
+
 async function fetchDecompressedModel(filename, prefix, expectedGzipBytes, expectedSha12, signal, onChunk) {
   const first = await fetchModelGzipBytes(filename, prefix, expectedGzipBytes, expectedSha12, signal, onChunk);
   try {
@@ -726,6 +868,8 @@ async function initEngine() {
   wasm = inst.exports;
   potionVocab = null;
   potionLoaded = false;
+  combosLoaded = false;
+  combosLoadPromise = null;
 
   // Load binary SLPK pack (fast parse -> immediately enables name/tag/gaps)
   const pPtr = writeBytes(packBytes);
@@ -754,6 +898,7 @@ async function initEngine() {
   if (brc !== 0) throw new Error(stats.error || "Failed to build search index");
   stats.build_ms = Math.round(performance.now() - t0);
   const cachedModels = await inspectCachedModels(manifest);
+  await pruneStaleCombosCache(manifest);
   self.postMessage({ type: "ready", manifest, meta, stats, cachedModels });
 }
 
@@ -775,6 +920,21 @@ self.onmessage = async (ev) => {
 
   if (msg.type === "unload_model") {
     handleUnloadModel(msg.model || "all");
+    return;
+  }
+
+  if (msg.type === "ensure_combos") {
+    try {
+      const info = await ensureCombosLoaded();
+      self.postMessage({ type: "combos_ready", id: msg.id, info });
+    } catch (err) {
+      self.postMessage({
+        type: "combos_error",
+        id: msg.id,
+        error: String(err && err.message ? err.message : err),
+        staleManifest: Boolean(err && err.staleManifest),
+      });
+    }
     return;
   }
 
