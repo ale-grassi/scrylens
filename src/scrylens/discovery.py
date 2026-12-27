@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from . import find as find_mod
+from . import lexicon as lex_mod
 from . import screen as scr
 from .cards import base_name, card_oracle_text
 from .deck_sources import Deck, resolve_deck
@@ -21,7 +22,8 @@ from .index import (
 )
 
 # Reranking/tiebreak-only channels that must never inflate independent `channel_groups` agreement counts
-RERANK_ONLY_CHANNELS = frozenset({"playability_tiebreak", "bge_rerank", "same_ability_fit"})
+RERANK_ONLY_CHANNELS = frozenset({"playability_tiebreak", "bge_rerank", "same_ability_fit", "polarity_fit"})
+_REMINDER_RE = re.compile(r"\([^)]*\)")
 
 # CR 603.1 comma-bounded trigger clauses (`Whenever <trigger>, <effect>`) so effect-clause words
 # never masquerade as trigger conditions.
@@ -38,6 +40,7 @@ _TRIGGER_TAG_REGEX: dict[str, str] = {
     "cast-trigger": r"\b(?:whenever|when)\b[^,.\n]*\bcast\b",
     "magecraft": r"\b(?:whenever|when)\b[^,.\n]*\b(?:cast|copy)\b",
     "lifegain-trigger": r"\b(?:whenever|when)\b[^,.\n]*\bgains?\s+life\b",
+    "lifegain-matters": r"\b(?:whenever|when)\b[^,.\n]*\bgains?\s+life\b",
     "discard-matters": r"\b(?:whenever|when)\b[^,.\n]*\bdiscards?\b",
     "landfall": r"\b(?:whenever|when)\b[^,.\n]*\bland\b[^,.\n]*\benters?\b",
 }
@@ -116,28 +119,41 @@ def _collect_same_ability_pairs(
             trig_pats.append(_TRIGGER_TAG_REGEX[sl])
         if sl in _PAYOFF_TAG_REGEX and _PAYOFF_TAG_REGEX[sl] not in pay_pats:
             pay_pats.append(_PAYOFF_TAG_REGEX[sl])
+    subj_pat: str | None = None
     if trigger_subject == "you":
-        trig_pats.append(r"\b(?:whenever|when|at\s+the\s+beginning\s+of\s+your)\b[^.\n]*\byou\b")
+        subj_pat = (
+            r"\b(?:whenever|when)\s+you\b"
+            r"|\b(?:whenever|when)\s+(?![^,.\n]{0,60}\battacks\s+you\b)[^,.\n]{0,80}\b(?:(?<!planeswalker\s)you\s+control|under\s+your\s+control|your\s+graveyard)\b"
+            r"|\bat\s+the\s+beginning\s+of\s+your\b"
+        )
     elif trigger_subject == "opponent":
-        trig_pats.append(r"\b(?:whenever|when|at\s+the\s+beginning\s+of)\b[^.\n]*\b(?:opponent|another\s+player|each\s+player)\b")
+        subj_pat = (
+            r"\b(?:whenever|when)\b[^,.\n]{0,80}\b(?:an?\s+opponent|each\s+opponent|another\s+player|each\s+player)\b"
+            r"|\bat\s+the\s+beginning\s+of\s+(?:each|an)\s+(?:opponent|other\s+player|player)'s\b"
+        )
     if oracle_regexes and len(oracle_regexes) == 1:
-        if trig_pats and not pay_pats:
+        if (trig_pats or subj_pat) and not pay_pats:
             pay_pats.append(oracle_regexes[0])
-        elif pay_pats and not trig_pats:
+        elif pay_pats and not trig_pats and not subj_pat:
             trig_pats.append(oracle_regexes[0])
 
-    if trig_pats and pay_pats:
-        t_rx = re.compile("|".join(f"(?:{p})" for p in trig_pats), re.IGNORECASE)
+    if pay_pats:
         p_rx = re.compile("|".join(f"(?:{p})" for p in pay_pats), re.IGNORECASE)
-        pairs.append((t_rx, p_rx))
+        if trig_pats:
+            t_rx = re.compile("|".join(f"(?:{p})" for p in trig_pats), re.IGNORECASE)
+            pairs.append((t_rx, p_rx))
+        if subj_pat:
+            s_rx = re.compile(subj_pat, re.IGNORECASE)
+            pairs.append((s_rx, p_rx))
     return pairs
 
 
 def has_same_ability_fit(oracle_text: str, pairs: list[tuple[re.Pattern[str], re.Pattern[str]]]) -> bool:
-    """True if at least one single ability paragraph matches all `(a, b)` regex pairs."""
+    """True if at least one single ability paragraph matches all `(a, b)` regex pairs (reminder text stripped)."""
     if not pairs or not oracle_text:
         return False
-    abilities = [ln.strip() for ln in oracle_text.splitlines() if ln.strip() and ln.strip() != "//"]
+    cleaned = _REMINDER_RE.sub("", oracle_text)
+    abilities = [ln.strip() for ln in cleaned.splitlines() if ln.strip() and ln.strip() != "//"]
     return any(all(rx_a.search(ab) and rx_b.search(ab) for rx_a, rx_b in pairs) for ab in abilities)
 
 
@@ -346,21 +362,50 @@ def run_discovery(
     rel_score = np.zeros(sidx.n_cards, dtype=np.float32)
     has_rel_score = False
 
+    inferred_polarity: str | None = None
     if concept and concept.strip():
         qt = concept.strip()
-        s_bm25 = sidx.score_bm25(qt)
-        s_tf = sidx.score_tfidf_text(qt)
+        exp = lex_mod.expand_concept_query(
+            qt,
+            resolve_slug=sidx.tag_idx.resolve_slug,
+            tag_descs=sidx._func_tag_descs,
+        )
+        if not trigger_subject:
+            inferred_polarity = exp.polarity
+
+        qt_bm = lex_mod.normalize_query_for_bm25(qt)
+        s_bm25 = sidx.score_bm25(qt_bm)
+        s_tf = sidx.score_tfidf_text(qt_bm)
+        if exp.extra_terms:
+            s_bm25 = s_bm25 + 0.45 * sidx.score_bm25(exp.extra_terms)
+            s_tf = s_tf + 0.35 * sidx.score_tfidf_text(exp.extra_terms)
         s_pot = sidx.score_potion_text(qt)
-        s_prf_tags, inferred_tags = sidx.score_tag_prf(s_bm25, vmask, top_k_feedback=8)
+        s_lex_tags = sidx.score_tag_query(exp.tag_weights)
+        s_prf_tags, prf_tags = sidx.score_tag_prf(s_bm25, vmask, top_k_feedback=8)
+
+        # Surface lexicon-matched tags first, then PRF tags (deduped)
+        seen_inf: set[str] = set()
+        for t in list(exp.tag_weights.keys()) + prf_tags:
+            if t not in seen_inf:
+                seen_inf.add(t)
+                inferred_tags.append(t)
+            if len(inferred_tags) >= 6:
+                break
 
         bm_max = float(s_bm25[vmask].max()) if np.any(vmask) else 0.0
         if bm_max > 0:
             rel_score += 0.50 * np.maximum(0.0, s_bm25) / bm_max
-        rel_score += 0.25 * np.maximum(0.0, s_tf) + 0.15 * np.maximum(0.0, s_pot) + 0.10 * np.maximum(0.0, s_prf_tags)
+        rel_score += (
+            0.25 * np.maximum(0.0, s_tf)
+            + 0.15 * np.maximum(0.0, s_pot)
+            + 0.15 * np.maximum(0.0, s_lex_tags)
+            + 0.10 * np.maximum(0.0, s_prf_tags)
+        )
         has_rel_score = True
 
         for cname, arr, w in (
             ("concept_bm25", s_bm25, CONCEPT_RRF_WEIGHTS["bm25"]),
+            ("concept_tag_lex", s_lex_tags, 0.95),
             ("concept_potion", s_pot, CONCEPT_RRF_WEIGHTS["potion"]),
             ("concept_tfidf", s_tf, CONCEPT_RRF_WEIGHTS["tfidf"]),
             ("concept_tag_prf", s_prf_tags, CONCEPT_RRF_WEIGHTS["tag_prf"]),
@@ -483,6 +528,14 @@ def run_discovery(
             ranked_channels["same_ability_fit"] = ab_hits
             channel_weights["same_ability_fit"] = 0.85
 
+    if inferred_polarity and ranked_channels:
+        pre_pol = [ci_i for ci_i, _sc, _chs in rrf_fuse(ranked_channels, weights=channel_weights, k=rrf_k)[:220]]
+        req_bit = 1 if inferred_polarity == "you" else 2
+        pol_hits = [ci_i for ci_i in pre_pol if int(sidx._trig_bits[ci_i]) & req_bit]
+        if pol_hits:
+            ranked_channels["polarity_fit"] = pol_hits
+            channel_weights["polarity_fit"] = 0.90
+
     structured_only = (set(ranked_channels.keys()) - RERANK_ONLY_CHANNELS) == {"structured"}
     if pop_tiebreak_weight > 0 and ranked_channels and not structured_only:
         pre_rel = [ci_i for ci_i, _sc, _chs in rrf_fuse(ranked_channels, weights=channel_weights, k=rrf_k)[:100]]
@@ -491,6 +544,21 @@ def run_discovery(
             channel_weights["playability_tiebreak"] = pop_tiebreak_weight
 
     fused = rrf_fuse(ranked_channels, weights=channel_weights, k=rrf_k)
+    if inferred_polarity:
+        # Softly demote opposite-subject-ONLY trigger cards (never drops dual-trigger or static cards!)
+        adj_fused: list[tuple[int, float, dict[str, int]]] = []
+        for ci_i, sc, ch_ranks in fused:
+            tb = int(sidx._trig_bits[ci_i])
+            has_you = bool(tb & 1)
+            has_opp = bool(tb & 2)
+            has_any = bool(tb & 4)
+            is_opp_only = has_opp and not has_you and not has_any
+            is_you_only = has_you and not has_opp and not has_any
+            if (inferred_polarity == "you" and is_opp_only) or (inferred_polarity == "opponent" and is_you_only):
+                sc *= 0.55
+            adj_fused.append((ci_i, sc, ch_ranks))
+        adj_fused.sort(key=lambda x: (-x[1], -len(x[2]), min(x[2].values()), x[0]))
+        fused = adj_fused
 
     def _group_of(ch: str) -> str:
         if ch == "structured":

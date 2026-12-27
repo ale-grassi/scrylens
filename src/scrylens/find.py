@@ -27,7 +27,9 @@ PERMANENT_TYPES = ("Creature", "Artifact", "Enchantment", "Planeswalker", "Battl
 # Trigger clauses are comma-bounded (`[^,.\n]*`) per CR 603.1 (`Whenever <trigger>, <effect>`)
 # and matched after stripping parenthetical reminder text so reminder/effect clauses never match.
 TRIG_YOU_RE = re.compile(
-    r"\b(?:whenever|when)\s+you\b|\bat\s+the\s+beginning\s+of\s+your\b",
+    r"\b(?:whenever|when)\s+you\b"
+    r"|\b(?:whenever|when)\s+(?![^,.\n]{0,60}\battacks\s+you\b)[^,.\n]{0,80}\b(?:(?<!planeswalker\s)you\s+control|under\s+your\s+control|your\s+graveyard)\b"
+    r"|\bat\s+the\s+beginning\s+of\s+your\b",
     re.IGNORECASE,
 )
 TRIG_OPP_RE = re.compile(

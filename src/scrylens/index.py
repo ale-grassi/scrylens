@@ -604,9 +604,12 @@ class CardSearchIndex:
         nonland_arr = np.zeros(n, dtype=bool)
         reprint_arr = np.zeros(n, dtype=bool)
         rel_arr = np.empty(n, dtype="<U10")
+        trig_bits = np.zeros(n, dtype=np.uint8)
         tl_front_low: list[str] = []
         oid_to_idxs: dict[str, list[int]] = {}
         perm_types = ("creature", "artifact", "enchantment", "planeswalker", "battle")
+
+        from .find import matches_trigger_subject
 
         for i, c in enumerate(self.cards):
             bits = 0
@@ -617,6 +620,15 @@ class CardSearchIndex:
             gc_arr[i] = bool(c.get("game_changer", False))
             reprint_arr[i] = bool(c.get("reprint", False))
             rel_arr[i] = str(c.get("released_at") or "")[:10]
+            ot = card_oracle_text(c)
+            tb = 0
+            if matches_trigger_subject(ot, "you"):
+                tb |= 1
+            if matches_trigger_subject(ot, "opponent"):
+                tb |= 2
+            if matches_trigger_subject(ot, "any"):
+                tb |= 4
+            trig_bits[i] = tb
             tl = (c.get("type_line") or "").split(" // ")[0].lower()
             tl_front_low.append(tl)
             is_land = "land" in tl
@@ -635,8 +647,13 @@ class CardSearchIndex:
         self._nonland_arr = nonland_arr
         self._reprint_arr = reprint_arr
         self._rel_arr = rel_arr
+        self._trig_bits = trig_bits
         self._tl_front_low = tl_front_low
         self._oid_to_idxs = oid_to_idxs
+        self._func_tag_descs: dict[str, str] = {
+            slug: str((self.tag_idx.by_slug.get(slug) or {}).get("description") or "")
+            for slug in self.tag_slugs
+        }
 
     def _type_mask(self, types: list[str]) -> np.ndarray:
         """Vectorized mask matching any of `types` (identical semantics to `find.matches_type_filter`)."""
@@ -802,6 +819,26 @@ class CardSearchIndex:
     def score_tfidf_seeds(self, seed_idxs: list[int]) -> np.ndarray:
         q = normalize(np.asarray(self.X_tfidf[seed_idxs].mean(axis=0)))[0]
         return (self.X_tfidf @ q).ravel().astype(np.float32)
+
+    def score_tag_query(self, tag_weights: dict[str, float]) -> np.ndarray:
+        """Score all cards in Functional Oracle-Tag IDF space directly from weighted tag slugs."""
+        if self.X_tags.shape[1] == 0 or not tag_weights:
+            return np.zeros(self.n_cards, dtype=np.float32)
+        cols: list[int] = []
+        vals: list[float] = []
+        for slug, w in tag_weights.items():
+            col = self.tag_to_col.get(slug)
+            if col is not None and w > 0:
+                cols.append(col)
+                vals.append(float(w) * float(self.tag_idf[col]))
+        if not cols:
+            return np.zeros(self.n_cards, dtype=np.float32)
+        arr = np.asarray(vals, dtype=np.float32)
+        norm = float(np.linalg.norm(arr))
+        if norm <= 1e-8:
+            return np.zeros(self.n_cards, dtype=np.float32)
+        qvec = sparse.csr_matrix((arr / norm, ([0] * len(cols), cols)), shape=(1, self.X_tags.shape[1]), dtype=np.float32)
+        return (self.X_tags @ qvec.T).toarray().ravel().astype(np.float32)
 
     def score_tag_seeds(self, seed_idxs: list[int]) -> np.ndarray:
         if self.X_tags.shape[1] == 0 or not seed_idxs:

@@ -521,6 +521,35 @@ impl SearchIndex {
         )
     }
 
+    pub fn score_tag_query(&self, tag_weights: &[(u32, f32)]) -> Vec<f32> {
+        let mut scores = vec![0.0f32; self.n_cards];
+        if tag_weights.is_empty() || self.tag_post.idf.is_empty() {
+            return scores;
+        }
+        let mut weighted: Vec<(u32, f32)> = Vec::with_capacity(tag_weights.len());
+        let mut norm2 = 0.0f32;
+        for &(tid, w) in tag_weights {
+            if w > 0.0 && (tid as usize) < self.tag_idf.len() {
+                let v = w * self.tag_idf[tid as usize];
+                norm2 += v * v;
+                weighted.push((tid, v));
+            }
+        }
+        if norm2 <= 1e-16 {
+            return scores;
+        }
+        let inv = 1.0 / norm2.sqrt();
+        for (col, v) in weighted {
+            let qv = v * inv;
+            let s = self.tag_post.off[col as usize] as usize;
+            let e = self.tag_post.off[col as usize + 1] as usize;
+            for p in s..e {
+                scores[self.tag_post.doc[p] as usize] += self.tag_post.val[p] * qv;
+            }
+        }
+        scores
+    }
+
     pub fn score_tag_seeds(&self, seeds: &[usize]) -> Vec<f32> {
         score_seeds_sparse(
             self.n_cards,

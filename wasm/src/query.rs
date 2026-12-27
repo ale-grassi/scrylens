@@ -2,6 +2,9 @@
 
 use crate::gaps::parse_decklist_text;
 use crate::index::{rrf_fuse, top_indices, SearchIndex, DEFAULT_POP_TIEBREAK_WEIGHT, DEFAULT_RRF_K};
+use crate::lexicon::{
+    build_same_ability_spec, expand_concept_query, has_same_ability_fit, normalize_query_for_bm25, Polarity,
+};
 use crate::pack::{
     base_name, format_ci, format_date, format_uuid, Pack, FLAG_GC, FLAG_IS_LAND, FLAG_NEW_RELEASE,
     FLAG_REPRINT, FLAG_SLEEPER, TRIG_ANY, TRIG_OPPONENT, TRIG_YOU,
@@ -601,13 +604,37 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
     let mut inferred_tags = Vec::new();
     let mut rel_score = vec![0.0f32; pack.n_cards];
     let mut has_rel = false;
+    let mut inferred_polarity: Option<Polarity> = None;
     let per_ch_k = 150usize;
 
     if let Some(qt) = adj_req.concept.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let s_bm = sidx.score_bm25(qt);
-        let s_tf = sidx.score_tfidf_text(qt);
-        let (s_prf, inf) = sidx.score_tag_prf(pack, &s_bm, &vmask, 8);
-        inferred_tags = inf;
+        let exp = expand_concept_query(pack, qt);
+        if adj_req.trigger_subject.as_deref().unwrap_or("").is_empty() {
+            inferred_polarity = exp.polarity;
+        }
+        let qt_bm = normalize_query_for_bm25(qt);
+        let mut s_bm = sidx.score_bm25(&qt_bm);
+        let mut s_tf = sidx.score_tfidf_text(&qt_bm);
+        if !exp.extra_terms.is_empty() {
+            let s_bm_ex = sidx.score_bm25(&exp.extra_terms);
+            let s_tf_ex = sidx.score_tfidf_text(&exp.extra_terms);
+            for i in 0..pack.n_cards {
+                s_bm[i] += 0.45 * s_bm_ex[i];
+                s_tf[i] += 0.35 * s_tf_ex[i];
+            }
+        }
+        let s_lex_tags = sidx.score_tag_query(&exp.tag_weights);
+        let (s_prf, prf_tags) = sidx.score_tag_prf(pack, &s_bm, &vmask, 8);
+
+        let mut seen_inf: HashSet<String> = HashSet::new();
+        for t in exp.tag_slugs.into_iter().chain(prf_tags.into_iter()) {
+            if seen_inf.insert(t.clone()) {
+                inferred_tags.push(t);
+            }
+            if inferred_tags.len() >= 6 {
+                break;
+            }
+        }
 
         let bm_max = s_bm
             .iter()
@@ -617,14 +644,15 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
             .fold(0.0f32, f32::max);
         for i in 0..pack.n_cards {
             if bm_max > 0.0 {
-                rel_score[i] += 0.55 * s_bm[i].max(0.0) / bm_max;
+                rel_score[i] += 0.50 * s_bm[i].max(0.0) / bm_max;
             }
-            rel_score[i] += 0.30 * s_tf[i].max(0.0) + 0.15 * s_prf[i].max(0.0);
+            rel_score[i] += 0.25 * s_tf[i].max(0.0) + 0.15 * s_lex_tags[i].max(0.0) + 0.10 * s_prf[i].max(0.0);
         }
         has_rel = true;
 
         for (cname, arr, w) in [
             ("concept_bm25", &s_bm, 1.5f32),
+            ("concept_tag_lex", &s_lex_tags, 0.95f32),
             ("concept_tfidf", &s_tf, 0.90f32),
             ("concept_tag_prf", &s_prf, 0.40f32),
         ] {
@@ -665,20 +693,52 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
         DEFAULT_POP_TIEBREAK_WEIGHT
     };
 
+    let same_ab_spec = build_same_ability_spec(
+        pack,
+        adj_req.tags.as_deref(),
+        adj_req.any_tags.as_deref(),
+        adj_req.trigger_subject.as_deref(),
+    );
+    let mut same_ab_cache: HashMap<usize, bool> = HashMap::new();
+    let mut check_same_ab = |idx: usize| -> bool {
+        let Some(ref spec) = same_ab_spec else {
+            return false;
+        };
+        *same_ab_cache
+            .entry(idx)
+            .or_insert_with(|| has_same_ability_fit(pack.oracles.get(idx), spec))
+    };
+
     if has_structured && !struct_idxs.is_empty() {
         let mut ordered = struct_idxs.clone();
         if has_rel {
             ordered.sort_by(|&a, &b| {
-                rel_score[b]
-                    .total_cmp(&rel_score[a])
+                let sa = if check_same_ab(a) { 0u8 } else { 1 };
+                let sb = if check_same_ab(b) { 0u8 } else { 1 };
+                sa.cmp(&sb)
+                    .then_with(|| rel_score[b].total_cmp(&rel_score[a]))
                     .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
             });
         } else if pop_w > 0.0 {
-            ordered = sidx.quality_tiebreak_order(pack, &ordered);
+            let q_vec = sidx.quality_tiebreak_order(pack, &ordered);
+            let q_pos: HashMap<usize, usize> = q_vec.into_iter().enumerate().map(|(pos, idx)| (idx, pos)).collect();
+            ordered.sort_by(|&a, &b| {
+                let sa = if check_same_ab(a) { 0u8 } else { 1 };
+                let sb = if check_same_ab(b) { 0u8 } else { 1 };
+                sa.cmp(&sb).then_with(|| {
+                    q_pos
+                        .get(&a)
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                        .cmp(&q_pos.get(&b).copied().unwrap_or(usize::MAX))
+                })
+            });
         } else {
             ordered.sort_by(|&a, &b| {
-                pack.cmc_x2[a]
-                    .cmp(&pack.cmc_x2[b])
+                let sa = if check_same_ab(a) { 0u8 } else { 1 };
+                let sb = if check_same_ab(b) { 0u8 } else { 1 };
+                sa.cmp(&sb)
+                    .then_with(|| pack.cmc_x2[a].cmp(&pack.cmc_x2[b]))
                     .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
             });
         }
@@ -734,7 +794,41 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
         }
     }
 
-    let only_structured = channels.len() == 1 && channels[0].0 == "structured";
+    if same_ab_spec.is_some() && !channels.is_empty() {
+        let pre_ab: Vec<usize> = rrf_fuse(&channels, DEFAULT_RRF_K)
+            .into_iter()
+            .take(220)
+            .map(|(i, _, _)| i)
+            .collect();
+        let ab_hits: Vec<usize> = pre_ab.into_iter().filter(|&i| check_same_ab(i)).collect();
+        if !ab_hits.is_empty() {
+            channels.push(("same_ability_fit".into(), ab_hits, 0.85));
+        }
+    }
+
+    if let Some(pol) = inferred_polarity {
+        if !channels.is_empty() {
+            let pre_pol: Vec<usize> = rrf_fuse(&channels, DEFAULT_RRF_K)
+                .into_iter()
+                .take(220)
+                .map(|(i, _, _)| i)
+                .collect();
+            let req_bit = if pol == Polarity::You { TRIG_YOU } else { TRIG_OPPONENT };
+            let pol_hits: Vec<usize> = pre_pol
+                .into_iter()
+                .filter(|&i| (pack.trig_bits[i] & req_bit) != 0)
+                .collect();
+            if !pol_hits.is_empty() {
+                channels.push(("polarity_fit".into(), pol_hits, 0.90));
+            }
+        }
+    }
+
+    let is_rerank_only = |ch: &str| {
+        matches!(ch, "playability_tiebreak" | "same_ability_fit" | "polarity_fit" | "bge_rerank")
+    };
+    let only_structured = channels.iter().filter(|(ch, _, _)| !is_rerank_only(ch)).count() == 1
+        && channels.iter().any(|(ch, _, _)| ch == "structured");
     if pop_w > 0.0 && !channels.is_empty() && !only_structured {
         let pre: Vec<usize> = rrf_fuse(&channels, DEFAULT_RRF_K)
             .into_iter()
@@ -746,7 +840,30 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
         }
     }
 
-    let fused = rrf_fuse(&channels, DEFAULT_RRF_K);
+    let mut fused = rrf_fuse(&channels, DEFAULT_RRF_K);
+    if let Some(pol) = inferred_polarity {
+        for (idx, sc, _) in &mut fused {
+            let tb = pack.trig_bits[*idx];
+            let has_you = (tb & TRIG_YOU) != 0;
+            let has_opp = (tb & TRIG_OPPONENT) != 0;
+            let has_any = (tb & TRIG_ANY) != 0;
+            let is_opp_only = has_opp && !has_you && !has_any;
+            let is_you_only = has_you && !has_opp && !has_any;
+            if (pol == Polarity::You && is_opp_only) || (pol == Polarity::Opponent && is_you_only) {
+                *sc *= 0.55;
+            }
+        }
+        fused.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.2.len().cmp(&a.2.len()))
+                .then_with(|| {
+                    let min_a = a.2.values().copied().min().unwrap_or(usize::MAX);
+                    let min_b = b.2.values().copied().min().unwrap_or(usize::MAX);
+                    min_a.cmp(&min_b)
+                })
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    }
     let group_of = |ch: &str| -> &'static str {
         if ch == "structured" {
             "structured"

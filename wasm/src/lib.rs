@@ -2,6 +2,7 @@
 
 pub mod gaps;
 pub mod index;
+pub mod lexicon;
 pub mod pack;
 pub mod query;
 pub mod text;
@@ -489,5 +490,77 @@ mod tests {
         let rep = gaps::analyze_gaps(&p, "Commander\n1 Tymna the Weaver\n\nDeck\n1 Black Lotus\n").expect("gaps ok");
         assert!(rep.missing_from_oracle.is_empty());
         assert!(rep.legality_issues.iter().any(|s| s.contains("not Commander-legal")));
+    }
+
+    #[test]
+    fn test_lexicon_polarity_and_same_ability_clauses() {
+        use crate::lexicon::{
+            has_same_ability_fit, infer_query_polarity, lexicon_entry_count, normalize_query_for_bm25,
+            PayoffMatcher, Polarity, SameAbilitySpec, TrigMatcher,
+        };
+
+        assert!(lexicon_entry_count() >= 80, "embedded lexicon must load cleanly");
+
+        // Word-boundary normalization (must not mangle 'centers the battlefield')
+        assert_eq!(normalize_query_for_bm25("enters the battlefield"), "enters");
+        assert_eq!(normalize_query_for_bm25("centers the battlefield"), "centers the battlefield");
+
+        // Polarity edge cases matching Python
+        assert_eq!(
+            infer_query_polarity("whenever you draw your second card each turn opponents lose life"),
+            Some(Polarity::You)
+        );
+        assert_eq!(
+            infer_query_polarity("whenever an opponent\u{2019}s creature dies"),
+            Some(Polarity::Opponent)
+        );
+        assert_eq!(
+            infer_query_polarity("whenever opponents' creatures die"),
+            Some(Polarity::Opponent)
+        );
+        assert_eq!(
+            infer_query_polarity("at the beginning of each other player's upkeep"),
+            Some(Polarity::Opponent)
+        );
+        assert_eq!(
+            infer_query_polarity("  \"opponents can\u{2019}t gain life\"  "),
+            Some(Polarity::Opponent)
+        );
+        assert_eq!(
+            infer_query_polarity("whenever you draw, whenever an opponent draws"),
+            None
+        );
+
+        // CR 603.1 multi-clause Same-Ability Fit:
+        // 1. "At the beginning of your upkeep... If you do..." MUST match SubjectYou
+        let spec_you = SameAbilitySpec {
+            triggers: vec![],
+            subject: Some(TrigMatcher::SubjectYou),
+            payoffs: vec![PayoffMatcher::DrawEngine],
+        };
+        assert!(has_same_ability_fit(
+            "At the beginning of your upkeep, exile the top two cards. If you do, draw a card.",
+            &spec_you
+        ));
+        // 2. Effect-clause "you" MUST NOT match SubjectYou
+        assert!(!has_same_ability_fit(
+            "Whenever an opponent draws a card, you draw a card.",
+            &spec_you
+        ));
+        // 3. "Activate only if an opponent has..." MUST NOT match SubjectOpp
+        let spec_opp = SameAbilitySpec {
+            triggers: vec![],
+            subject: Some(TrigMatcher::SubjectOpp),
+            payoffs: vec![PayoffMatcher::DrawEngine],
+        };
+        assert!(!has_same_ability_fit(
+            "{2}: Draw a card. Activate only if an opponent has fewer cards in hand.",
+            &spec_opp
+        ));
+        // 4. "attacks you or a planeswalker you control" MUST NOT match SubjectYou
+        assert!(!has_same_ability_fit(
+            "Whenever a creature attacks you or a planeswalker you control, draw a card.",
+            &spec_you
+        ));
     }
 }

@@ -799,3 +799,75 @@ const fs = require("fs");
     # Remaining WASM filter parity (mv_min, power_min/max, not_types)
     assert out["filt"]["rc"] == 0
     assert {r["name"] for r in out["filt"]["data"]["top"]} == {r.name for r in py_filt.top}
+
+
+def test_lexicon_polarity_and_same_ability_comma_boundary(sample_cache: Path):
+    """Verify MTG slang lexicon, longest-span suppression, free-text polarity, score_tag_query, and CR 603.1."""
+    from scrylens import discovery as disc_mod
+    from scrylens import lexicon as lex_mod
+    from scrylens.tags import OracleTagIndex
+
+    assert lex_mod.infer_query_polarity("whenever you draw your second card each turn opponents lose life") == "you"
+    assert lex_mod.infer_query_polarity("whenever a creature you control dies draw a card") == "you"
+    assert lex_mod.infer_query_polarity("whenever an opponent draws a card they lose life") == "opponent"
+    assert lex_mod.infer_query_polarity("whenever an opponent\u2019s creature dies") == "opponent"
+    assert lex_mod.infer_query_polarity("opponents can\u2019t gain life") == "opponent"
+    assert lex_mod.infer_query_polarity("punish opponents for having many cards in hand") == "opponent"
+    assert lex_mod.infer_query_polarity("whenever you draw, whenever an opponent draws") is None
+    assert lex_mod.infer_query_polarity("asymmetric board wipe") is None
+
+    # Comma-boundary regression: effect-clause "you" must NEVER trigger a `trigger_subject="you"` match!
+    tag_idx = OracleTagIndex([])
+    pairs_you = disc_mod._collect_same_ability_pairs(
+        ability_match_pairs=None,
+        tags_all=["draw-matters"],
+        any_tag_groups=[["lifegain"]],
+        oracle_regexes=None,
+        trigger_subject="you",
+        tag_idx=tag_idx,
+    )
+    assert not disc_mod.has_same_ability_fit(
+        "Whenever an opponent draws a card, you gain 1 life.",
+        pairs_you,
+    )
+    assert disc_mod.has_same_ability_fit(
+        "Whenever you draw a card, you gain 1 life.",
+        pairs_you,
+    )
+
+    # Longest-span non-overlapping suppression + blocked unigram alias ("counter" -> not counterspell)
+    tiny_tags = OracleTagIndex([
+        {"id": "1", "slug": "flicker", "aliases": [], "description": "Exile and return", "oracle_ids": []},
+        {"id": "2", "slug": "rule-of-law", "aliases": [], "description": "Limit spells", "oracle_ids": []},
+        {"id": "3", "slug": "hate-lifegain", "aliases": [], "description": "Stop lifegain", "oracle_ids": []},
+        {"id": "4", "slug": "lifegain", "aliases": [], "description": "Gain life", "oracle_ids": []},
+        {"id": "5", "slug": "counterspell", "aliases": ["counter"], "description": "Counter spells", "oracle_ids": []},
+    ])
+    exp_blink = lex_mod.expand_concept_query("blink creature", resolve_slug=tiny_tags.resolve_slug)
+    assert "flicker" in exp_blink.tag_weights
+    assert "exile" in exp_blink.extra_terms.lower()
+    exp_stax = lex_mod.expand_concept_query("stax piece", resolve_slug=tiny_tags.resolve_slug)
+    assert "rule-of-law" in exp_stax.tag_weights
+    # "lifegain hate" MUST NOT also fire opposite "lifegain"!
+    exp_lg_hate = lex_mod.expand_concept_query("lifegain hate", resolve_slug=tiny_tags.resolve_slug)
+    assert "hate-lifegain" in exp_lg_hate.tag_weights
+    assert "lifegain" not in exp_lg_hate.tag_weights
+    # Curly apostrophe handled identically to ASCII apostrophe
+    exp_curly = lex_mod.expand_concept_query("opponents can\u2019t gain life", resolve_slug=tiny_tags.resolve_slug)
+    assert "hate-lifegain" in exp_curly.tag_weights
+    assert exp_curly.polarity == "opponent"
+    # "+1/+1 counter" MUST NOT trigger "counterspell" alias!
+    exp_cnt = lex_mod.expand_concept_query("put a +1/+1 counter on creature", resolve_slug=tiny_tags.resolve_slug)
+    assert "counterspell" not in exp_cnt.tag_weights
+
+    # Direct test of score_tag_query + polarity_fit & 0.55 opposite-only demotion
+    client = Scrylens(cache_dir=sample_cache, load_dense=False).warm()
+    sidx = client.engine.ensure_ready()[0]
+    tscores = sidx.score_tag_query({"draw-matters": 1.0})
+    assert float(tscores.max()) > 0.0
+    res_you = client.discover(concept="whenever you draw a card", ci="esper", top=10)
+    res_opp = client.discover(concept="whenever an opponent draws a card", ci="esper", top=10)
+    names_you = [r.name for r in res_you.top]
+    names_opp = [r.name for r in res_opp.top]
+    # Smuggler's Share (opponent-only trigger) must rank higher on opponent-draw than on you-draw
+    assert names_opp.index("Smuggler's Share") < names_you.index("Smuggler's Share") if "Smuggler's Share" in names_you else "Smuggler's Share" in names_opp
