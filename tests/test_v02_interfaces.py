@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
 import subprocess
 import sys
 import urllib.error
@@ -370,7 +371,7 @@ def test_render_modes_and_rich_markup_escaping(sample_cache: Path, sample_deck: 
     render_mod.render_gaps_rich(dict(client.gaps(sample_deck)))
     render_mod.render_check(dict(client.check(sample_deck)), plain=False)
     render_mod.render_upgrade(dict(client.upgrade(sample_deck, per_gap=2, top_synergy=3)), plain=False)
-    out = capsys.readouterr().out
+    out = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out)
     assert "Test [title]" in out
 
 
