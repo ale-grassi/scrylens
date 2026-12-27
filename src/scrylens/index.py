@@ -49,7 +49,7 @@ from .tags import NON_FUNCTIONAL_TAG_EXTRA, NON_FUNCTIONAL_TAG_ROOTS, OracleTagI
 # Default multi-view fusion weights
 SEED_RRF_WEIGHTS: dict[str, float] = {"tfidf": 1.6, "tag": 1.4, "svd": 0.65, "potion": 0.20}
 SEED_BLEND_WEIGHTS: dict[str, float] = {"tfidf": 0.45, "tag": 0.35, "svd": 0.17, "potion": 0.03}
-CONCEPT_RRF_WEIGHTS: dict[str, float] = {"bm25": 1.5, "potion": 1.15, "tfidf": 0.90, "tag_prf": 0.40}
+CONCEPT_RRF_WEIGHTS: dict[str, float] = {"bm25": 1.5, "potion": 0.25, "tfidf": 0.90, "tag_prf": 0.40}
 DEFAULT_POP_TIEBREAK_WEIGHT: float = 0.30
 DEFAULT_RRF_K: int = 45
 
@@ -910,7 +910,7 @@ class CardSearchIndex:
                     from model2vec import StaticModel  # type: ignore[import-not-found]
 
                     self._potion_model = StaticModel.from_pretrained("minishlab/potion-retrieval-32M")
-                qv = self._potion_model.encode([query_text], show_progress_bar=False).astype(np.float32)
+                qv = self._potion_model.encode([query_text]).astype(np.float32)
             qv = normalize(qv, norm="l2", axis=1)[0]
             return (self.emb_potion @ qv).astype(np.float32)
         except Exception as e:

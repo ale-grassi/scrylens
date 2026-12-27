@@ -13,8 +13,11 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from scrylens.cards import (
     EXCLUDED_LAYOUTS,
+    card_cache_key,
     card_cmc,
     card_colors,
     card_is_new_release,
@@ -33,6 +36,10 @@ from scrylens.tags import load_oracle_tags
 
 PACK_MAGIC = b"SLPK"
 PACK_VERSION = 1
+
+SLMV_MAGIC = b"SLMV"
+SLPT_MAGIC = b"SLPT"
+MODEL_VERSION = 1
 
 SECTION_META = 1
 SECTION_FIXED = 2
@@ -99,6 +106,8 @@ def build_pack_bytes(
     raw_cards = json.loads(op.read_text(encoding="utf-8"))
     cards = filter_commander_paper_cards(raw_cards)
     n_cards = len(cards)
+    card_keys = [card_cache_key(c) for c in cards]
+    card_keys_sha12 = hashlib.sha256("\n".join(card_keys).encode("utf-8")).hexdigest()[:12]
 
     # Collect non-Commander-legal paper card names + CI bits so WASM `gaps` flags banned cards & commander CI accurately
     legal_names_low = {c["name"].lower() for c in cards}
@@ -313,6 +322,7 @@ def build_pack_bytes(
         "version": PACK_VERSION,
         "built_at": datetime.datetime.now(datetime.UTC).isoformat(),
         "oracle_updated_at": oracle_updated_at,
+        "card_keys_sha12": card_keys_sha12,
         "n_cards": n_cards,
         "n_tags": n_tags,
         "n_game_changers": gc_count,
@@ -349,14 +359,168 @@ def build_pack_bytes(
     return header + bytes(table) + bytes(body), meta
 
 
+def quantize_per_row_i8(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Symmetric per-row int8 quantization with float32 row scales (preserves row norms / Zipf weights)."""
+    arr = np.asarray(mat, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        raise ValueError(f"Expected non-empty 2D matrix, got shape {arr.shape}")
+    max_abs = np.max(np.abs(arr), axis=1)
+    scales = np.where(max_abs > 1e-12, max_abs / 127.0, 1.0).astype("<f4")
+    q = np.clip(np.rint(arr / scales[:, None]), -127, 127).astype(np.int8)
+    return q, scales
+
+
+def pack_slmv_bytes(mat: np.ndarray, *, card_keys_sha12: str = "") -> bytes:
+    """Pack a 2D float matrix into `SLMV` v1 per-row quantized int8 binary format."""
+    q, scales = quantize_per_row_i8(mat)
+    n_rows, dim = q.shape
+    kh = card_keys_sha12.encode("ascii")[:12].ljust(12, b"\x00")
+    header = struct.pack("<4sIII12s", SLMV_MAGIC, MODEL_VERSION, n_rows, dim, kh)
+    return header + scales.tobytes() + q.tobytes()
+
+
+def pack_slpt_bytes(vocab_list: list[str], tok_mat: np.ndarray, *, unk_id: int) -> bytes:
+    """Pack a WordPiece vocab + `SLMV` v1 token embedding table into `SLPT` v1 binary format."""
+    if len(vocab_list) != tok_mat.shape[0]:
+        raise ValueError(f"Vocab length ({len(vocab_list)}) != token matrix rows ({tok_mat.shape[0]})")
+    vocab_bytes = "\n".join(vocab_list).encode("utf-8")
+    pad = (-len(vocab_bytes)) & 3
+    header = struct.pack(
+        "<4sIIIII",
+        SLPT_MAGIC,
+        MODEL_VERSION,
+        len(vocab_list),
+        int(tok_mat.shape[1]),
+        int(unk_id),
+        len(vocab_bytes),
+    )
+    return header + vocab_bytes + (b"\x00" * pad) + pack_slmv_bytes(tok_mat, card_keys_sha12="")
+
+
+def _load_potion_token_table() -> tuple[list[str], np.ndarray, int] | None:
+    """Load `minishlab/potion-retrieval-32M` WordPiece vocab + token matrix if `model2vec` is installed."""
+    try:
+        from model2vec import StaticModel  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        m2v = StaticModel.from_pretrained("minishlab/potion-retrieval-32M")
+        tok_json = json.loads(m2v.tokenizer.to_str())
+        vocab_map: dict[str, int] = tok_json["model"]["vocab"]
+        unk_token = tok_json["model"].get("unk_token", "[UNK]")
+        unk_id = int(vocab_map[unk_token])
+        vocab_list = [""] * len(vocab_map)
+        for tok, tid in vocab_map.items():
+            vocab_list[int(tid)] = tok
+        tok_mat = np.asarray(m2v.embedding, dtype=np.float32)
+        return vocab_list, tok_mat, unk_id
+    except Exception as exc:
+        print(f"[warn] Could not load Potion-32M token table ({exc}); skipping browser Potion export.", file=sys.stderr)
+        return None
+
+
+def build_optional_model_files(
+    out: Path,
+    *,
+    cache_dir: Path | str | None,
+    n_cards: int,
+    card_keys_sha12: str,
+) -> dict[str, Any]:
+    """Export aligned optional quantized models (`svd`, `potion`) alongside `pack-*.bin.gz`."""
+    paths = CachePaths.from_dir(cache_dir)
+    for pattern in ("svd-*.bin.gz", "potion-cards-*.bin.gz", "potion-tok-*.bin.gz"):
+        for old in out.glob(pattern):
+            old.unlink()
+
+    if not paths.emb_keys_cache.exists():
+        return {}
+    try:
+        emb_keys = json.loads(paths.emb_keys_cache.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(emb_keys, list) or len(emb_keys) != n_cards:
+        return {}
+    emb_keys_sha12 = hashlib.sha256("\n".join(str(k) for k in emb_keys).encode("utf-8")).hexdigest()[:12]
+    if emb_keys_sha12 != card_keys_sha12:
+        print(
+            f"[warn] Skipping optional models: emb_keys hash ({emb_keys_sha12}) != pack card_keys ({card_keys_sha12}).",
+            file=sys.stderr,
+        )
+        return {}
+
+    models_meta: dict[str, Any] = {}
+
+    # 1. SVD-192 (per-row int8)
+    if paths.svd_cache.exists():
+        try:
+            svd_mat = np.load(paths.svd_cache, allow_pickle=False)
+            if svd_mat.ndim == 2 and svd_mat.shape[0] == n_cards and svd_mat.shape[1] > 0:
+                svd_raw = pack_slmv_bytes(svd_mat, card_keys_sha12=card_keys_sha12)
+                svd_gz = gzip.compress(svd_raw, compresslevel=9, mtime=0)
+                svd_sha = hashlib.sha256(svd_gz).hexdigest()[:12]
+                svd_file = f"svd-{svd_sha}.bin.gz"
+                (out / svd_file).write_bytes(svd_gz)
+                models_meta["svd"] = {
+                    "file": svd_file,
+                    "raw_bytes": len(svd_raw),
+                    "gzip_bytes": len(svd_gz),
+                    "sha256_12": svd_sha,
+                    "dim": int(svd_mat.shape[1]),
+                    "card_keys_sha12": card_keys_sha12,
+                }
+        except Exception as exc:
+            print(f"[warn] Skipping SVD model export ({exc}).", file=sys.stderr)
+
+    # 2. Potion-32M (cards + WordPiece token table, per-row int8)
+    if paths.potion_cache.exists():
+        try:
+            pot_cards = np.load(paths.potion_cache, allow_pickle=False)
+            if pot_cards.ndim == 2 and pot_cards.shape[0] == n_cards and pot_cards.shape[1] > 0:
+                tok_pack = _load_potion_token_table()
+                if tok_pack is not None:
+                    vocab_list, tok_mat, unk_id = tok_pack
+                    if tok_mat.shape[1] == pot_cards.shape[1]:
+                        pc_raw = pack_slmv_bytes(pot_cards, card_keys_sha12=card_keys_sha12)
+                        pc_gz = gzip.compress(pc_raw, compresslevel=9, mtime=0)
+                        pc_sha = hashlib.sha256(pc_gz).hexdigest()[:12]
+                        pc_file = f"potion-cards-{pc_sha}.bin.gz"
+                        (out / pc_file).write_bytes(pc_gz)
+
+                        pt_raw = pack_slpt_bytes(vocab_list, tok_mat, unk_id=unk_id)
+                        pt_gz = gzip.compress(pt_raw, compresslevel=9, mtime=0)
+                        pt_sha = hashlib.sha256(pt_gz).hexdigest()[:12]
+                        pt_file = f"potion-tok-{pt_sha}.bin.gz"
+                        (out / pt_file).write_bytes(pt_gz)
+
+                        models_meta["potion"] = {
+                            "cards_file": pc_file,
+                            "cards_raw_bytes": len(pc_raw),
+                            "cards_gzip_bytes": len(pc_gz),
+                            "cards_sha256_12": pc_sha,
+                            "tokens_file": pt_file,
+                            "tokens_raw_bytes": len(pt_raw),
+                            "tokens_gzip_bytes": len(pt_gz),
+                            "tokens_sha256_12": pt_sha,
+                            "total_gzip_bytes": len(pc_gz) + len(pt_gz),
+                            "dim": int(pot_cards.shape[1]),
+                            "vocab_size": len(vocab_list),
+                            "card_keys_sha12": card_keys_sha12,
+                        }
+        except Exception as exc:
+            print(f"[warn] Skipping Potion-32M model export ({exc}).", file=sys.stderr)
+
+    return models_meta
+
+
 def build_site_bundle(
     out_dir: Path | str,
     *,
     cache_dir: Path | str | None = None,
     wasm_path: Path | str | None = None,
     web_src_dir: Path | str | None = None,
+    include_models: bool = True,
 ) -> dict[str, Any]:
-    """Build gzipped content-addressed `pack-<sha12>.bin.gz`, `manifest.json`, and copy static web + WASM assets."""
+    """Build gzipped content-addressed `pack-<sha12>.bin.gz`, optional quantized models, `manifest.json`, and static assets."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     raw_pack, meta = build_pack_bytes(cache_dir=cache_dir)
@@ -368,6 +532,17 @@ def build_site_bundle(
     for old in out.glob("pack-*.bin.gz"):
         old.unlink()
     (out / pack_filename).write_bytes(gz_pack)
+
+    models_meta = (
+        build_optional_model_files(
+            out,
+            cache_dir=cache_dir,
+            n_cards=int(meta["n_cards"]),
+            card_keys_sha12=str(meta["card_keys_sha12"]),
+        )
+        if include_models
+        else {}
+    )
 
     # Copy public runtime assets (worker.js, sample-deck.txt) without touching Vite's built index.html / assets/
     src_web = Path(web_src_dir) if web_src_dir is not None else Path(__file__).resolve().parent
@@ -405,6 +580,7 @@ def build_site_bundle(
         "pack_sha256_12": sha12,
         "wasm_file": wasm_filename,
         "wasm_bytes": wasm_bytes_len,
+        "models": models_meta,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if not (out / "index.html").exists():
@@ -420,13 +596,25 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("web/dist"), help="Output directory (default: web/dist).")
     ap.add_argument("--cache-dir", default=None, help="Scryfall cache directory override.")
     ap.add_argument("--wasm", type=Path, default=None, help="Path to compiled scrylens_wasm.wasm.")
+    ap.add_argument("--no-models", action="store_true", help="Skip exporting optional SVD-192 and Potion-32M packs.")
     args = ap.parse_args()
 
-    manifest = build_site_bundle(args.out, cache_dir=args.cache_dir, wasm_path=args.wasm)
+    manifest = build_site_bundle(
+        args.out,
+        cache_dir=args.cache_dir,
+        wasm_path=args.wasm,
+        include_models=not args.no_models,
+    )
+    m_parts = []
+    if "svd" in manifest.get("models", {}):
+        m_parts.append(f"svd={manifest['models']['svd']['gzip_bytes'] / 1e6:.2f}MB gz")
+    if "potion" in manifest.get("models", {}):
+        m_parts.append(f"potion={manifest['models']['potion']['total_gzip_bytes'] / 1e6:.2f}MB gz")
+    m_str = f" | models: {', '.join(m_parts)}" if m_parts else ""
     print(
         f"Built {manifest['pack_file']}: {manifest['n_cards']:,} cards, {manifest['n_tags']:,} tags | "
         f"raw={manifest['pack_raw_bytes'] / 1e6:.2f} MB, gzip={manifest['pack_gzip_bytes'] / 1e6:.2f} MB | "
-        f"wasm={manifest['wasm_file']} ({manifest['wasm_bytes'] / 1e3:.1f} KB)"
+        f"wasm={manifest['wasm_file']} ({manifest['wasm_bytes'] / 1e3:.1f} KB){m_str}"
     )
 
 

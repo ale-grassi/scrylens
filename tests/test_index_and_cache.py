@@ -133,6 +133,18 @@ def test_rebuild_embeddings_custom_encoder_and_offline_fallback(sample_cache: Pa
     assert CachePaths.from_dir(sample_cache).potion_cache.exists()
 
     # Simulate model2vec installed but Hugging Face offline -> must fall back to SVD-192 cleanly
+    import sys
+    import types
+
+    fake_m2v = types.ModuleType("model2vec")
+
+    class _OfflineStaticModel:
+        @staticmethod
+        def from_pretrained(_name: str):
+            raise OSError("Simulated offline Hugging Face failure")
+
+    fake_m2v.StaticModel = _OfflineStaticModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "model2vec", fake_m2v)
     monkeypatch.setattr(refresh_mod, "has_model2vec", lambda: True)
     res_fb = refresh_mod.rebuild_embeddings(cache_dir=sample_cache, force=True)
     assert res_fb["rebuilt"] is True

@@ -1,5 +1,6 @@
 //! Fast in-WASM multi-view index: Word 1-3 TF-IDF, MTG-aware Okapi BM25, Functional Tag-IDF, Tag-PRF, and RRF.
 
+use crate::dense::DenseModels;
 use crate::pack::{Pack, FLAG_NEW_RELEASE};
 use crate::text::{bm25_raw_tokens, build_rich_text, keep_bm25_token, tfidf_tokens, FxMap};
 use std::collections::{HashMap, HashSet};
@@ -561,15 +562,40 @@ impl SearchIndex {
         )
     }
 
-    /// Exact match to Python's `score_seed_blend` with active views (TF-IDF + Functional Tag-IDF).
-    pub fn score_seed_blend(&self, seeds: &[usize]) -> Vec<f32> {
+    /// Exact match to Python's `score_seed_blend` over active views (TF-IDF + Tag-IDF + optional SVD + optional Potion).
+    pub fn score_seed_blend(&self, seeds: &[usize], dense: &DenseModels) -> (Vec<f32>, Vec<String>) {
         let s_tf = self.score_tfidf_seeds(seeds);
         let s_tag = self.score_tag_seeds(seeds);
-        let w_tf = 0.45f32 / 0.80f32;
-        let w_tag = 0.35f32 / 0.80f32;
-        (0..self.n_cards)
-            .map(|i| w_tf * s_tf[i] + w_tag * s_tag[i])
-            .collect()
+        let s_svd = dense.score_svd_seeds(seeds);
+        let s_pot = dense.score_potion_seeds(seeds);
+
+        let w_tf = 0.45f32;
+        let w_tag = 0.35f32;
+        let w_svd = if s_svd.is_some() { 0.17f32 } else { 0.0f32 };
+        let w_pot = if s_pot.is_some() { 0.03f32 } else { 0.0f32 };
+        let inv_sum = 1.0f32 / (w_tf + w_tag + w_svd + w_pot);
+
+        let mut used = Vec::new();
+        if s_svd.is_some() {
+            used.push("svd".to_string());
+        }
+        if s_pot.is_some() {
+            used.push("potion".to_string());
+        }
+
+        let scores = (0..self.n_cards)
+            .map(|i| {
+                let mut acc = w_tf * s_tf[i] + w_tag * s_tag[i];
+                if let Some(ref v) = s_svd {
+                    acc += w_svd * v[i];
+                }
+                if let Some(ref v) = s_pot {
+                    acc += w_pot * v[i];
+                }
+                acc * inv_sum
+            })
+            .collect();
+        (scores, used)
     }
 
     pub fn score_tag_prf(&self, pack: &Pack, bm25: &[f32], mask: &[bool], top_k: usize) -> (Vec<f32>, Vec<String>) {

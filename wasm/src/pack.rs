@@ -45,6 +45,8 @@ pub struct PackMeta {
     pub version: u32,
     pub built_at: String,
     pub oracle_updated_at: Option<String>,
+    #[serde(default)]
+    pub card_keys_sha12: String,
     pub n_cards: u32,
     pub n_tags: u32,
     pub n_game_changers: u32,

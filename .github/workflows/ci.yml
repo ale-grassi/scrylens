@@ -60,8 +60,8 @@ jobs:
       - name: Compile Rust WASM target
         run: cargo build --locked --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
 
-      - name: Run Python-to-Rust WASM golden parity tests
-        run: uv run pytest -v tests/test_v02_interfaces.py -k wasm_golden_parity
+      - name: Run Python-to-Rust WASM parity & model tests
+        run: uv run pytest -v tests/test_v02_interfaces.py -k wasm
 
   web-ui:
     runs-on: ubuntu-latest

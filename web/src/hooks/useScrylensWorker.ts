@@ -1,10 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PackMeta, SiteManifest, TagItem } from "@/lib/types";
+import type { ModelId, PackMeta, SiteManifest, TagItem } from "@/lib/types";
 
 const WORKER_TIMEOUT_MS = 12000;
 const MAX_WORKER_RESTARTS = 3;
+const ENABLED_MODELS_KEY = "scrylens-enabled-models-v1";
 
 export type EngineStatus = "loading" | "indexing" | "ready" | "error";
+export type ModelLoadState = "idle" | "downloading" | "loading" | "ready" | "error" | "unavailable";
+
+export interface ModelRuntime {
+  state: ModelLoadState;
+  loadedBytes: number;
+  totalBytes: number;
+  fromCache: boolean;
+  cachedOnDisk: boolean;
+  error: string;
+  staleManifest: boolean;
+  loadMs?: number;
+}
+
+export interface ModelReadyEvent {
+  model: ModelId;
+  fromCache: boolean;
+  autoRestored: boolean;
+  loadMs: number;
+}
 
 interface PendingCall {
   resolve: (value: unknown) => void;
@@ -12,7 +32,44 @@ interface PendingCall {
   timer: ReturnType<typeof setTimeout>;
 }
 
-export function useScrylensWorker() {
+function makeDefaultModelRuntime(): ModelRuntime {
+  return {
+    state: "idle",
+    loadedBytes: 0,
+    totalBytes: 0,
+    fromCache: false,
+    cachedOnDisk: false,
+    error: "",
+    staleManifest: false,
+  };
+}
+
+function loadEnabledModelPrefs(): ModelId[] {
+  try {
+    const raw = localStorage.getItem(ENABLED_MODELS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((x): x is ModelId => x === "svd" || x === "potion");
+  } catch {
+    return [];
+  }
+}
+
+function saveEnabledModelPrefs(ids: ModelId[]) {
+  try {
+    const uniq = Array.from(new Set(ids));
+    if (uniq.length === 0) {
+      localStorage.removeItem(ENABLED_MODELS_KEY);
+    } else {
+      localStorage.setItem(ENABLED_MODELS_KEY, JSON.stringify(uniq));
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent) => void } = {}) {
   const [status, setStatus] = useState<EngineStatus>("loading");
   const [statusText, setStatusText] = useState("Loading pack…");
   const [statusDetail, setStatusDetail] = useState("");
@@ -21,6 +78,12 @@ export function useScrylensWorker() {
   const [engineError, setEngineError] = useState<string>("");
   const [allTags, setAllTags] = useState<TagItem[]>([]);
   const [readyCount, setReadyCount] = useState(0);
+  const [enabledModels, setEnabledModels] = useState<ModelId[]>(loadEnabledModelPrefs);
+  const [models, setModels] = useState<Record<ModelId, ModelRuntime>>({
+    svd: makeDefaultModelRuntime(),
+    potion: makeDefaultModelRuntime(),
+  });
+  const [cachedModelBytes, setCachedModelBytes] = useState(0);
 
   const workerRef = useRef<Worker | null>(null);
   const pendingRef = useRef<Map<number, PendingCall>>(new Map());
@@ -29,6 +92,14 @@ export function useScrylensWorker() {
   const indexReadyRef = useRef(false);
   const restartCountRef = useRef(0);
   const stableTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const manifestRef = useRef<SiteManifest | null>(null);
+  manifestRef.current = manifest;
+  const enabledModelsRef = useRef<ModelId[]>(enabledModels);
+  enabledModelsRef.current = enabledModels;
+  const onModelReadyRef = useRef(options.onModelReady);
+  onModelReadyRef.current = options.onModelReady;
+  const cachedModelsRef = useRef<Record<ModelId, boolean>>({ svd: false, potion: false });
+  const initialModelsRestoredRef = useRef(false);
 
   const clearStableTimer = useCallback(() => {
     if (stableTimerRef.current) {
@@ -84,6 +155,81 @@ export function useScrylensWorker() {
     [restartBounded]
   );
 
+  const requestModelLoad = useCallback((model: ModelId, autoRestored = false) => {
+    const w = workerRef.current;
+    const m = manifestRef.current;
+    if (!w || !indexReadyRef.current) return;
+    const spec = m?.models?.[model];
+    if (!spec) {
+      setModels((prev) => ({
+        ...prev,
+        [model]: { ...prev[model], state: "unavailable", error: "Not included in this pack." },
+      }));
+      return;
+    }
+    const totalBytes = model === "svd" ? m?.models?.svd?.gzip_bytes || 0 : m?.models?.potion?.total_gzip_bytes || 0;
+    setModels((prev) => ({
+      ...prev,
+      [model]: {
+        ...prev[model],
+        state: "downloading",
+        loadedBytes: 0,
+        totalBytes,
+        error: "",
+        staleManifest: false,
+      },
+    }));
+    w.postMessage({ type: "load_model", model, autoRestored });
+  }, []);
+
+  const enableModel = useCallback(
+    (model: ModelId) => {
+      const next = Array.from(new Set([...enabledModelsRef.current, model]));
+      enabledModelsRef.current = next;
+      setEnabledModels(next);
+      saveEnabledModelPrefs(next);
+      requestModelLoad(model, false);
+    },
+    [requestModelLoad]
+  );
+
+  const disableModel = useCallback((model: ModelId) => {
+    const next = enabledModelsRef.current.filter((x) => x !== model);
+    enabledModelsRef.current = next;
+    setEnabledModels(next);
+    saveEnabledModelPrefs(next);
+    setModels((prev) => ({
+      ...prev,
+      [model]: {
+        ...prev[model],
+        state: manifestRef.current?.models?.[model] ? "idle" : "unavailable",
+        loadedBytes: 0,
+        error: "",
+        staleManifest: false,
+      },
+    }));
+    if (workerRef.current) {
+      workerRef.current.postMessage({ type: "unload_model", model });
+    }
+  }, []);
+
+  /**
+   * Restore previously-enabled models ONLY when the current manifest's binary is already cached on disk.
+   * Never silently re-downloads multi-MB files after a daily deploy (UI shows "Update available" instead).
+   * Called by App AFTER initial search results render so cold boot is never delayed.
+   */
+  const restoreSavedModels = useCallback(() => {
+    initialModelsRestoredRef.current = true;
+    if (!indexReadyRef.current || !workerRef.current) return;
+    const saved = enabledModelsRef.current;
+    const avail = manifestRef.current?.models;
+    for (const id of saved) {
+      if (avail?.[id] && cachedModelsRef.current[id]) {
+        requestModelLoad(id, true);
+      }
+    }
+  }, [requestModelLoad]);
+
   const startWorker = useCallback(() => {
     clearStableTimer();
     if (workerRef.current) {
@@ -96,6 +242,10 @@ export function useScrylensWorker() {
     pendingRef.current.clear();
     packReadyRef.current = false;
     indexReadyRef.current = false;
+    setModels({
+      svd: makeDefaultModelRuntime(),
+      potion: makeDefaultModelRuntime(),
+    });
 
     const workerUrl = new URL(`./worker.js?v=${__WORKER_HASH__}`, window.location.href);
     const w = new Worker(workerUrl);
@@ -112,6 +262,7 @@ export function useScrylensWorker() {
         setStatus("indexing");
         setMeta(msg.meta);
         setManifest(msg.manifest);
+        manifestRef.current = msg.manifest;
         setStatusText(`${msg.meta.n_cards.toLocaleString()} cards`);
         setStatusDetail("indexing…");
       } else if (msg.type === "ready") {
@@ -120,8 +271,29 @@ export function useScrylensWorker() {
         setStatus("ready");
         setMeta(msg.meta);
         setManifest(msg.manifest);
+        manifestRef.current = msg.manifest;
         setStatusText(`${msg.meta.n_cards.toLocaleString()} cards`);
         setStatusDetail(`ready (${msg.stats.build_ms}ms) · ${dt}`);
+
+        const mSpec = (msg.manifest as SiteManifest)?.models || {};
+        const cached = msg.cachedModels || { svd: false, potion: false, cachedBytes: 0 };
+        cachedModelsRef.current = { svd: Boolean(cached.svd), potion: Boolean(cached.potion) };
+        setCachedModelBytes(Number(cached.cachedBytes || 0));
+        setModels({
+          svd: {
+            ...makeDefaultModelRuntime(),
+            state: mSpec.svd ? "idle" : "unavailable",
+            totalBytes: mSpec.svd?.gzip_bytes || 0,
+            cachedOnDisk: Boolean(cached.svd),
+          },
+          potion: {
+            ...makeDefaultModelRuntime(),
+            state: mSpec.potion ? "idle" : "unavailable",
+            totalBytes: mSpec.potion?.total_gzip_bytes || 0,
+            cachedOnDisk: Boolean(cached.potion),
+          },
+        });
+
         if (restartCountRef.current === 0) {
           setEngineError("");
         } else {
@@ -131,6 +303,84 @@ export function useScrylensWorker() {
           }, 15000);
         }
         setReadyCount((c) => c + 1);
+
+        // If this was a worker restart AFTER initial boot, automatically reload cached user-enabled models
+        if (initialModelsRestoredRef.current) {
+          for (const id of enabledModelsRef.current) {
+            if (mSpec[id] && cachedModelsRef.current[id]) {
+              requestModelLoad(id, true);
+            }
+          }
+        }
+      } else if (msg.type === "model_progress") {
+        const mid = msg.model as ModelId;
+        setModels((prev) => ({
+          ...prev,
+          [mid]: {
+            ...prev[mid],
+            state: msg.phase === "loading" ? "loading" : "downloading",
+            loadedBytes: Number(msg.loaded || 0),
+            totalBytes: Number(msg.total || prev[mid].totalBytes || 0),
+            fromCache: Boolean(msg.fromCache),
+            error: "",
+            staleManifest: false,
+          },
+        }));
+      } else if (msg.type === "model_ready") {
+        const mid = msg.model as ModelId;
+        const cached = msg.cachedModels;
+        if (cached) {
+          cachedModelsRef.current = { svd: Boolean(cached.svd), potion: Boolean(cached.potion) };
+          setCachedModelBytes(Number(cached.cachedBytes || 0));
+        } else {
+          cachedModelsRef.current = { ...cachedModelsRef.current, [mid]: true };
+        }
+        setModels((prev) => ({
+          ...prev,
+          [mid]: {
+            ...prev[mid],
+            state: "ready",
+            loadedBytes: prev[mid].totalBytes,
+            fromCache: Boolean(msg.fromCache),
+            cachedOnDisk: Boolean(cached ? cached[mid] : true),
+            error: "",
+            staleManifest: false,
+            loadMs: Number(msg.load_ms || 0),
+          },
+        }));
+        onModelReadyRef.current?.({
+          model: mid,
+          fromCache: Boolean(msg.fromCache),
+          autoRestored: Boolean(msg.autoRestored),
+          loadMs: Number(msg.load_ms || 0),
+        });
+      } else if (msg.type === "model_error") {
+        const mid = msg.model as ModelId;
+        setModels((prev) => ({
+          ...prev,
+          [mid]: {
+            ...prev[mid],
+            state: "error",
+            error: String(msg.error || "Model download failed"),
+            staleManifest: Boolean(msg.staleManifest),
+          },
+        }));
+      } else if (msg.type === "model_unloaded") {
+        const mid = msg.model as ModelId | "all";
+        setModels((prev) => {
+          const next = { ...prev };
+          const targets: ModelId[] = mid === "all" ? ["svd", "potion"] : [mid];
+          for (const t of targets) {
+            next[t] = {
+              ...next[t],
+              state: manifestRef.current?.models?.[t] ? "idle" : "unavailable",
+              loadedBytes: 0,
+              error: "",
+              staleManifest: false,
+            };
+          }
+          return next;
+        });
       } else if (msg.type === "result") {
         const p = pendingRef.current.get(msg.id);
         if (p) {
@@ -166,9 +416,29 @@ export function useScrylensWorker() {
     };
 
     w.postMessage({ type: "init" });
-  }, [clearStableTimer, restartBounded]);
+  }, [clearStableTimer, requestModelLoad, restartBounded]);
 
   startWorkerRef.current = startWorker;
+
+  /**
+   * Delete all cached model binaries from Cache API, clear saved preferences,
+   * and cleanly restart the WASM worker so linear memory actually shrinks back down.
+   */
+  const clearDownloadedModels = useCallback(async () => {
+    enabledModelsRef.current = [];
+    setEnabledModels([]);
+    saveEnabledModelPrefs([]);
+    setCachedModelBytes(0);
+    if ("caches" in window) {
+      try {
+        await window.caches.delete("scrylens-models-v1");
+      } catch {
+        // ignore
+      }
+    }
+    restartCountRef.current = 0;
+    startWorkerRef.current();
+  }, []);
 
   useEffect(() => {
     startWorker();
@@ -191,6 +461,11 @@ export function useScrylensWorker() {
       .catch(() => {});
   }, [readyCount, allTags.length, call]);
 
+  const activeModels: ModelId[] = (["svd", "potion"] as const).filter((id) => models[id].state === "ready");
+  const isDownloadingModel = (["svd", "potion"] as const).some(
+    (id) => models[id].state === "downloading" || models[id].state === "loading"
+  );
+
   return {
     status,
     statusText,
@@ -203,5 +478,14 @@ export function useScrylensWorker() {
     isReady: status === "ready",
     readyCount,
     call,
+    models,
+    enabledModels,
+    activeModels,
+    isDownloadingModel,
+    cachedModelBytes,
+    enableModel,
+    disableModel,
+    restoreSavedModels,
+    clearDownloadedModels,
   };
 }

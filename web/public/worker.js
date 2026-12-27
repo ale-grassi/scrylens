@@ -1,11 +1,134 @@
-// Web Worker running the `scrylens_wasm` linear-memory engine + Cache API pack loader.
-const CACHE_NAME = "scrylens-packs-v1";
+// Web Worker running the `scrylens_wasm` linear-memory engine, Cache API pack loader,
+// and opt-in async model loader (`SVD-192` + `Potion-32M` with pure-JS WordPiece tokenization).
+const PACK_CACHE_NAME = "scrylens-packs-v1";
+const MODEL_CACHE_NAME = "scrylens-models-v1";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 let wasm = null;
+let currentManifest = null;
 let oracles = [];
 let nCards = 0;
+
+// Optional Potion-32M WordPiece tokenizer state (loaded on opt-in only)
+let potionVocab = null;
+let potionUnkId = 1;
+let potionLoaded = false;
+
+// Per-model concurrency & cancellation guards
+const modelLoadGen = { svd: 0, potion: 0 };
+const modelAborts = { svd: null, potion: null };
+
+const CTRL_RE = /[\p{Cc}\p{Cf}]/u;
+const SPACE_SEP_RE = /\p{Zs}/u;
+const COMBINING_RE = /\p{Mn}/gu;
+const PUNCT_RE = /\p{P}/u;
+
+function isCjk(cp) {
+  return (
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x20000 && cp <= 0x2a6df) ||
+    (cp >= 0x2a700 && cp <= 0x2b73f) ||
+    (cp >= 0x2b740 && cp <= 0x2b81f) ||
+    (cp >= 0x2b820 && cp <= 0x2ceaf) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0x2f800 && cp <= 0x2fa1f)
+  );
+}
+
+function isBertPunct(ch) {
+  const cp = ch.codePointAt(0);
+  if (
+    (cp >= 33 && cp <= 47) ||
+    (cp >= 58 && cp <= 64) ||
+    (cp >= 91 && cp <= 96) ||
+    (cp >= 123 && cp <= 126)
+  ) {
+    return true;
+  }
+  return PUNCT_RE.test(ch);
+}
+
+/**
+ * Pure-JS mirror of Hugging Face `BertNormalizer` + `BertPreTokenizer` + `WordPiece`
+ * for `minishlab/potion-retrieval-32M` (no `[CLS]`/`[SEP]`, drops `[UNK]` before pooling).
+ */
+function tokenizeWordPiece(text) {
+  if (!potionVocab || !text || !text.trim()) return [];
+  const cleaned = [];
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp === 0 || cp === 0xfffd || CTRL_RE.test(ch)) {
+      if (ch === "\t" || ch === "\n" || ch === "\r") cleaned.push(" ");
+      continue;
+    }
+    if (SPACE_SEP_RE.test(ch)) {
+      cleaned.push(" ");
+      continue;
+    }
+    if (isCjk(cp)) {
+      cleaned.push(" ", ch, " ");
+    } else {
+      cleaned.push(ch);
+    }
+  }
+  const norm = cleaned.join("").toLowerCase().normalize("NFD").replace(COMBINING_RE, "");
+
+  const words = [];
+  let cur = "";
+  for (const ch of norm) {
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      if (cur) {
+        words.push(cur);
+        cur = "";
+      }
+    } else if (isBertPunct(ch)) {
+      if (cur) {
+        words.push(cur);
+        cur = "";
+      }
+      words.push(ch);
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) words.push(cur);
+
+  const ids = [];
+  for (const word of words) {
+    const chars = Array.from(word);
+    if (chars.length > 100) continue;
+    let start = 0;
+    const subIds = [];
+    let bad = false;
+    while (start < chars.length) {
+      let end = chars.length;
+      let found = undefined;
+      while (start < end) {
+        const piece = (start > 0 ? "##" : "") + chars.slice(start, end).join("");
+        const tid = potionVocab.get(piece);
+        if (tid !== undefined) {
+          found = tid;
+          break;
+        }
+        end -= 1;
+      }
+      if (found === undefined) {
+        bad = true;
+        break;
+      }
+      subIds.push(found);
+      start = end;
+    }
+    if (!bad) {
+      for (const tid of subIds) {
+        if (tid !== potionUnkId) ids.push(tid);
+      }
+    }
+  }
+  return ids;
+}
 
 function writeBytes(bytes) {
   const ptr = wasm.alloc(bytes.length);
@@ -36,18 +159,35 @@ function callJson(fnName, payloadObj) {
   return out;
 }
 
+/** Transfer `bytes` directly into a `*_owned` WASM loader (Rust takes ownership; caller never deallocs). */
+function callOwned(fnName, bytes) {
+  const ptr = writeBytes(bytes);
+  const rc = wasm[fnName](ptr, bytes.length);
+  const out = JSON.parse(decoder.decode(readOutputBytes()));
+  if (rc !== 0) {
+    throw new Error(out.error || `WASM ${fnName} failed`);
+  }
+  return out;
+}
+
+async function gunzipBytes(gzBytes) {
+  const ds = new DecompressionStream("gzip");
+  const decompressed = new Response(new Response(gzBytes).body.pipeThrough(ds));
+  return new Uint8Array(await decompressed.arrayBuffer());
+}
+
 async function fetchCachedPack(packFile) {
   const url = new URL(`./${packFile}`, self.location.href).href;
   let resp = null;
   if ("caches" in self) {
     try {
-      const cache = await caches.open(CACHE_NAME);
+      const cache = await caches.open(PACK_CACHE_NAME);
       resp = await cache.match(url);
       if (!resp) {
         const fetched = await fetch(url);
         if (!fetched.ok) throw new Error(`HTTP ${fetched.status} fetching ${packFile}`);
         await cache.put(url, fetched.clone());
-        // Prune older pack versions
+        // Prune older pack versions (models live in a separate cache store!)
         const keys = await cache.keys();
         for (const k of keys) {
           if (k.url !== url) await cache.delete(k);
@@ -63,10 +203,466 @@ async function fetchCachedPack(packFile) {
     if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${packFile}`);
   }
 
-  // Decompress gzip pack natively with DecompressionStream
   const ds = new DecompressionStream("gzip");
   const decompressed = new Response(resp.body.pipeThrough(ds));
   return new Uint8Array(await decompressed.arrayBuffer());
+}
+
+async function sha256Hex12(bytes) {
+  if (!self.crypto || !self.crypto.subtle) return null;
+  const hashBuf = await self.crypto.subtle.digest("SHA-256", bytes);
+  const arr = new Uint8Array(hashBuf);
+  let hex = "";
+  for (let i = 0; i < 6; i++) {
+    hex += arr[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+async function inspectCachedModels(manifest) {
+  const info = { svd: false, potion: false, cachedBytes: 0 };
+  if (!("caches" in self)) return info;
+  try {
+    if (!(await caches.has(MODEL_CACHE_NAME))) return info;
+    const cache = await caches.open(MODEL_CACHE_NAME);
+    const mSpec = (manifest && manifest.models) || {};
+    const validFiles = new Set();
+    if (mSpec.svd && mSpec.svd.file) validFiles.add(mSpec.svd.file);
+    if (mSpec.potion && mSpec.potion.cards_file) validFiles.add(mSpec.potion.cards_file);
+    if (mSpec.potion && mSpec.potion.tokens_file) validFiles.add(mSpec.potion.tokens_file);
+
+    // Prune orphaned model files from previous deploys so stale bytes never linger on disk
+    const keys = await cache.keys();
+    let remaining = 0;
+    const present = new Set();
+    for (const k of keys) {
+      const base = new URL(k.url).pathname.split("/").pop() || "";
+      if (!validFiles.has(base)) {
+        await cache.delete(k);
+        continue;
+      }
+      remaining += 1;
+      present.add(base);
+    }
+    if (remaining === 0) {
+      await caches.delete(MODEL_CACHE_NAME);
+      return info;
+    }
+
+    if (mSpec.svd && mSpec.svd.file && present.has(mSpec.svd.file)) {
+      info.svd = true;
+      info.cachedBytes += Number(mSpec.svd.gzip_bytes || 0);
+    }
+    if (mSpec.potion && mSpec.potion.cards_file && mSpec.potion.tokens_file) {
+      const hasC = present.has(mSpec.potion.cards_file);
+      const hasT = present.has(mSpec.potion.tokens_file);
+      if (hasC) info.cachedBytes += Number(mSpec.potion.cards_gzip_bytes || 0);
+      if (hasT) info.cachedBytes += Number(mSpec.potion.tokens_gzip_bytes || 0);
+      if (hasC && hasT) info.potion = true;
+    }
+  } catch {
+    // ignore cache inspection failures (e.g. private browsing restrictions)
+  }
+  return info;
+}
+
+async function fetchModelGzipBytes(filename, prefix, expectedGzipBytes, expectedSha12, signal, onChunk) {
+  const url = new URL(`./${filename}`, self.location.href).href;
+  let cache = null;
+  if ("caches" in self) {
+    try {
+      cache = await caches.open(MODEL_CACHE_NAME);
+      const cached = await cache.match(url);
+      if (cached) {
+        const gz = new Uint8Array(await cached.arrayBuffer());
+        if (gz.byteLength > 0) {
+          const gotHash = expectedSha12 ? await sha256Hex12(gz) : null;
+          if (!expectedSha12 || !gotHash || gotHash === expectedSha12) {
+            onChunk(gz.byteLength, gz.byteLength, true);
+            return { gz, fromCache: true };
+          }
+        }
+        await cache.delete(url);
+      }
+    } catch {
+      cache = null;
+    }
+  }
+
+  const resp = await fetch(url, { signal });
+  if (resp.status === 404) {
+    try {
+      const mResp = await fetch("./manifest.json", { cache: "no-cache", signal });
+      if (mResp.ok) {
+        const fresh = await mResp.json();
+        if (
+          !currentManifest ||
+          fresh.pack_file !== currentManifest.pack_file ||
+          JSON.stringify(fresh.models || {}) !== JSON.stringify(currentManifest.models || {})
+        ) {
+          const err = new Error(
+            "A newer card pack was deployed while this tab was open — reload the page to download models."
+          );
+          err.staleManifest = true;
+          throw err;
+        }
+      }
+    } catch (e) {
+      if (e && e.staleManifest) throw e;
+    }
+    throw new Error(`HTTP 404 fetching ${filename}`);
+  }
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} fetching ${filename}`);
+  }
+
+  const headerLen = Number(resp.headers.get("content-length") || 0);
+  const total = headerLen > 0 ? headerLen : Number(expectedGzipBytes || 0);
+
+  let gz;
+  if (resp.body && typeof resp.body.getReader === "function") {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let loaded = 0;
+    let lastEmit = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      loaded += value.byteLength;
+      const now = performance.now();
+      if (now - lastEmit >= 75) {
+        onChunk(loaded, Math.max(total, loaded), false);
+        lastEmit = now;
+      }
+    }
+    onChunk(loaded, Math.max(total, loaded), false);
+    gz = new Uint8Array(loaded);
+    let off = 0;
+    for (const c of chunks) {
+      gz.set(c, off);
+      off += c.byteLength;
+    }
+  } else {
+    gz = new Uint8Array(await resp.arrayBuffer());
+    onChunk(gz.byteLength, Math.max(total, gz.byteLength), false);
+  }
+
+  // Validate SHA-256 prefix before caching so corrupt downloads never poison the browser cache
+  if (expectedSha12) {
+    const gotHash = await sha256Hex12(gz);
+    if (gotHash && gotHash !== expectedSha12) {
+      throw new Error(`Integrity check failed for ${filename} (expected ${expectedSha12}, got ${gotHash})`);
+    }
+  }
+
+  if (cache) {
+    try {
+      await cache.put(
+        url,
+        new Response(gz, {
+          headers: {
+            "Content-Type": "application/gzip",
+            "Content-Length": String(gz.byteLength),
+          },
+        })
+      );
+      // Prune stale versions of the SAME file prefix only (keep other models intact!)
+      const keys = await cache.keys();
+      for (const k of keys) {
+        if (k.url === url) continue;
+        const base = new URL(k.url).pathname.split("/").pop() || "";
+        if (base.startsWith(prefix)) {
+          await cache.delete(k);
+        }
+      }
+    } catch {
+      // ignore storage quota errors; model still loads into WASM for this session
+    }
+  }
+  return { gz, fromCache: false };
+}
+
+async function fetchDecompressedModel(filename, prefix, expectedGzipBytes, expectedSha12, signal, onChunk) {
+  const first = await fetchModelGzipBytes(filename, prefix, expectedGzipBytes, expectedSha12, signal, onChunk);
+  try {
+    const raw = await gunzipBytes(first.gz);
+    return { raw, fromCache: first.fromCache };
+  } catch (err) {
+    if (!first.fromCache) throw err;
+    // Cached copy was corrupt; evict and re-fetch cleanly once
+    if ("caches" in self) {
+      try {
+        const cache = await caches.open(MODEL_CACHE_NAME);
+        await cache.delete(new URL(`./${filename}`, self.location.href).href);
+      } catch {
+        // ignore
+      }
+    }
+    const retry = await fetchModelGzipBytes(filename, prefix, expectedGzipBytes, expectedSha12, signal, onChunk);
+    const raw = await gunzipBytes(retry.gz);
+    return { raw, fromCache: false };
+  }
+}
+
+function parseSlptAndExtractSlmv(slptBytes) {
+  if (slptBytes.byteLength < 24) {
+    throw new Error(`SLPT buffer too small (${slptBytes.byteLength} bytes)`);
+  }
+  const magic = decoder.decode(slptBytes.subarray(0, 4));
+  if (magic !== "SLPT") {
+    throw new Error(`Invalid SLPT magic header (${magic})`);
+  }
+  const dv = new DataView(slptBytes.buffer, slptBytes.byteOffset, slptBytes.byteLength);
+  const version = dv.getUint32(4, true);
+  if (version !== 1) {
+    throw new Error(`Unsupported SLPT version ${version}`);
+  }
+  const nTokens = dv.getUint32(8, true);
+  const unkId = dv.getUint32(16, true);
+  const vocabBytesLen = dv.getUint32(20, true);
+  const vocabEnd = 24 + vocabBytesLen;
+  const slmvOffset = (vocabEnd + 3) & ~3;
+  if (slmvOffset >= slptBytes.byteLength) {
+    throw new Error("SLPT vocab section exceeds buffer length");
+  }
+  const vocabLines = decoder.decode(slptBytes.subarray(24, vocabEnd)).split("\n");
+  if (vocabLines.length !== nTokens) {
+    throw new Error(`SLPT vocab count mismatch (${vocabLines.length} vs ${nTokens})`);
+  }
+  const map = new Map();
+  for (let i = 0; i < vocabLines.length; i++) {
+    map.set(vocabLines[i], i);
+  }
+  return {
+    vocab: map,
+    unkId,
+    slmvBytes: slptBytes.subarray(slmvOffset),
+  };
+}
+
+async function handleLoadModel(model, autoRestored = false) {
+  if (!wasm || !currentManifest) {
+    throw new Error("Engine not ready yet");
+  }
+  const modelsMeta = currentManifest.models || {};
+  if (model !== "svd" && model !== "potion") {
+    throw new Error(`Unknown model: ${model}`);
+  }
+  const spec = modelsMeta[model];
+  if (!spec) {
+    throw new Error(`Model '${model}' is not included in this build.`);
+  }
+
+  // Cancel any prior in-flight load of the same model and bump generation counter
+  if (modelAborts[model]) {
+    modelAborts[model].abort();
+  }
+  const gen = ++modelLoadGen[model];
+  const ctrl = new AbortController();
+  modelAborts[model] = ctrl;
+  const t0 = performance.now();
+
+  try {
+    if (model === "svd") {
+      const totalExp = Number(spec.gzip_bytes || 0);
+      self.postMessage({
+        type: "model_progress",
+        model,
+        loaded: 0,
+        total: totalExp,
+        phase: "downloading",
+        fromCache: false,
+      });
+      const { raw, fromCache } = await fetchDecompressedModel(
+        spec.file,
+        "svd-",
+        totalExp,
+        spec.sha256_12 || "",
+        ctrl.signal,
+        (loaded, total, cached) => {
+          if (gen !== modelLoadGen[model]) return;
+          self.postMessage({
+            type: "model_progress",
+            model,
+            loaded,
+            total,
+            phase: "downloading",
+            fromCache: cached,
+          });
+        }
+      );
+      if (gen !== modelLoadGen[model]) return;
+      self.postMessage({
+        type: "model_progress",
+        model,
+        loaded: totalExp,
+        total: totalExp,
+        phase: "loading",
+        fromCache,
+      });
+      const status = callOwned("load_svd_owned", raw);
+      if (gen !== modelLoadGen[model]) {
+        callJson("unload_model", { model: "svd" });
+        return;
+      }
+      const cachedModels = await inspectCachedModels(currentManifest);
+      if (gen !== modelLoadGen[model]) return;
+      self.postMessage({
+        type: "model_ready",
+        model,
+        status,
+        fromCache,
+        autoRestored,
+        cachedModels,
+        load_ms: Math.round(performance.now() - t0),
+      });
+    } else if (model === "potion") {
+      const cardsExp = Number(spec.cards_gzip_bytes || 0);
+      const toksExp = Number(spec.tokens_gzip_bytes || 0);
+      const totalExp = cardsExp + toksExp;
+      self.postMessage({
+        type: "model_progress",
+        model,
+        loaded: 0,
+        total: totalExp,
+        phase: "downloading",
+        fromCache: false,
+      });
+
+      const cardsRes = await fetchDecompressedModel(
+        spec.cards_file,
+        "potion-cards-",
+        cardsExp,
+        spec.cards_sha256_12 || "",
+        ctrl.signal,
+        (loaded, total, cached) => {
+          if (gen !== modelLoadGen[model]) return;
+          self.postMessage({
+            type: "model_progress",
+            model,
+            loaded,
+            total: Math.max(totalExp, total + toksExp),
+            phase: "downloading",
+            fromCache: cached,
+          });
+        }
+      );
+      if (gen !== modelLoadGen[model]) return;
+
+      const toksRes = await fetchDecompressedModel(
+        spec.tokens_file,
+        "potion-tok-",
+        toksExp,
+        spec.tokens_sha256_12 || "",
+        ctrl.signal,
+        (loaded, total, cached) => {
+          if (gen !== modelLoadGen[model]) return;
+          self.postMessage({
+            type: "model_progress",
+            model,
+            loaded: cardsExp + loaded,
+            total: Math.max(totalExp, cardsExp + total),
+            phase: "downloading",
+            fromCache: cardsRes.fromCache && cached,
+          });
+        }
+      );
+      if (gen !== modelLoadGen[model]) return;
+
+      const fromCache = cardsRes.fromCache && toksRes.fromCache;
+      self.postMessage({
+        type: "model_progress",
+        model,
+        loaded: totalExp,
+        total: totalExp,
+        phase: "loading",
+        fromCache,
+      });
+
+      // Parse SLPT header & vocab BEFORE mutating WASM state so malformed tokens never leave half a model loaded
+      const parsed = parseSlptAndExtractSlmv(toksRes.raw);
+      callOwned("load_potion_cards_owned", cardsRes.raw);
+      const status = callOwned("load_potion_tokens_owned", parsed.slmvBytes);
+      if (gen !== modelLoadGen[model]) {
+        callJson("unload_model", { model: "potion" });
+        return;
+      }
+      potionVocab = parsed.vocab;
+      potionUnkId = parsed.unkId;
+      potionLoaded = Boolean(status.potion);
+
+      const cachedModels = await inspectCachedModels(currentManifest);
+      if (gen !== modelLoadGen[model]) return;
+      self.postMessage({
+        type: "model_ready",
+        model,
+        status,
+        fromCache,
+        autoRestored,
+        cachedModels,
+        load_ms: Math.round(performance.now() - t0),
+      });
+    }
+  } catch (err) {
+    if (model === "potion") {
+      potionVocab = null;
+      potionLoaded = false;
+      if (wasm) {
+        try {
+          callJson("unload_model", { model: "potion" });
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+    if (err && err.name === "AbortError") return;
+    if (gen !== modelLoadGen[model]) return;
+    self.postMessage({
+      type: "model_error",
+      model,
+      error: String(err && err.message ? err.message : err),
+      staleManifest: Boolean(err && err.staleManifest),
+    });
+  } finally {
+    if (modelAborts[model] === ctrl) {
+      modelAborts[model] = null;
+    }
+  }
+}
+
+function handleUnloadModel(model) {
+  if (model === "svd" || model === "potion") {
+    modelLoadGen[model] += 1;
+    if (modelAborts[model]) {
+      modelAborts[model].abort();
+      modelAborts[model] = null;
+    }
+  } else {
+    modelLoadGen.svd += 1;
+    modelLoadGen.potion += 1;
+    if (modelAborts.svd) {
+      modelAborts.svd.abort();
+      modelAborts.svd = null;
+    }
+    if (modelAborts.potion) {
+      modelAborts.potion.abort();
+      modelAborts.potion = null;
+    }
+  }
+  if (model === "potion" || model === "all") {
+    potionVocab = null;
+    potionLoaded = false;
+  }
+  let status = { svd: false, potion: false, active: [] };
+  if (wasm) {
+    try {
+      status = callJson("unload_model", { model });
+    } catch {
+      // ignore if engine isn't initialized yet
+    }
+  }
+  self.postMessage({ type: "model_unloaded", model, status });
 }
 
 function applyJsRegexMask(pattern) {
@@ -103,6 +699,7 @@ async function initEngine() {
   if (!manifest.wasm_file || !manifest.pack_file) {
     throw new Error("manifest.json is missing wasm_file or pack_file");
   }
+  currentManifest = manifest;
 
   self.postMessage({ type: "status", text: "Downloading card pack & WASM…" });
   const [packBytes, wasmResp] = await Promise.all([
@@ -127,6 +724,8 @@ async function initEngine() {
     inst = res.instance;
   }
   wasm = inst.exports;
+  potionVocab = null;
+  potionLoaded = false;
 
   // Load binary SLPK pack (fast parse -> immediately enables name/tag/gaps)
   const pPtr = writeBytes(packBytes);
@@ -154,7 +753,8 @@ async function initEngine() {
   const stats = JSON.parse(decoder.decode(readOutputBytes()));
   if (brc !== 0) throw new Error(stats.error || "Failed to build search index");
   stats.build_ms = Math.round(performance.now() - t0);
-  self.postMessage({ type: "ready", manifest, meta, stats });
+  const cachedModels = await inspectCachedModels(manifest);
+  self.postMessage({ type: "ready", manifest, meta, stats, cachedModels });
 }
 
 self.onmessage = async (ev) => {
@@ -168,6 +768,16 @@ self.onmessage = async (ev) => {
     return;
   }
 
+  if (msg.type === "load_model") {
+    handleLoadModel(msg.model, Boolean(msg.autoRestored));
+    return;
+  }
+
+  if (msg.type === "unload_model") {
+    handleUnloadModel(msg.model || "all");
+    return;
+  }
+
   try {
     const { id, op, payload } = msg;
     const req = { ...(payload || {}) };
@@ -175,6 +785,12 @@ self.onmessage = async (ev) => {
       const hasRx = applyJsRegexMask(req.oracle_regex || "");
       delete req.oracle_regex;
       if (hasRx) req.use_js_mask = true;
+    }
+    if (op === "discover" && potionLoaded && potionVocab && typeof req.concept === "string" && req.concept.trim()) {
+      const ids = tokenizeWordPiece(req.concept);
+      if (ids.length > 0) {
+        req.potion_token_ids = ids;
+      }
     }
     const result = callJson(op, req);
     self.postMessage({ type: "result", id, result });

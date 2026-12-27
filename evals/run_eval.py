@@ -80,6 +80,7 @@ def run_wasm_eval(
     queries: list[dict[str, Any]],
     *,
     cache_dir: Path | str | None,
+    with_dense: bool = False,
 ) -> dict[str, list[str]]:
     repo_root = Path(__file__).resolve().parents[1]
     wasm_path = repo_root / "wasm" / "target" / "wasm32-unknown-unknown" / "release" / "scrylens_wasm.wasm"
@@ -93,31 +94,57 @@ def run_wasm_eval(
     finally:
         sys.path.pop(0)
 
-    raw_pack, _ = pack_builder.build_pack_bytes(cache_dir=cache_dir)
+    raw_pack, meta = pack_builder.build_pack_bytes(cache_dir=cache_dir)
     with tempfile.TemporaryDirectory() as td:
         pack_file = Path(td) / "eval.slpk"
         q_file = Path(td) / "queries.json"
         pack_file.write_bytes(raw_pack)
         q_file.write_text(json.dumps(queries), encoding="utf-8")
 
+        model_args: list[str] = ["", "", ""]
+        if with_dense:
+            m_meta = pack_builder.build_optional_model_files(
+                Path(td),
+                cache_dir=cache_dir,
+                n_cards=int(meta["n_cards"]),
+                card_keys_sha12=str(meta["card_keys_sha12"]),
+            )
+            if "svd" in m_meta:
+                model_args[0] = str(Path(td) / m_meta["svd"]["file"])
+            if "potion" in m_meta:
+                model_args[1] = str(Path(td) / m_meta["potion"]["cards_file"])
+                model_args[2] = str(Path(td) / m_meta["potion"]["tokens_file"])
+
         js_runner = r"""
 const fs = require("fs");
+const zlib = require("zlib");
 (async () => {
   const wasmBytes = fs.readFileSync(process.argv[1]);
   const packBytes = fs.readFileSync(process.argv[2]);
   const queries = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+  const svdGz = process.argv[4];
+  const potCGz = process.argv[5];
+  const potTGz = process.argv[6];
   const { instance } = await WebAssembly.instantiate(wasmBytes, {});
   const w = instance.exports;
   const enc = new TextEncoder();
   const dec = new TextDecoder();
 
+  function readOut() {
+    return JSON.parse(dec.decode(new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice()));
+  }
   function callRaw(fnName, buf) {
     const ptr = w.alloc(buf.length);
     new Uint8Array(w.memory.buffer, ptr, buf.length).set(buf);
     const rc = w[fnName](ptr, buf.length);
     w.dealloc(ptr, buf.length);
-    const out = new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice();
-    return { rc, data: JSON.parse(dec.decode(out)) };
+    return { rc, data: readOut() };
+  }
+  function callOwned(fnName, buf) {
+    const ptr = w.alloc(buf.length);
+    new Uint8Array(w.memory.buffer, ptr, buf.length).set(buf);
+    const rc = w[fnName](ptr, buf.length);
+    return { rc, data: readOut() };
   }
   function callJson(fnName, obj) {
     return callRaw(fnName, enc.encode(JSON.stringify(obj)));
@@ -127,6 +154,81 @@ const fs = require("fs");
   if (m.rc !== 0) throw new Error(JSON.stringify(m));
   if (w.build_index() !== 0) throw new Error("build_index failed");
 
+  let vocab = null;
+  let unkId = 1;
+  if (svdGz) {
+    const r = callOwned("load_svd_owned", zlib.gunzipSync(fs.readFileSync(svdGz)));
+    if (r.rc !== 0) throw new Error(JSON.stringify(r));
+  }
+  if (potCGz && potTGz) {
+    const rc1 = callOwned("load_potion_cards_owned", zlib.gunzipSync(fs.readFileSync(potCGz)));
+    if (rc1.rc !== 0) throw new Error(JSON.stringify(rc1));
+    const slpt = zlib.gunzipSync(fs.readFileSync(potTGz));
+    const dv = new DataView(slpt.buffer, slpt.byteOffset, slpt.byteLength);
+    unkId = dv.getUint32(16, true);
+    const vlen = dv.getUint32(20, true);
+    const slmvOff = (24 + vlen + 3) & ~3;
+    const lines = dec.decode(slpt.subarray(24, 24 + vlen)).split("\n");
+    vocab = new Map();
+    for (let i = 0; i < lines.length; i++) vocab.set(lines[i], i);
+    const rc2 = callOwned("load_potion_tokens_owned", slpt.subarray(slmvOff));
+    if (rc2.rc !== 0) throw new Error(JSON.stringify(rc2));
+  }
+
+  const CTRL_RE = /[\p{Cc}\p{Cf}]/u;
+  const SPACE_RE = /\p{Zs}/u;
+  const COMB_RE = /\p{Mn}/gu;
+  const PUNCT_RE = /\p{P}/u;
+  const isPunct = (ch) => {
+    const cp = ch.codePointAt(0);
+    return (cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64) || (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126) || PUNCT_RE.test(ch);
+  };
+  function tokenize(text) {
+    if (!vocab || !text) return [];
+    const cleaned = [];
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (cp === 0 || cp === 0xfffd || CTRL_RE.test(ch)) {
+        if (ch === "\t" || ch === "\n" || ch === "\r") cleaned.push(" ");
+        continue;
+      }
+      if (SPACE_RE.test(ch)) { cleaned.push(" "); continue; }
+      cleaned.push(ch);
+    }
+    const norm = cleaned.join("").toLowerCase().normalize("NFD").replace(COMB_RE, "");
+    const words = [];
+    let cur = "";
+    for (const ch of norm) {
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") { if (cur) { words.push(cur); cur = ""; } }
+      else if (isPunct(ch)) { if (cur) { words.push(cur); cur = ""; } words.push(ch); }
+      else cur += ch;
+    }
+    if (cur) words.push(cur);
+    const ids = [];
+    for (const word of words) {
+      const chars = Array.from(word);
+      if (chars.length > 100) continue;
+      let start = 0;
+      const sub = [];
+      let bad = false;
+      while (start < chars.length) {
+        let end = chars.length, found = undefined;
+        while (start < end) {
+          const piece = (start > 0 ? "##" : "") + chars.slice(start, end).join("");
+          const tid = vocab.get(piece);
+          if (tid !== undefined) { found = tid; break; }
+          end -= 1;
+        }
+        if (found === undefined) { bad = true; break; }
+        sub.push(found);
+        start = end;
+      }
+      if (!bad) for (const tid of sub) if (tid !== unkId) ids.push(tid);
+    }
+    return ids;
+  }
+
+  const t0 = performance.now();
   const results = {};
   for (const q of queries) {
     const req = {
@@ -138,20 +240,28 @@ const fs = require("fs");
       strict_structured: Boolean(q.tags || q.any_tags),
       top: 20,
     };
+    if (vocab && q.concept) {
+      const ids = tokenize(q.concept);
+      if (ids.length > 0) req.potion_token_ids = ids;
+    }
     const res = callJson("discover", req);
     if (res.rc !== 0) throw new Error(`${q.id}: ${JSON.stringify(res)}`);
     results[q.id] = (res.data.top || []).map(r => r.name);
   }
+  const elapsed = performance.now() - t0;
+  process.stderr.write(`[wasm] ${queries.length} queries in ${elapsed.toFixed(0)}ms (${(elapsed / queries.length).toFixed(1)}ms/query)\n`);
   console.log(JSON.stringify(results));
 })();
 """
         proc = subprocess.run(
-            [node_bin, "-e", js_runner, str(wasm_path), str(pack_file), str(q_file)],
+            [node_bin, "-e", js_runner, str(wasm_path), str(pack_file), str(q_file), *model_args],
             capture_output=True,
             text=True,
             check=True,
-            timeout=120,
+            timeout=180,
         )
+        if proc.stderr.strip():
+            print(proc.stderr.strip(), file=sys.stderr)
         return json.loads(proc.stdout)
 
 
@@ -203,7 +313,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Run scrylens offline relevance benchmark.")
     ap.add_argument("--eval-file", type=Path, default=Path(__file__).resolve().parent / "relevance_eval.json")
     ap.add_argument("--cache-dir", default=None)
-    ap.add_argument("--mode", choices=("python", "python-dense", "wasm", "all"), default="all")
+    ap.add_argument("--mode", choices=("python", "python-dense", "wasm", "wasm-dense", "all"), default="all")
     ap.add_argument("--worst", type=int, default=8)
     args = ap.parse_args()
 
@@ -228,8 +338,11 @@ def main() -> None:
         res = run_python_eval(queries, cache_dir=args.cache_dir, load_dense=True)
         summarize("Python Full (+ SVD-192 + Potion-32M)", queries, res, show_worst=0)
     if args.mode in ("wasm", "all"):
-        res = run_wasm_eval(queries, cache_dir=args.cache_dir)
-        summarize("Rust WASM", queries, res, show_worst=args.worst)
+        res = run_wasm_eval(queries, cache_dir=args.cache_dir, with_dense=False)
+        summarize("Rust WASM (Sparse)", queries, res, show_worst=args.worst)
+    if args.mode in ("wasm-dense", "all"):
+        res = run_wasm_eval(queries, cache_dir=args.cache_dir, with_dense=True)
+        summarize("Rust WASM (+ SVD-192 + Potion-32M int8)", queries, res, show_worst=0)
 
 
 if __name__ == "__main__":

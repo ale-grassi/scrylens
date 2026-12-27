@@ -2,11 +2,43 @@ export type TabId = "discover" | "similar" | "deck" | "tags";
 export type ViewMode = "grid" | "list";
 export type TriageDecision = "keep" | "spare" | "reject" | "pending";
 
+export type ModelId = "svd" | "potion";
+
+export interface SvdModelManifest {
+  file: string;
+  raw_bytes: number;
+  gzip_bytes: number;
+  sha256_12: string;
+  dim: number;
+  card_keys_sha12: string;
+}
+
+export interface PotionModelManifest {
+  cards_file: string;
+  cards_raw_bytes: number;
+  cards_gzip_bytes: number;
+  cards_sha256_12: string;
+  tokens_file: string;
+  tokens_raw_bytes: number;
+  tokens_gzip_bytes: number;
+  tokens_sha256_12: string;
+  total_gzip_bytes: number;
+  dim: number;
+  vocab_size: number;
+  card_keys_sha12: string;
+}
+
+export interface SiteModelsManifest {
+  svd?: SvdModelManifest;
+  potion?: PotionModelManifest;
+}
+
 export interface PackMeta {
   format: string;
   version: number;
   built_at: string;
   oracle_updated_at?: string | null;
+  card_keys_sha12?: string;
   n_cards: number;
   n_tags: number;
   n_game_changers: number;
@@ -20,6 +52,7 @@ export interface SiteManifest extends PackMeta {
   pack_sha256_12: string;
   wasm_file: string;
   wasm_bytes: number;
+  models?: SiteModelsManifest;
 }
 
 export interface EdhrecRow {
@@ -69,6 +102,7 @@ export interface SearchResponse {
   shown: number;
   channel_groups: string[];
   inferred_tags: string[];
+  active_models?: string[];
   top: CardHit[];
 }
 

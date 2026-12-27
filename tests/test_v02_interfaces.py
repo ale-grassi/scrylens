@@ -871,3 +871,153 @@ def test_lexicon_polarity_and_same_ability_comma_boundary(sample_cache: Path):
     names_opp = [r.name for r in res_opp.top]
     # Smuggler's Share (opponent-only trigger) must rank higher on opponent-draw than on you-draw
     assert names_opp.index("Smuggler's Share") < names_you.index("Smuggler's Share") if "Smuggler's Share" in names_you else "Smuggler's Share" in names_opp
+
+
+def test_dense_slmv_slpt_and_wasm_model_roundtrip(sample_cache: Path, tmp_path: Path):
+    """Verify SLMV/SLPT binary quantization, card_keys_sha12 alignment, and Rust WASM async model loading."""
+    import shutil
+
+    import numpy as np
+
+    from scrylens.refresh import rebuild_embeddings
+
+    repo_root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(repo_root / "web"))
+    try:
+        import pack_builder  # type: ignore[import-not-found]
+    finally:
+        sys.path.pop(0)
+
+    # Build aligned SVD embeddings into sample_cache (no HF network call needed)
+    emb_res = rebuild_embeddings(cache_dir=sample_cache, force=True, potion_encoder=None)
+    assert emb_res["rebuilt"] is True
+
+    out_dir = tmp_path / "dist"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "index.html").write_text("<!doctype html>\n", encoding="utf-8")
+    manifest = pack_builder.build_site_bundle(out_dir, cache_dir=sample_cache, web_src_dir=repo_root / "web")
+    assert manifest["card_keys_sha12"]
+    assert "svd" in manifest["models"]
+    assert manifest["models"]["svd"]["card_keys_sha12"] == manifest["card_keys_sha12"]
+    assert (out_dir / manifest["models"]["svd"]["file"]).exists()
+
+    wasm_path = repo_root / "wasm" / "target" / "wasm32-unknown-unknown" / "release" / "scrylens_wasm.wasm"
+    node_bin = shutil.which("node")
+    if not wasm_path.exists() or not node_bin:
+        pytest.skip("compiled scrylens_wasm.wasm or node not available in this environment")
+
+    raw_pack, py_meta = pack_builder.build_pack_bytes(cache_dir=sample_cache)
+    n_cards = int(py_meta["n_cards"])
+    khash = str(py_meta["card_keys_sha12"])
+
+    svd_mat = np.load(sample_cache / "emb_svd_192.npy")
+    svd_bytes = pack_builder.pack_slmv_bytes(svd_mat, card_keys_sha12=khash)
+    bad_svd_bytes = pack_builder.pack_slmv_bytes(svd_mat, card_keys_sha12="000000000000")
+
+    # Synthetic 8-dim Potion vectors pointing token "kraken" straight at Ominous Seas
+    sidx = Scrylens(cache_dir=sample_cache, load_dense=False).warm().engine.ensure_ready()[0]
+    om_idx = sidx.name_to_idx["Ominous Seas"]
+    pot_cards = np.full((n_cards, 8), 0.05, dtype=np.float32)
+    pot_cards[om_idx] = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    pot_cards /= np.linalg.norm(pot_cards, axis=1, keepdims=True)
+    vocab = ["[PAD]", "[UNK]", "kraken", "token"]
+    tok_mat = np.array(
+        [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [35.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    pot_c_bytes = pack_builder.pack_slmv_bytes(pot_cards, card_keys_sha12=khash)
+    pot_t_bytes = pack_builder.pack_slpt_bytes(vocab, tok_mat, unk_id=1)
+
+    p_file = tmp_path / "p.slpk"
+    s_file = tmp_path / "s.slmv"
+    bs_file = tmp_path / "bs.slmv"
+    pc_file = tmp_path / "pc.slmv"
+    pt_file = tmp_path / "pt.slpt"
+    p_file.write_bytes(raw_pack)
+    s_file.write_bytes(svd_bytes)
+    bs_file.write_bytes(bad_svd_bytes)
+    pc_file.write_bytes(pot_c_bytes)
+    pt_file.write_bytes(pot_t_bytes)
+
+    js_probe = r"""
+const fs = require("fs");
+(async () => {
+  const wasmBytes = fs.readFileSync(process.argv[1]);
+  const packBytes = fs.readFileSync(process.argv[2]);
+  const svdBytes = fs.readFileSync(process.argv[3]);
+  const badSvdBytes = fs.readFileSync(process.argv[4]);
+  const pcBytes = fs.readFileSync(process.argv[5]);
+  const ptBytes = fs.readFileSync(process.argv[6]);
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  const w = instance.exports;
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  function readOut() {
+    return JSON.parse(dec.decode(new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice()));
+  }
+  function callCopy(fn, buf) {
+    const ptr = w.alloc(buf.length);
+    new Uint8Array(w.memory.buffer, ptr, buf.length).set(buf);
+    const rc = w[fn](ptr, buf.length);
+    w.dealloc(ptr, buf.length);
+    return { rc, data: readOut() };
+  }
+  function callOwned(fn, buf) {
+    const ptr = w.alloc(buf.length);
+    new Uint8Array(w.memory.buffer, ptr, buf.length).set(buf);
+    const rc = w[fn](ptr, buf.length);
+    return { rc, data: readOut() };
+  }
+  function callJson(fn, obj) { return callCopy(fn, enc.encode(JSON.stringify(obj))); }
+
+  if (callCopy("load_pack", packBytes).rc !== 0) throw new Error("load_pack failed");
+  if (w.build_index() !== 0) throw new Error("build_index failed");
+
+  const badRes = callOwned("load_svd_owned", badSvdBytes);
+  const svdRes = callOwned("load_svd_owned", svdBytes);
+  const simSvd = callJson("similar", { like: ["Gixian Puppeteer"], ci: "esper", top: 3 });
+
+  // Parse SLPT header and hand SLMV tail to load_potion_tokens_owned
+  const dv = new DataView(ptBytes.buffer, ptBytes.byteOffset, ptBytes.byteLength);
+  const vocabLen = dv.getUint32(20, true);
+  const slmvOff = (24 + vocabLen + 3) & ~3;
+  const vocabLines = dec.decode(ptBytes.subarray(24, 24 + vocabLen)).split("\n");
+  const pcRes = callOwned("load_potion_cards_owned", pcBytes);
+  const ptRes = callOwned("load_potion_tokens_owned", ptBytes.subarray(slmvOff));
+  const discPot = callJson("discover", { concept: "kraken token", potion_token_ids: [2, 3], top: 5 });
+
+  const unlSvd = callJson("unload_model", { model: "svd" });
+  const unlAll = callJson("unload_model", { model: "all" });
+  console.log(JSON.stringify({ badRes, svdRes, simSvd, vocabLines, pcRes, ptRes, discPot, unlSvd, unlAll }));
+})();
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", js_probe, str(wasm_path), str(p_file), str(s_file), str(bs_file), str(pc_file), str(pt_file)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    res = json.loads(proc.stdout)
+    assert res["badRes"]["rc"] == 1
+    assert "mismatch" in res["badRes"]["data"]["error"].lower()
+    assert res["svdRes"]["rc"] == 0
+    assert res["svdRes"]["data"]["svd"] is True
+    assert res["simSvd"]["rc"] == 0
+    assert res["simSvd"]["data"]["active_models"] == ["svd"]
+    assert res["vocabLines"] == vocab
+    assert res["pcRes"]["rc"] == 0
+    assert res["ptRes"]["rc"] == 0
+    assert res["ptRes"]["data"]["potion"] is True
+    assert res["discPot"]["rc"] == 0
+    assert "potion" in res["discPot"]["data"]["active_models"]
+    assert res["discPot"]["data"]["top"][0]["name"] == "Ominous Seas"
+    assert res["unlSvd"]["data"]["svd"] is False
+    assert res["unlSvd"]["data"]["potion"] is True
+    assert res["unlAll"]["data"]["active"] == []

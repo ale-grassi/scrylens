@@ -38,8 +38,14 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install scrylens
-        run: uv sync
+      - name: Install scrylens (with optional dense model support)
+        run: uv sync --extra dense
+
+      - name: Cache Hugging Face Potion-32M snapshot
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: hf-potion-retrieval-32m-v1
 
       - name: Cache daily Scryfall bulk snapshot (pushes only)
         if: github.event_name == 'push'
@@ -51,11 +57,14 @@ jobs:
         id: scry-cache
         with:
           path: .scry_cache
-          key: scry-bulk-${{ env.day }}
+          key: scry-bulk-v2-${{ env.day }}
 
       - name: Refresh Scryfall Oracle Cards, Tags & live Game Changers
         if: github.event_name != 'push' || steps.scry-cache.outputs.cache-hit != 'true'
         run: uv run scrylens refresh --skip-embeddings
+
+      - name: Build aligned SVD-192 & Potion-32M embeddings (when stale or missing)
+        run: uv run python -c "from scrylens.refresh import rebuild_embeddings; print(rebuild_embeddings())"
 
       - name: Setup Rust wasm32 target
         run: rustup target add wasm32-unknown-unknown
@@ -80,6 +89,18 @@ jobs:
 
       - name: Build static pack & GitHub Pages bundle
         run: uv run python web/pack_builder.py --out web/dist
+
+      - name: Verify SVD-192 & Potion-32M models were exported
+        run: |
+          uv run python -c '
+          import json, pathlib, sys
+          m = json.loads(pathlib.Path("web/dist/manifest.json").read_text())
+          models = m.get("models") or {}
+          missing = [k for k in ("svd", "potion") if k not in models]
+          if missing:
+              sys.exit(f"Missing expected browser models in manifest.json: {missing}")
+          print("Verified models:", {k: v.get("gzip_bytes") or v.get("total_gzip_bytes") for k, v in models.items()})
+          '
 
       - uses: actions/configure-pages@v5
 

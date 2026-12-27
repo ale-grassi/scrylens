@@ -225,7 +225,7 @@ def rebuild_embeddings(
 
             print(f"[embed] Encoding {n_cards:,} cards with minishlab/potion-retrieval-32M...", file=sys.stderr)
             m2v = StaticModel.from_pretrained("minishlab/potion-retrieval-32M")
-            raw_p = m2v.encode(rich_texts, show_progress_bar=False).astype(np.float32)
+            raw_p = m2v.encode(rich_texts).astype(np.float32)
             emb_potion = normalize(raw_p, norm="l2", axis=1).astype(np.float32)
         except Exception as e:
             potion_warning = f"Potion-32M unavailable ({e}); falling back to SVD-192 only."

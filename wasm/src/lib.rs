@@ -1,5 +1,6 @@
 //! `scrylens_wasm` — Compact Rust -> WASM search & deck analysis engine (`extern "C"` linear-memory bridge).
 
+pub mod dense;
 pub mod gaps;
 pub mod index;
 pub mod lexicon;
@@ -7,6 +8,7 @@ pub mod pack;
 pub mod query;
 pub mod text;
 
+use dense::{DenseModels, QuantizedMatrix};
 use index::SearchIndex;
 use pack::Pack;
 use query::QueryRequest;
@@ -17,6 +19,7 @@ use std::cell::RefCell;
 struct EngineState {
     pack: Option<Pack>,
     index: Option<SearchIndex>,
+    dense: DenseModels,
     js_mask: Option<Vec<u8>>,
     out_buf: Vec<u8>,
 }
@@ -26,9 +29,28 @@ impl EngineState {
         Self {
             pack: None,
             index: None,
+            dense: DenseModels::new(),
             js_mask: None,
             out_buf: Vec::new(),
         }
+    }
+
+    fn model_status_json(&self) -> serde_json::Value {
+        let mut active: Vec<&'static str> = Vec::new();
+        if self.dense.has_svd() {
+            active.push("svd");
+        }
+        if self.dense.has_potion() {
+            active.push("potion");
+        }
+        json!({
+            "svd": self.dense.has_svd(),
+            "svd_dim": self.dense.svd.as_ref().map(|m| m.dim),
+            "potion": self.dense.has_potion(),
+            "potion_cards": self.dense.has_potion_cards(),
+            "potion_dim": self.dense.potion_cards.as_ref().map(|m| m.dim),
+            "active": active,
+        })
     }
 
     fn set_ok<T: serde::Serialize>(&mut self, val: &T) -> i32 {
@@ -58,19 +80,32 @@ fn read_input_slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 
 #[no_mangle]
 pub extern "C" fn alloc(len: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(len.max(1));
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
-    ptr
+    let buf = vec![0u8; len.max(1)].into_boxed_slice();
+    Box::into_raw(buf) as *mut u8
 }
 
 #[no_mangle]
 pub extern "C" fn dealloc(ptr: *mut u8, len: usize) {
     if !ptr.is_null() {
         unsafe {
-            drop(Vec::from_raw_parts(ptr, 0, len.max(1)));
+            let slice = std::ptr::slice_from_raw_parts_mut(ptr, len.max(1));
+            drop(Box::from_raw(slice));
         }
     }
+}
+
+fn take_owned_vec(ptr: *mut u8, len: usize) -> Vec<u8> {
+    if ptr.is_null() {
+        return Vec::new();
+    }
+    let mut v = unsafe {
+        let slice = std::ptr::slice_from_raw_parts_mut(ptr, len.max(1));
+        Box::from_raw(slice).into_vec()
+    };
+    if len == 0 {
+        v.clear();
+    }
+    v
 }
 
 #[no_mangle]
@@ -93,6 +128,7 @@ pub extern "C" fn load_pack(ptr: *const u8, len: usize) -> i32 {
                 let meta = p.meta.clone();
                 s.pack = Some(p);
                 s.index = None;
+                s.dense.clear();
                 s.js_mask = None;
                 s.set_ok(&meta)
             }
@@ -174,6 +210,125 @@ pub extern "C" fn find(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
+/// Take ownership of an `alloc(len)` buffer containing `SLMV` v1 SVD-192 weights.
+/// Caller MUST NOT call `dealloc(ptr, len)` after invoking this function.
+#[no_mangle]
+pub extern "C" fn load_svd_owned(ptr: *mut u8, len: usize) -> i32 {
+    let buf = take_owned_vec(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let (n_cards, key_hash) = match s.pack {
+            Some(ref p) => (p.n_cards, p.meta.card_keys_sha12.clone()),
+            None => return s.set_err("Pack not loaded"),
+        };
+        match QuantizedMatrix::from_slmv_owned(buf, Some(n_cards), Some(&key_hash)) {
+            Ok(mat) => {
+                s.dense.svd = Some(mat);
+                let status = s.model_status_json();
+                s.set_ok(&status)
+            }
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+/// Take ownership of an `alloc(len)` buffer containing `SLMV` v1 Potion-32M card embeddings.
+/// Caller MUST NOT call `dealloc(ptr, len)` after invoking this function.
+#[no_mangle]
+pub extern "C" fn load_potion_cards_owned(ptr: *mut u8, len: usize) -> i32 {
+    let buf = take_owned_vec(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let (n_cards, key_hash) = match s.pack {
+            Some(ref p) => (p.n_cards, p.meta.card_keys_sha12.clone()),
+            None => return s.set_err("Pack not loaded"),
+        };
+        match QuantizedMatrix::from_slmv_owned(buf, Some(n_cards), Some(&key_hash)) {
+            Ok(mat) => {
+                if let Some(ref toks) = s.dense.potion_tokens {
+                    if toks.dim != mat.dim {
+                        s.dense.potion_tokens = None;
+                    }
+                }
+                s.dense.potion_cards = Some(mat);
+                let status = s.model_status_json();
+                s.set_ok(&status)
+            }
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+/// Take ownership of an `alloc(len)` buffer containing `SLMV` v1 Potion-32M token embeddings.
+/// Caller MUST NOT call `dealloc(ptr, len)` after invoking this function.
+#[no_mangle]
+pub extern "C" fn load_potion_tokens_owned(ptr: *mut u8, len: usize) -> i32 {
+    let buf = take_owned_vec(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        if s.pack.is_none() {
+            return s.set_err("Pack not loaded");
+        }
+        match QuantizedMatrix::from_slmv_owned(buf, None, None) {
+            Ok(mat) => {
+                if let Some(cards_dim) = s.dense.potion_cards.as_ref().map(|c| c.dim) {
+                    if cards_dim != mat.dim {
+                        return s.set_err(&format!(
+                            "Potion token dimension mismatch (tokens={}, cards={cards_dim})",
+                            mat.dim
+                        ));
+                    }
+                }
+                s.dense.potion_tokens = Some(mat);
+                let status = s.model_status_json();
+                s.set_ok(&status)
+            }
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct UnloadModelReq {
+    model: Option<String>,
+}
+
+#[no_mangle]
+pub extern "C" fn unload_model(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let which = if bytes.is_empty() {
+            "all".to_string()
+        } else {
+            match serde_json::from_slice::<UnloadModelReq>(bytes) {
+                Ok(r) => r.model.unwrap_or_else(|| "all".to_string()),
+                Err(e) => return s.set_err(&format!("Invalid unload_model JSON: {e}")),
+            }
+        };
+        match which.as_str() {
+            "svd" => s.dense.svd = None,
+            "potion" => {
+                s.dense.potion_cards = None;
+                s.dense.potion_tokens = None;
+            }
+            "all" | "" => s.dense.clear(),
+            other => return s.set_err(&format!("Unknown model '{other}'")),
+        }
+        let status = s.model_status_json();
+        s.set_ok(&status)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn model_status() -> i32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let status = s.model_status_json();
+        s.set_ok(&status)
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn discover(ptr: *const u8, len: usize) -> i32 {
     let bytes = read_input_slice(ptr, len);
@@ -186,7 +341,7 @@ pub extern "C" fn discover(ptr: *const u8, len: usize) -> i32 {
         let (Some(ref p), Some(ref idx)) = (&s.pack, &s.index) else {
             return s.set_err("Index not ready yet");
         };
-        let res = query::run_discover(p, idx, &req, s.js_mask.as_deref());
+        let res = query::run_discover(p, idx, &s.dense, &req, s.js_mask.as_deref());
         match res {
             Ok(val) => s.set_ok(&val),
             Err(e) => s.set_err(&e),
@@ -206,7 +361,7 @@ pub extern "C" fn similar(ptr: *const u8, len: usize) -> i32 {
         let (Some(ref p), Some(ref idx)) = (&s.pack, &s.index) else {
             return s.set_err("Index not ready yet");
         };
-        let res = query::run_similar(p, idx, &req, s.js_mask.as_deref());
+        let res = query::run_similar(p, idx, &s.dense, &req, s.js_mask.as_deref());
         match res {
             Ok(val) => s.set_ok(&val),
             Err(e) => s.set_err(&e),
@@ -476,7 +631,7 @@ mod tests {
             top: Some(3),
             ..Default::default()
         };
-        let disc = query::run_discover(&p, &sidx, &req, None).expect("discover ok");
+        let disc = query::run_discover(&p, &sidx, &DenseModels::new(), &req, None).expect("discover ok");
         assert_eq!(disc.top[0].name, "Gixian Puppeteer");
 
         let sim_req = QueryRequest {
@@ -484,8 +639,76 @@ mod tests {
             top: Some(2),
             ..Default::default()
         };
-        let sim = query::run_similar(&p, &sidx, &sim_req, None).expect("similar ok");
+        let sim = query::run_similar(&p, &sidx, &DenseModels::new(), &sim_req, None).expect("similar ok");
         assert!(!sim.top.is_empty());
+
+        // Test QuantizedMatrix (SLMV v1) + DenseModels SVD & Potion scoring + hash validation
+        fn make_slmv(rows: &[Vec<f32>], key_hash: &str) -> Vec<u8> {
+            let n_r = rows.len() as u32;
+            let dim = rows[0].len() as u32;
+            let mut out = Vec::new();
+            out.extend_from_slice(dense::SLMV_MAGIC);
+            out.extend_from_slice(&dense::SLMV_VERSION.to_le_bytes());
+            out.extend_from_slice(&n_r.to_le_bytes());
+            out.extend_from_slice(&dim.to_le_bytes());
+            let mut kh = [0u8; 12];
+            let kb = key_hash.as_bytes();
+            kh[..kb.len().min(12)].copy_from_slice(&kb[..kb.len().min(12)]);
+            out.extend_from_slice(&kh);
+            let mut qbytes = Vec::new();
+            for row in rows {
+                let max_a = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let sc = if max_a > 1e-12 { max_a / 127.0 } else { 1.0 };
+                out.extend_from_slice(&sc.to_le_bytes());
+                for &v in row {
+                    let q = (v / sc).round().clamp(-127.0, 127.0) as i8;
+                    qbytes.push(q as u8);
+                }
+            }
+            out.extend_from_slice(&qbytes);
+            out
+        }
+
+        let svd_buf = make_slmv(
+            &[
+                vec![1.0, 0.0, 0.0, 0.0],
+                vec![0.0, 1.0, 0.0, 0.0],
+                vec![0.0, 0.99, 0.14, 0.0],
+            ],
+            "abc123def456",
+        );
+        // Hash mismatch rejected
+        assert!(QuantizedMatrix::from_slmv_owned(svd_buf.clone(), Some(3), Some("deadbeef0000")).is_err());
+        // Row count mismatch rejected
+        assert!(QuantizedMatrix::from_slmv_owned(svd_buf.clone(), Some(4), Some("abc123def456")).is_err());
+
+        let mut dm = DenseModels::new();
+        dm.svd = Some(QuantizedMatrix::from_slmv_owned(svd_buf, Some(3), Some("abc123def456")).unwrap());
+        let sim_svd = query::run_similar(&p, &sidx, &dm, &sim_req, None).expect("similar with svd");
+        assert_eq!(sim_svd.active_models, vec!["svd"]);
+        assert_eq!(sim_svd.top[0].name, "Ominous Seas");
+
+        // Potion cards + tokens scoring (tokens point strongly to card 2: Ominous Seas)
+        let pot_c = make_slmv(
+            &[
+                vec![1.0, 0.0, 0.0, 0.0],
+                vec![0.0, 1.0, 0.0, 0.0],
+                vec![0.0, 0.0, 1.0, 0.0],
+            ],
+            "abc123def456",
+        );
+        let pot_t = make_slmv(&[vec![0.0, 0.0, 0.0, 1.0], vec![0.0, 0.0, 20.0, 0.0]], "");
+        dm.potion_cards = Some(QuantizedMatrix::from_slmv_owned(pot_c, Some(3), Some("abc123def456")).unwrap());
+        dm.potion_tokens = Some(QuantizedMatrix::from_slmv_owned(pot_t, None, None).unwrap());
+        let pot_req = QueryRequest {
+            concept: Some("kraken tokens".into()),
+            potion_token_ids: Some(vec![1]),
+            top: Some(3),
+            ..Default::default()
+        };
+        let disc_pot = query::run_discover(&p, &sidx, &dm, &pot_req, None).expect("discover with potion");
+        assert_eq!(disc_pot.active_models, vec!["potion"]);
+        assert_eq!(disc_pot.top[0].name, "Ominous Seas");
 
         let rep = gaps::analyze_gaps(&p, "Commander\n1 Tymna the Weaver\n\nDeck\n1 Black Lotus\n").expect("gaps ok");
         assert!(rep.missing_from_oracle.is_empty());

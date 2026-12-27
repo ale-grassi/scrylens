@@ -8,6 +8,7 @@ import {
   List,
   Loader2,
   Moon,
+  RefreshCw,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -36,10 +37,11 @@ import { CardDetailModal } from "@/components/CardDetailModal";
 import { CardGridSkeleton, CardResultsView } from "@/components/CardGrid";
 import { DeckGapsView } from "@/components/DeckGapsView";
 import { ManaSymbols } from "@/components/ManaText";
+import { ModelsPopover } from "@/components/ModelsPopover";
 import { TagsView } from "@/components/TagsView";
 import { TokenCombobox } from "@/components/TokenCombobox";
 import { TriageSheet } from "@/components/TriageSheet";
-import { useScrylensWorker } from "@/hooks/useScrylensWorker";
+import { type ModelReadyEvent, useScrylensWorker } from "@/hooks/useScrylensWorker";
 import { useTriageStore } from "@/hooks/useTriageStore";
 import {
   cardKey,
@@ -63,6 +65,7 @@ import type {
   EdhrecPageData,
   GapQuerySpec,
   GapReport,
+  ModelId,
   SearchResponse,
   SearchState,
   TabId,
@@ -121,8 +124,60 @@ function loadSavedTheme(): "dark" | "light" {
   }
 }
 
+function formatModelLabel(id: string): string {
+  if (id === "svd") return "SVD-192";
+  if (id === "potion") return "Potion-32M";
+  return id;
+}
+
 export function App() {
-  const engine = useScrylensWorker();
+  const [modelPrompt, setModelPrompt] = useState<{ text: string } | null>(null);
+  const rerunActiveTabRef = useRef<() => void>(() => {});
+  const modelAffectsViewRef = useRef<(id: ModelId) => boolean>(() => true);
+  const modelToastIdRef = useRef<string | number | null>(null);
+  const hasSearchedOnceRef = useRef(false);
+
+  const dismissModelPrompt = useCallback(() => {
+    setModelPrompt(null);
+    if (modelToastIdRef.current !== null) {
+      toast.dismiss(modelToastIdRef.current);
+      modelToastIdRef.current = null;
+    }
+  }, []);
+
+  const handleModelReady = useCallback((ev: ModelReadyEvent) => {
+    const label = formatModelLabel(ev.model);
+    if (!hasSearchedOnceRef.current) return;
+    const affectsCurrent = modelAffectsViewRef.current(ev.model);
+    if (affectsCurrent) {
+      setModelPrompt({ text: `${label} is ready.` });
+    }
+    if (!ev.autoRestored) {
+      if (modelToastIdRef.current !== null) {
+        toast.dismiss(modelToastIdRef.current);
+      }
+      const desc = affectsCurrent
+        ? ev.fromCache
+          ? "Loaded from browser cache."
+          : "Cached locally for future sessions."
+        : ev.model === "svd"
+        ? "Boosts Similar, Like seeds & Deck Synergy."
+        : "Boosts Concept Search & Similar.";
+      modelToastIdRef.current = toast.success(`${label} loaded`, {
+        description: desc,
+        ...(affectsCurrent
+          ? {
+              action: {
+                label: "Re-run search",
+                onClick: () => rerunActiveTabRef.current(),
+              },
+            }
+          : {}),
+      });
+    }
+  }, []);
+
+  const engine = useScrylensWorker({ onModelReady: handleModelReady });
   const triage = useTriageStore();
 
   const [theme, setTheme] = useState<"dark" | "light">(loadSavedTheme);
@@ -157,6 +212,7 @@ export function App() {
     inferred: string[];
     boost: boolean;
     edhrecPages: string[];
+    activeModels: string[];
   } | null>(null);
   const [discoverLimit, setDiscoverLimit] = useState(DISCOVER_PAGE_SIZE);
   const [discoverLoading, setDiscoverLoading] = useState(false);
@@ -164,6 +220,7 @@ export function App() {
   const [discoverError, setDiscoverError] = useState("");
   const [edhrecWarning, setEdhrecWarning] = useState("");
   const [hasSearchedOnce, setHasSearchedOnce] = useState(false);
+  hasSearchedOnceRef.current = hasSearchedOnce;
 
   // Similar state
   const [simCardsInput, setSimCardsInput] = useState("");
@@ -294,6 +351,7 @@ export function App() {
       }
       if (clearError) engine.setEngineError("");
       setEdhrecWarning("");
+      dismissModelPrompt();
 
       const rxErr = validateRegex(st.rx);
       if (rxErr) {
@@ -409,6 +467,7 @@ export function App() {
           inferred: res.inferred_tags || [],
           boost: op === "discover" && st.boost,
           edhrecPages: fetchedEdhrec.map((p) => p.page),
+          activeModels: res.active_models || [],
         });
       } catch (err) {
         if (seq !== discoverSeqRef.current) return;
@@ -468,6 +527,7 @@ export function App() {
       }
       engine.setEngineError("");
       setSimilarError("");
+      dismissModelPrompt();
       setSimilarSeeds(seeds);
       writeStateToUrl(searchRef.current, "similar", viewMode, seeds, push);
       if (!engine.isReady) {
@@ -497,7 +557,11 @@ export function App() {
         const ms = Math.round(performance.now() - t0);
         setSimilarItems(res.top || []);
         setHasSearchedSimilar(true);
-        setSimilarMeta(`Top ${res.shown} cards similar to ${seeds.join(", ")} · ${ms} ms`);
+        const modStr =
+          res.active_models && res.active_models.length > 0
+            ? ` · Models: ${res.active_models.map(formatModelLabel).join(" + ")}`
+            : "";
+        setSimilarMeta(`Top ${res.shown} cards similar to ${seeds.join(", ")} · ${ms} ms${modStr}`);
       } catch (err) {
         if (seq !== similarSeqRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
@@ -592,9 +656,46 @@ export function App() {
         clearError: !(hashRes.attempted && !hashRes.ok),
         deckOverride: hashRes.deck,
       });
+      // Restore previously opt-in cached models AFTER first results render so cold boot stays instant
+      engine.restoreSavedModels();
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine.readyCount]);
+
+  const rerunActiveTab = useCallback(() => {
+    dismissModelPrompt();
+    if (activeTab === "similar" && simCardsInputRef.current.trim()) {
+      executeSimilar(simCardsInputRef.current, similarLimit, false);
+    } else {
+      executeDiscover(searchRef.current, discoverLimit);
+    }
+  }, [activeTab, discoverLimit, dismissModelPrompt, executeDiscover, executeSimilar, similarLimit]);
+  rerunActiveTabRef.current = rerunActiveTab;
+
+  modelAffectsViewRef.current = (id: ModelId) => {
+    if (activeTab === "similar") return Boolean(simCardsInputRef.current.trim());
+    if (activeTab !== "discover") return false;
+    const s = searchRef.current;
+    const hasSeedOrDeck = s.like.length > 0 || Boolean(s.useDeck && committedDeckRef.current);
+    if (id === "svd") return hasSeedOrDeck;
+    return Boolean(s.q) || hasSeedOrDeck;
+  };
+
+  const handleDisableModel = useCallback(
+    (id: ModelId) => {
+      engine.disableModel(id);
+      if (hasSearchedOnceRef.current && modelAffectsViewRef.current(id)) {
+        setModelPrompt({ text: `${formatModelLabel(id)} disabled.` });
+      }
+    },
+    [engine]
+  );
+
+  const handleClearModels = useCallback(async () => {
+    dismissModelPrompt();
+    await engine.clearDownloadedModels();
+    toast.info("Cleared downloaded models and reset WASM memory.");
+  }, [dismissModelPrompt, engine]);
 
   // Flush any search queued while the WASM worker was restarting
   useEffect(() => {
@@ -1185,6 +1286,18 @@ export function App() {
 
             {/* Right actions */}
             <div className="order-2 flex items-center gap-1.5 sm:order-3">
+              <ModelsPopover
+                manifest={engine.manifest}
+                isEngineReady={engine.isReady}
+                models={engine.models}
+                enabledModels={engine.enabledModels}
+                activeModels={engine.activeModels}
+                isDownloading={engine.isDownloadingModel}
+                cachedModelBytes={engine.cachedModelBytes}
+                onEnable={engine.enableModel}
+                onDisable={handleDisableModel}
+                onClearAll={handleClearModels}
+              />
               <Button
                 ref={triageTriggerRef}
                 id="triage-toggle"
@@ -1859,6 +1972,40 @@ export function App() {
                 </div>
               )}
 
+              {/* Non-disruptive model state change prompt */}
+              {modelPrompt && (
+                <div
+                  id="model-rerun-banner"
+                  role="status"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200"
+                >
+                  <span>
+                    <strong>{modelPrompt.text}</strong> Re-run to update rankings without losing your scroll position.
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      id="btn-rerun-models"
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={rerunActiveTab}
+                      className="h-6 gap-1 px-2 text-xs"
+                    >
+                      <RefreshCw className="size-3" />
+                      Re-run search
+                    </Button>
+                    <button
+                      type="button"
+                      aria-label="Dismiss model notification"
+                      onClick={dismissModelPrompt}
+                      className="rounded p-0.5 hover:bg-background/50"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Results toolbar */}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div id="discover-meta" aria-live="polite" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -1880,6 +2027,11 @@ export function App() {
                       )}
                       {discoverMeta.edhrecPages.length > 0 && (
                         <span>· EDHREC: {discoverMeta.edhrecPages.join(", ")}</span>
+                      )}
+                      {discoverMeta.activeModels.length > 0 && (
+                        <span id="discover-active-models" className="font-medium text-emerald-700 dark:text-emerald-300">
+                          · Models: {discoverMeta.activeModels.map(formatModelLabel).join(" + ")}
+                        </span>
                       )}
                     </>
                   )}
@@ -2031,6 +2183,37 @@ export function App() {
                 </form>
               </Card>
 
+              {modelPrompt && (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200"
+                >
+                  <span>
+                    <strong>{modelPrompt.text}</strong> Re-run to update similarity rankings.
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={rerunActiveTab}
+                      className="h-6 gap-1 px-2 text-xs"
+                    >
+                      <RefreshCw className="size-3" />
+                      Re-run
+                    </Button>
+                    <button
+                      type="button"
+                      aria-label="Dismiss model notification"
+                      onClick={dismissModelPrompt}
+                      className="rounded p-0.5 hover:bg-background/50"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p id="similar-meta" aria-live="polite" className="text-xs text-muted-foreground">
                   {similarMeta}
@@ -2164,7 +2347,7 @@ export function App() {
         <footer className="border-t px-4 py-3 text-xs text-muted-foreground">
           <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
             <span>
-              Runs locally in WebAssembly (BM25 + TF-IDF + Functional Tag-IDF + live EDHREC). CLI adds SVD-192, Potion-32M, BGE-small &amp; Spellbook. Unofficial Fan Content · Card data &amp; art © Scryfall / Wizards of the Coast.
+              Runs locally in WebAssembly (BM25 + TF-IDF + Functional Tag-IDF + live EDHREC + opt-in SVD-192 &amp; Potion-32M). CLI adds BGE-small &amp; Spellbook. Unofficial Fan Content · Card data &amp; art © Scryfall / Wizards of the Coast.
             </span>
             {engine.manifest && (
               <span id="footer-meta">

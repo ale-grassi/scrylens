@@ -1,5 +1,6 @@
 //! Query handlers (`find`, `discover`, `similar`, `tags`, `card_detail`) operating on `Pack` + `SearchIndex`.
 
+use crate::dense::DenseModels;
 use crate::gaps::parse_decklist_text;
 use crate::index::{rrf_fuse, top_indices, SearchIndex, DEFAULT_POP_TIEBREAK_WEIGHT, DEFAULT_RRF_K};
 use crate::lexicon::{
@@ -57,6 +58,7 @@ pub struct QueryRequest {
     pub top: Option<usize>,
     pub name_contains: Option<String>,
     pub use_js_mask: Option<bool>,
+    pub potion_token_ids: Option<Vec<u32>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,6 +106,8 @@ pub struct SearchResponse {
     pub shown: usize,
     pub channel_groups: Vec<String>,
     pub inferred_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_models: Vec<String>,
     pub top: Vec<CardHitOut>,
 }
 
@@ -471,11 +475,18 @@ pub fn run_find(pack: &Pack, idx_opt: Option<&SearchIndex>, req: &QueryRequest, 
         shown: top.len(),
         channel_groups: vec!["structured".into()],
         inferred_tags: vec![],
+        active_models: vec![],
         top,
     })
 }
 
-pub fn run_similar(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask: Option<&[u8]>) -> Result<SearchResponse, String> {
+pub fn run_similar(
+    pack: &Pack,
+    sidx: &SearchIndex,
+    dense: &DenseModels,
+    req: &QueryRequest,
+    js_mask: Option<&[u8]>,
+) -> Result<SearchResponse, String> {
     let raw_seeds = req.like.as_deref().unwrap_or(&[]);
     if raw_seeds.is_empty() {
         return Err("Provide at least one seed card in `like`.".into());
@@ -489,7 +500,7 @@ pub fn run_similar(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask:
     }
     let seed_set: HashSet<usize> = seed_idxs.iter().copied().collect();
     let mask = build_mask(pack, req, None, &seed_set, js_mask, false)?;
-    let scores = sidx.score_seed_blend(&seed_idxs);
+    let (scores, active_models) = sidx.score_seed_blend(&seed_idxs, dense);
     let lim = req.top.unwrap_or(24);
     let cands = top_indices(&scores, Some(&mask), if lim == 0 { 200 } else { lim }, Some(&seed_set));
     let top: Vec<CardHitOut> = cands
@@ -506,11 +517,18 @@ pub fn run_similar(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask:
         shown: top.len(),
         channel_groups: vec!["like".into()],
         inferred_tags: vec![],
+        active_models,
         top,
     })
 }
 
-pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask: Option<&[u8]>) -> Result<SearchResponse, String> {
+pub fn run_discover(
+    pack: &Pack,
+    sidx: &SearchIndex,
+    dense: &DenseModels,
+    req: &QueryRequest,
+    js_mask: Option<&[u8]>,
+) -> Result<SearchResponse, String> {
     let mut excl_set = HashSet::new();
     let mut deck_seeds = Vec::new();
     let mut ci_auto: Option<u8> = None;
@@ -602,6 +620,12 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
 
     let mut channels: Vec<(String, Vec<usize>, f32)> = Vec::new();
     let mut inferred_tags = Vec::new();
+    let mut active_models: Vec<String> = Vec::new();
+    let mut add_active_model = |name: &str| {
+        if !active_models.iter().any(|m| m == name) {
+            active_models.push(name.to_string());
+        }
+    };
     let mut rel_score = vec![0.0f32; pack.n_cards];
     let mut has_rel = false;
     let mut inferred_polarity: Option<Polarity> = None;
@@ -622,6 +646,14 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
                 s_bm[i] += 0.45 * s_bm_ex[i];
                 s_tf[i] += 0.35 * s_tf_ex[i];
             }
+        }
+        let s_pot = adj_req
+            .potion_token_ids
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .and_then(|ids| dense.score_potion_tokens(ids));
+        if s_pot.is_some() {
+            add_active_model("potion");
         }
         let s_lex_tags = sidx.score_tag_query(&exp.tag_weights);
         let (s_prf, prf_tags) = sidx.score_tag_prf(pack, &s_bm, &vmask, 8);
@@ -646,7 +678,10 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
             if bm_max > 0.0 {
                 rel_score[i] += 0.50 * s_bm[i].max(0.0) / bm_max;
             }
-            rel_score[i] += 0.25 * s_tf[i].max(0.0) + 0.15 * s_lex_tags[i].max(0.0) + 0.10 * s_prf[i].max(0.0);
+            rel_score[i] += 0.25 * s_tf[i].max(0.0)
+                + s_pot.as_ref().map_or(0.0, |vp| 0.15 * vp[i].max(0.0))
+                + 0.15 * s_lex_tags[i].max(0.0)
+                + 0.10 * s_prf[i].max(0.0);
         }
         has_rel = true;
 
@@ -661,10 +696,19 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
                 channels.push((cname.to_string(), top_c, w));
             }
         }
+        if let Some(ref vp) = s_pot {
+            let top_p = top_indices(vp, Some(&vmask), per_ch_k, Some(&excl_set));
+            if !top_p.is_empty() {
+                channels.push(("concept_potion".into(), top_p, 0.25));
+            }
+        }
     }
 
     if !seed_idxs.is_empty() {
-        let s_l = sidx.score_seed_blend(&seed_idxs);
+        let (s_l, used) = sidx.score_seed_blend(&seed_idxs, dense);
+        for m in used {
+            add_active_model(&m);
+        }
         for i in 0..pack.n_cards {
             rel_score[i] += s_l[i].max(0.0);
         }
@@ -676,7 +720,10 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
     }
 
     if !deck_seeds.is_empty() {
-        let s_d = sidx.score_seed_blend(&deck_seeds);
+        let (s_d, used) = sidx.score_seed_blend(&deck_seeds, dense);
+        for m in used {
+            add_active_model(&m);
+        }
         for i in 0..pack.n_cards {
             rel_score[i] += s_d[i].max(0.0);
         }
@@ -955,6 +1002,7 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
         shown: rows.len(),
         channel_groups: groups_used,
         inferred_tags,
+        active_models,
         top: rows,
     })
 }
