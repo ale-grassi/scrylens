@@ -14,6 +14,7 @@ import { Input } from "@/components/ui/input";
 import { DecisionButtons } from "@/components/CardGrid";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
 import { copyToClipboard } from "@/lib/deckCodec";
+import { formatEdhrecBadge } from "@/lib/edhrec";
 import type { CardHit, TriageDecision, TriageRecord } from "@/lib/types";
 
 interface CardDetailModalProps {
@@ -113,6 +114,11 @@ export function CardDetailModal({
   if (card.rrf_score != null) scoreBits.push(`RRF: ${card.rrf_score.toFixed(4)}`);
   if (card.sim != null) scoreBits.push(`Similarity: ${(card.sim * 100).toFixed(1)}%`);
   if (card.channel_groups?.length) scoreBits.push(`Channels: ${card.channel_groups.join(", ")}`);
+  const edhMeta = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
+  if (edhMeta) {
+    const liftBit = card.edhrec_lift != null && card.edhrec_lift > 0 ? ` · lift ${card.edhrec_lift.toFixed(2)}` : "";
+    scoreBits.push(`EDHREC: ${edhMeta}${liftBit}`);
+  }
 
   const imgSrc = backFace && card.back_image_url ? card.back_image_url : card.image_url || "";
 

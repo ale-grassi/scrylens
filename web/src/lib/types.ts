@@ -22,6 +22,18 @@ export interface SiteManifest extends PackMeta {
   wasm_bytes: number;
 }
 
+export interface EdhrecRow {
+  name: string;
+  synergy?: number | null;
+  lift?: number | null;
+  num_decks?: number | null;
+}
+
+export interface EdhrecPageData {
+  page: string;
+  rows: EdhrecRow[];
+}
+
 export interface CardHit {
   idx: number;
   id: string;
@@ -46,6 +58,10 @@ export interface CardHit {
   sim?: number | null;
   relevance?: number | null;
   channel_groups?: string[] | null;
+  edhrec_synergy?: number | null;
+  edhrec_lift?: number | null;
+  edhrec_num_decks?: number | null;
+  edhrec_pages?: string[] | null;
 }
 
 export interface SearchResponse {
@@ -115,17 +131,26 @@ export interface SearchState {
   q: string;
   tags: string[];
   any: string[][];
+  notTags: string[];
   like: string[];
+  edhrec: string[];
   rx: string;
   name: string;
   ci: string;
+  mvMin: string;
   mv: string;
+  powerMin: string;
+  powerMax: string;
+  toughMin: string;
   type: string;
+  notTypes: string[];
   trig: string;
+  releasedAfter: string;
   sort: string;
   noGc: boolean;
   noLands: boolean;
   newOnly: boolean;
+  noPop: boolean;
   useDeck: boolean;
   boost: boolean;
 }

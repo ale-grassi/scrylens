@@ -614,6 +614,59 @@ def test_python_to_rust_wasm_golden_parity(sample_cache: Path, sample_deck: Path
     py_disc = py_client.ask("whenever you draw your second card each turn each opponent loses life", ci="esper", top=5)
     py_gaps = py_client.gaps(sample_deck)
 
+    # Save deterministic offline EDHREC pages into cache so Python & WASM run identical EDHREC inputs
+    # Smuggler's Share is Commander-legal White (in the pack, filtered out by `ci="dimir"` BEFORE `edhrec_top=2`)
+    edh_dir = sample_cache / "edhrec"
+    edh_dir.mkdir(parents=True, exist_ok=True)
+    edh_fixture = {
+        "container": {
+            "json_dict": {
+                "cardlists": [
+                    {
+                        "header": "High Synergy Cards",
+                        "cardviews": [
+                            {"name": "Smuggler's Share", "synergy": 0.90, "lift": 4.0, "num_decks": 900},
+                            {"name": "Gixian Puppeteer", "synergy": 0.42, "lift": 1.85, "num_decks": 1200},
+                            {"name": "Ominous Seas", "synergy": 0.35, "lift": 1.50, "num_decks": 850},
+                            {"name": "Slitherwisp", "synergy": 0.25, "lift": 1.20, "num_decks": 600},
+                        ],
+                    }
+                ]
+            }
+        }
+    }
+    edh_fixture_2 = {
+        "container": {
+            "json_dict": {
+                "cardlists": [
+                    {
+                        "header": "Theme Cards",
+                        "cardviews": [
+                            {"name": "Ominous Seas", "synergy": 0.55, "lift": 2.1, "num_decks": 1500},
+                            {"name": "Slitherwisp", "synergy": 0.40, "lift": 1.6, "num_decks": 700},
+                        ],
+                    }
+                ]
+            }
+        }
+    }
+    (edh_dir / "commanders__dimir-test.json").write_text(json.dumps(edh_fixture), encoding="utf-8")
+    (edh_dir / "tags__draw-test.json").write_text(json.dumps(edh_fixture_2), encoding="utf-8")
+    py_edh = py_client.discover(
+        edhrec_pages=["commanders/dimir-test", "commanders/dimir-test"],  # duplicate page must not double weight
+        ci="dimir",
+        edhrec_top=2,
+        pop_tiebreak_weight=0.0,
+        top=5,
+    )
+    py_edh_multi = py_client.discover(
+        edhrec_pages=["commanders/dimir-test", "tags/draw-test"],
+        ci="dimir",
+        edhrec_top=3,
+        top=5,
+    )
+    py_filt = py_client.find(ci="esper", mv_min=2, mv_max=4, power_min=2, power_max=4, not_types=["land"], top=20)
+
     js_probe = r"""
 const fs = require("fs");
 (async () => {
@@ -645,8 +698,46 @@ const fs = require("fs");
   const gaps = callJson("gaps", { deck: deckText });
   const bannedGaps = callJson("gaps", { deck: "Commander\n1 Tymna the Weaver\n\nDeck\n1 Black Lotus\n98 Island\n" });
   const accentedFoil = callJson("gaps", { deck: "Commander\n1 Tymna the Weaver\n\nDeck\n1 Nazgûl *F*\n1 Dandân *F*\n97 Island\n" });
+  const edhPage1 = {
+    page: "commanders/dimir-test",
+    rows: [
+      { name: "Smuggler's Share", synergy: 90.0, lift: 4.0, num_decks: 900 },
+      { name: "Gixian Puppeteer", synergy: 42.0, lift: 1.85, num_decks: 1200 },
+      { name: "Ominous Seas", synergy: 35.0, lift: 1.5, num_decks: 850 },
+      { name: "Slitherwisp", synergy: 25.0, lift: 1.2, num_decks: 600 },
+    ],
+  };
+  const edhPage2 = {
+    page: "tags/draw-test",
+    rows: [
+      { name: "Ominous Seas", synergy: 55.0, lift: 2.1, num_decks: 1500 },
+      { name: "Slitherwisp", synergy: 40.0, lift: 1.6, num_decks: 700 },
+    ],
+  };
+  const edh = callJson("discover", {
+    ci: "dimir",
+    edhrec: [edhPage1, edhPage1],
+    edhrec_top: 2,
+    no_pop_tiebreak: true,
+    top: 5,
+  });
+  const edhMulti = callJson("discover", {
+    ci: "dimir",
+    edhrec: [edhPage1, edhPage2],
+    edhrec_top: 3,
+    top: 5,
+  });
+  const filt = callJson("find", {
+    ci: "esper",
+    mv_min: 2,
+    mv_max: 4,
+    power_min: 2,
+    power_max: 4,
+    not_types: ["land"],
+    top: 20,
+  });
   const tags = callJson("tags", { query: "draw", limit: 20 });
-  console.log(JSON.stringify({ meta, idxRc, idx, disc, sim, gaps, bannedGaps, accentedFoil, tags }));
+  console.log(JSON.stringify({ meta, idxRc, idx, disc, sim, gaps, bannedGaps, accentedFoil, edh, edhMulti, filt, tags }));
 })();
 """
     proc = subprocess.run(
@@ -687,3 +778,24 @@ const fs = require("fs");
 
     assert out["tags"]["rc"] == 0
     assert any(t["slug"] == "draw-matters" for t in out["tags"]["data"])
+
+    # EDHREC RRF parity: legal off-color Smuggler's Share is masked BEFORE edhrec_top=2 cap, and duplicate pages are deduped
+    assert out["edh"]["rc"] == 0
+    assert "edhrec" in out["edh"]["data"]["channel_groups"]
+    wasm_edh_names = [r["name"] for r in out["edh"]["data"]["top"]]
+    py_edh_names = [r.name for r in py_edh.top]
+    assert wasm_edh_names == py_edh_names == ["Gixian Puppeteer", "Ominous Seas"]
+    assert out["edh"]["data"]["top"][0]["rrf_score"] == pytest.approx(py_edh.top[0].rrf_score, abs=1e-4)
+    assert out["edh"]["data"]["top"][0]["edhrec_synergy"] == pytest.approx(42.0)
+    assert out["edh"]["data"]["top"][0]["edhrec_num_decks"] == 1200
+    assert out["edh"]["data"]["top"][0]["edhrec_pages"] == ["commanders/dimir-test"]
+
+    # Multiple EDHREC pages + default playability tiebreak parity
+    assert out["edhMulti"]["rc"] == 0
+    assert [r["name"] for r in out["edhMulti"]["data"]["top"]] == [r.name for r in py_edh_multi.top]
+    om_row = next(r for r in out["edhMulti"]["data"]["top"] if r["name"] == "Ominous Seas")
+    assert om_row["edhrec_pages"] == ["commanders/dimir-test", "tags/draw-test"]
+
+    # Remaining WASM filter parity (mv_min, power_min/max, not_types)
+    assert out["filt"]["rc"] == 0
+    assert {r["name"] for r in out["filt"]["data"]["top"]} == {r.name for r in py_filt.top}

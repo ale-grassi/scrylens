@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   BookmarkCheck,
+  Compass,
   ExternalLink,
   LayoutGrid,
   List,
+  Loader2,
   Moon,
   Search,
   SlidersHorizontal,
@@ -12,6 +14,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
+import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -42,16 +45,22 @@ import {
   cardKey,
   clearDeckHashFromUrl,
   decodeDeckFragment,
+  EXCLUDABLE_TYPES,
+  parseFiniteNumber,
   readStateFromUrl,
   resolveCiAlias,
+  sanitizeIsoDate,
+  sanitizeNumParam,
   SEARCH_DEFAULTS,
   splitList,
   validateRegex,
   writeStateToUrl,
 } from "@/lib/deckCodec";
+import { buildCommanderEdhrecSpec, edhrecSpecsMatch, fetchEdhrecInput, MAX_EDHREC_PAGES } from "@/lib/edhrec";
 import type {
   CardHit,
   CommittedDeck,
+  EdhrecPageData,
   GapQuerySpec,
   GapReport,
   SearchResponse,
@@ -127,17 +136,33 @@ export function App() {
   const [draftQ, setDraftQ] = useState("");
   const [draftTags, setDraftTags] = useState("");
   const [draftAny, setDraftAny] = useState("");
+  const [draftNotTags, setDraftNotTags] = useState("");
   const [draftLike, setDraftLike] = useState("");
+  const [draftEdhrec, setDraftEdhrec] = useState("");
   const [draftName, setDraftName] = useState("");
   const [draftRx, setDraftRx] = useState("");
   const [draftCi, setDraftCi] = useState("");
+  const [draftMvMin, setDraftMvMin] = useState("");
+  const [draftPowerMin, setDraftPowerMin] = useState("");
+  const [draftPowerMax, setDraftPowerMax] = useState("");
+  const [draftToughMin, setDraftToughMin] = useState("");
+  const [draftReleasedAfter, setDraftReleasedAfter] = useState("");
 
   // Discover results
   const [discoverItems, setDiscoverItems] = useState<CardHit[]>([]);
-  const [discoverMeta, setDiscoverMeta] = useState<{ total: number; shown: number; ms: number; inferred: string[]; boost: boolean } | null>(null);
+  const [discoverMeta, setDiscoverMeta] = useState<{
+    total: number;
+    shown: number;
+    ms: number;
+    inferred: string[];
+    boost: boolean;
+    edhrecPages: string[];
+  } | null>(null);
   const [discoverLimit, setDiscoverLimit] = useState(DISCOVER_PAGE_SIZE);
   const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [discoverLoadingLabel, setDiscoverLoadingLabel] = useState("");
   const [discoverError, setDiscoverError] = useState("");
+  const [edhrecWarning, setEdhrecWarning] = useState("");
   const [hasSearchedOnce, setHasSearchedOnce] = useState(false);
 
   // Similar state
@@ -177,6 +202,7 @@ export function App() {
   const initialBootDoneRef = useRef(false);
   const pendingRunRef = useRef<"discover" | "similar" | null>(null);
   const discoverSeqRef = useRef(0);
+  const discoverAbortRef = useRef<AbortController | null>(null);
   const similarSeqRef = useRef(0);
   const simCardsInputRef = useRef(simCardsInput);
   simCardsInputRef.current = simCardsInput;
@@ -199,10 +225,17 @@ export function App() {
     setDraftQ(s.q);
     setDraftTags(s.tags.join(", "));
     setDraftAny(s.any.map((g) => g.join(", ")).join("; "));
+    setDraftNotTags(s.notTags.join(", "));
     setDraftLike(s.like.join("; "));
+    setDraftEdhrec(s.edhrec.join("; "));
     setDraftName(s.name);
     setDraftRx(s.rx);
     setDraftCi(s.ci);
+    setDraftMvMin(s.mvMin);
+    setDraftPowerMin(s.powerMin);
+    setDraftPowerMax(s.powerMax);
+    setDraftToughMin(s.toughMin);
+    setDraftReleasedAfter(s.releasedAfter);
   }, []);
 
   const readDraftOverlay = useCallback(
@@ -213,17 +246,39 @@ export function App() {
       any: splitList(draftAny, ";")
         .map((g) => splitList(g, ","))
         .filter((g) => g.length > 0),
+      notTags: splitList(draftNotTags, ","),
       like: splitList(draftLike, ";"),
+      edhrec: splitList(draftEdhrec, ";").slice(0, MAX_EDHREC_PAGES),
       name: draftName.trim(),
       rx: draftRx.trim(),
       ci: draftCi.trim(),
+      mvMin: sanitizeNumParam(draftMvMin, { min: 0 }),
+      powerMin: sanitizeNumParam(draftPowerMin),
+      powerMax: sanitizeNumParam(draftPowerMax),
+      toughMin: sanitizeNumParam(draftToughMin),
+      releasedAfter: sanitizeIsoDate(draftReleasedAfter),
     }),
-    [draftQ, draftTags, draftAny, draftLike, draftName, draftRx, draftCi]
+    [
+      draftQ,
+      draftTags,
+      draftAny,
+      draftNotTags,
+      draftLike,
+      draftEdhrec,
+      draftName,
+      draftRx,
+      draftCi,
+      draftMvMin,
+      draftPowerMin,
+      draftPowerMax,
+      draftToughMin,
+      draftReleasedAfter,
+    ]
   );
 
   const rxError = useMemo(() => validateRegex(draftRx), [draftRx]);
 
-  // Execute Discover / Find in WASM
+  // Execute Discover / Find in WASM (with optional live client-side EDHREC fetch)
   const executeDiscover = useCallback(
     async (
       st: SearchState,
@@ -231,10 +286,19 @@ export function App() {
       opts: { clearError?: boolean; deckOverride?: CommittedDeck | null } = {}
     ) => {
       const { clearError = true, deckOverride } = opts;
+      // Bump sequence & cancel any in-flight EDHREC fetch BEFORE validation so stale results can never overwrite errors
+      const seq = ++discoverSeqRef.current;
+      if (discoverAbortRef.current) {
+        discoverAbortRef.current.abort();
+        discoverAbortRef.current = null;
+      }
       if (clearError) engine.setEngineError("");
+      setEdhrecWarning("");
 
       const rxErr = validateRegex(st.rx);
       if (rxErr) {
+        setDiscoverLoading(false);
+        setDiscoverLoadingLabel("");
         setDiscoverError(rxErr);
         setDiscoverItems([]);
         setDiscoverMeta(null);
@@ -244,34 +308,95 @@ export function App() {
       }
 
       setDiscoverError("");
+      setDiscoverLoading(true);
+      setDiscoverLoadingLabel(st.edhrec.length > 0 ? "Fetching EDHREC…" : "Searching…");
+      const t0 = performance.now();
+
       const activeDeck = deckOverride !== undefined ? deckOverride : committedDeckRef.current;
       const useDeck = Boolean(st.useDeck && activeDeck?.text);
-      const hasRankChannel = Boolean(st.q || st.like.length || useDeck);
+
+      // Fetch any requested EDHREC pages on the main thread (CORS *, capped, deduped by resolved page)
+      const fetchedEdhrec: EdhrecPageData[] = [];
+      const seenResolvedPages = new Set<string>();
+      const edhrecErrors: string[] = [];
+      const edhSpecs = st.edhrec.slice(0, MAX_EDHREC_PAGES);
+      if (edhSpecs.length > 0) {
+        const abortCtrl = new AbortController();
+        discoverAbortRef.current = abortCtrl;
+        const settled = await Promise.allSettled(
+          edhSpecs.map((spec) => fetchEdhrecInput(spec, abortCtrl.signal))
+        );
+        if (seq !== discoverSeqRef.current) return;
+        for (const r of settled) {
+          if (r.status === "fulfilled") {
+            if (!seenResolvedPages.has(r.value.page)) {
+              seenResolvedPages.add(r.value.page);
+              fetchedEdhrec.push(r.value);
+            }
+          } else {
+            const err = r.reason;
+            if (err instanceof DOMException && err.name === "AbortError") continue;
+            edhrecErrors.push(err instanceof Error ? err.message : String(err));
+          }
+        }
+      }
+
+      const hasNonEdhrecRank = Boolean(st.q || st.like.length || useDeck);
+      if (edhrecErrors.length > 0) {
+        const combinedWarn = edhrecErrors.join(" · ");
+        if (fetchedEdhrec.length === 0 && !hasNonEdhrecRank) {
+          setDiscoverError(combinedWarn);
+          setDiscoverItems([]);
+          setDiscoverMeta(null);
+          engine.setEngineError(combinedWarn);
+          setDiscoverLoading(false);
+          setDiscoverLoadingLabel("");
+          setHasSearchedOnce(true);
+          return;
+        }
+        setEdhrecWarning(combinedWarn);
+        toast.warning(edhrecErrors[0]);
+      }
+
+      setDiscoverLoadingLabel("Searching…");
+      const hasRankChannel = Boolean(hasNonEdhrecRank || fetchedEdhrec.length > 0);
+      const mvMinVal = parseFiniteNumber(st.mvMin);
+      const mvMaxVal = parseFiniteNumber(st.mv);
+      const pMinVal = parseFiniteNumber(st.powerMin);
+      const pMaxVal = parseFiniteNumber(st.powerMax);
+      const tMinVal = parseFiniteNumber(st.toughMin);
 
       const payload = {
         concept: st.q || null,
         tags: st.tags.length ? st.tags : null,
         any_tags: st.any.length ? st.any : null,
+        not_tags: st.notTags.length ? st.notTags : null,
         like: st.like.length ? st.like : null,
         for_deck_text: useDeck && activeDeck ? activeDeck.text : null,
+        edhrec: fetchedEdhrec.length ? fetchedEdhrec : null,
+        edhrec_top: 60,
         oracle_regex: st.rx || null,
         name_contains: st.name || null,
         ci: st.ci || null,
-        mv_max: st.mv ? Number(st.mv) : null,
+        mv_min: mvMinVal,
+        mv_max: mvMaxVal,
+        power_min: pMinVal,
+        power_max: pMaxVal,
+        toughness_min: tMinVal,
         card_types: st.type ? [st.type] : null,
+        not_types: st.notTypes.length ? st.notTypes : null,
         trigger_subject: st.trig || null,
+        released_after: sanitizeIsoDate(st.releasedAfter) || null,
         no_gc: st.noGc,
         exclude_lands: st.noLands ? true : null,
         new_only: st.newOnly,
+        no_pop_tiebreak: st.noPop,
         strict_structured: !st.boost,
         sort: hasRankChannel ? st.sort : st.sort === "rrf" ? "edhrec" : st.sort,
         top: limit,
       };
 
       const op = hasRankChannel ? "discover" : "find";
-      const seq = ++discoverSeqRef.current;
-      setDiscoverLoading(true);
-      const t0 = performance.now();
       try {
         const res = await engine.call<SearchResponse>(op, payload);
         if (seq !== discoverSeqRef.current) return;
@@ -283,6 +408,7 @@ export function App() {
           ms,
           inferred: res.inferred_tags || [],
           boost: op === "discover" && st.boost,
+          edhrecPages: fetchedEdhrec.map((p) => p.page),
         });
       } catch (err) {
         if (seq !== discoverSeqRef.current) return;
@@ -292,6 +418,7 @@ export function App() {
       } finally {
         if (seq === discoverSeqRef.current) {
           setDiscoverLoading(false);
+          setDiscoverLoadingLabel("");
           setHasSearchedOnce(true);
         }
       }
@@ -727,6 +854,39 @@ export function App() {
     );
   };
 
+  const handleDeckEdhrecShortcut = async () => {
+    let deck = committedDeck;
+    if (!deck && deckText.trim()) {
+      const res = await analyzeDeckText(deckText);
+      if (!res.ok) return;
+      deck = res.deck;
+    }
+    if (!deck || !deck.report.commanders.length) {
+      engine.setEngineError("Analyze a deck with a detected commander first.");
+      return;
+    }
+    const spec = buildCommanderEdhrecSpec(deck.report.commanders);
+    if (!spec) {
+      engine.setEngineError("Could not build an EDHREC slug for the deck's commander.");
+      return;
+    }
+    updateSearch(
+      { edhrec: [spec], useDeck: true, noGc: true, noLands: true, sort: "rrf" },
+      { reset: true, push: true, tab: "discover" }
+    );
+  };
+
+  const handleToggleDeckBarEdhrec = () => {
+    if (!committedDeck || !committedDeck.report.commanders.length) return;
+    const spec = buildCommanderEdhrecSpec(committedDeck.report.commanders);
+    if (!spec) return;
+    const matchesCurrent = search.edhrec.some((x) => edhrecSpecsMatch(x, spec));
+    const nextEdh = matchesCurrent
+      ? search.edhrec.filter((x) => !edhrecSpecsMatch(x, spec))
+      : [...search.edhrec, spec].slice(0, MAX_EDHREC_PAGES);
+    updateSearch({ edhrec: nextEdh }, { push: true, tab: "discover" });
+  };
+
   const openModalFrom = (source: "discover" | "similar" | "custom", idx: number, trigger: HTMLElement | null, customList?: CardHit[]) => {
     modalTriggerRef.current = trigger;
     setModalSource(source);
@@ -791,6 +951,13 @@ export function App() {
         clear: () => updateSearch({ any: search.any.filter((_, i) => i !== idx) }),
       });
     });
+    for (const nt of search.notTags) {
+      list.push({
+        key: `nt-${nt}`,
+        label: `not tag: ${nt}`,
+        clear: () => updateSearch({ notTags: search.notTags.filter((x) => x !== nt) }),
+      });
+    }
     for (const l of search.like) {
       list.push({
         key: `like-${l}`,
@@ -798,14 +965,56 @@ export function App() {
         clear: () => updateSearch({ like: search.like.filter((x) => x !== l) }),
       });
     }
+    for (const edh of search.edhrec) {
+      list.push({
+        key: `edh-${edh}`,
+        label: `EDHREC: ${edh}`,
+        clear: () => updateSearch({ edhrec: search.edhrec.filter((x) => x !== edh) }),
+      });
+    }
     if (search.name) list.push({ key: "name", label: `name: ${search.name}`, clear: () => updateSearch({ name: "" }) });
     if (search.rx) list.push({ key: "rx", label: `/${search.rx}/i`, clear: () => updateSearch({ rx: "" }) });
-    if (search.mv) list.push({ key: "mv", label: `MV ≤ ${search.mv}`, clear: () => updateSearch({ mv: "" }) });
+    if (search.mvMin && search.mv) {
+      list.push({ key: "mv-range", label: `MV ${search.mvMin}–${search.mv}`, clear: () => updateSearch({ mvMin: "", mv: "" }) });
+    } else if (search.mvMin) {
+      list.push({ key: "mv-min", label: `MV ≥ ${search.mvMin}`, clear: () => updateSearch({ mvMin: "" }) });
+    } else if (search.mv) {
+      list.push({ key: "mv-max", label: `MV ≤ ${search.mv}`, clear: () => updateSearch({ mv: "" }) });
+    }
+    if (search.powerMin && search.powerMax) {
+      list.push({
+        key: "pow-range",
+        label: `Power ${search.powerMin}–${search.powerMax}`,
+        clear: () => updateSearch({ powerMin: "", powerMax: "" }),
+      });
+    } else if (search.powerMin) {
+      list.push({ key: "pow-min", label: `Power ≥ ${search.powerMin}`, clear: () => updateSearch({ powerMin: "" }) });
+    } else if (search.powerMax) {
+      list.push({ key: "pow-max", label: `Power ≤ ${search.powerMax}`, clear: () => updateSearch({ powerMax: "" }) });
+    }
+    if (search.toughMin) {
+      list.push({ key: "tou-min", label: `Toughness ≥ ${search.toughMin}`, clear: () => updateSearch({ toughMin: "" }) });
+    }
     if (search.type) list.push({ key: "type", label: `type: ${search.type}`, clear: () => updateSearch({ type: "" }) });
+    for (const nt of search.notTypes) {
+      list.push({
+        key: `ntype-${nt}`,
+        label: `not type: ${nt}`,
+        clear: () => updateSearch({ notTypes: search.notTypes.filter((x) => x !== nt) }),
+      });
+    }
     if (search.trig) list.push({ key: "trig", label: `trigger: ${search.trig}`, clear: () => updateSearch({ trig: "" }) });
+    if (search.releasedAfter) {
+      list.push({
+        key: "after",
+        label: `Released ≥ ${search.releasedAfter}`,
+        clear: () => updateSearch({ releasedAfter: "" }),
+      });
+    }
     if (search.noGc) list.push({ key: "nogc", label: "No Game Changers", clear: () => updateSearch({ noGc: false }) });
     if (search.noLands) list.push({ key: "nolands", label: "No Lands", clear: () => updateSearch({ noLands: false }) });
     if (search.newOnly) list.push({ key: "new", label: "First printings", clear: () => updateSearch({ newOnly: false }) });
+    if (search.noPop) list.push({ key: "nopop", label: "Ignore popularity", clear: () => updateSearch({ noPop: false }) });
     if (search.useDeck && committedDeck) {
       list.push({ key: "deck", label: "Seeded from deck", clear: () => updateSearch({ useDeck: false }) });
     }
@@ -816,15 +1025,39 @@ export function App() {
   const advancedCount =
     search.tags.length +
     search.any.length +
+    search.notTags.length +
     search.like.length +
+    search.edhrec.length +
     (search.rx ? 1 : 0) +
     (search.name ? 1 : 0) +
+    (search.mvMin ? 1 : 0) +
+    (search.powerMin || search.powerMax ? 1 : 0) +
+    (search.toughMin ? 1 : 0) +
+    search.notTypes.length +
     (search.trig ? 1 : 0) +
+    (search.releasedAfter ? 1 : 0) +
     (search.noGc ? 1 : 0) +
     (search.noLands ? 1 : 0) +
     (search.newOnly ? 1 : 0) +
+    (search.noPop ? 1 : 0) +
     (search.useDeck && committedDeck ? 1 : 0) +
     (search.boost ? 1 : 0);
+
+  const hasActiveRankingChannel = Boolean(
+    draftQ.trim() ||
+      splitList(draftLike, ";").length > 0 ||
+      splitList(draftEdhrec, ";").length > 0 ||
+      (search.useDeck && committedDeck)
+  );
+  const deckCommanderEdhSpec =
+    committedDeck && committedDeck.report.commanders.length > 0
+      ? buildCommanderEdhrecSpec(committedDeck.report.commanders)
+      : "";
+  const isDeckEdhrecActive = Boolean(
+    deckCommanderEdhSpec &&
+      (search.edhrec.some((s) => edhrecSpecsMatch(s, deckCommanderEdhSpec)) ||
+        discoverMeta?.edhrecPages.some((p) => edhrecSpecsMatch(p, deckCommanderEdhSpec)))
+  );
 
   const resolvedCi = resolveCiAlias(draftCi);
   const isColorlessPip = resolvedCi === "C";
@@ -868,9 +1101,19 @@ export function App() {
           Try relaxing one constraint or switching tags from Require to Boost.
         </p>
         <div className="mt-3 flex flex-wrap justify-center gap-2">
-          {search.mv && (
-            <Button type="button" variant="secondary" size="sm" onClick={() => updateSearch({ mv: "" })}>
-              Remove MV ≤ {search.mv}
+          {(search.mvMin || search.mv) && (
+            <Button type="button" variant="secondary" size="sm" onClick={() => updateSearch({ mvMin: "", mv: "" })}>
+              Remove MV filter
+            </Button>
+          )}
+          {(search.powerMin || search.powerMax) && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => updateSearch({ powerMin: "", powerMax: "" })}
+            >
+              Remove Power filter
             </Button>
           )}
           {!search.boost && (search.tags.length > 0 || search.any.length > 0 || search.rx) && (search.q || search.like.length > 0 || search.useDeck) && (
@@ -1016,6 +1259,19 @@ export function App() {
                 >
                   {search.useDeck ? "Using in Search ✓" : "Use in Search"}
                 </Button>
+                {deckCommanderEdhSpec && (
+                  <Button
+                    type="button"
+                    variant={isDeckEdhrecActive ? "secondary" : "outline"}
+                    size="sm"
+                    aria-pressed={isDeckEdhrecActive}
+                    onClick={handleToggleDeckBarEdhrec}
+                    className="h-7 gap-1 text-xs"
+                  >
+                    <Compass className="size-3" />
+                    {isDeckEdhrecActive ? "EDHREC ✓" : "+ EDHREC"}
+                  </Button>
+                )}
                 <Button type="button" variant="ghost" size="sm" onClick={() => handleTabChange("deck")} className="h-7 text-xs">
                   View Gaps
                 </Button>
@@ -1251,6 +1507,20 @@ export function App() {
                             />
                           </div>
                           <div className="space-y-1">
+                            <Label htmlFor="q-not-tags" className="text-xs text-muted-foreground">
+                              Exclude tags (comma-sep)
+                            </Label>
+                            <TokenCombobox
+                              id="q-not-tags"
+                              value={draftNotTags}
+                              onChange={setDraftNotTags}
+                              onCommit={(val) => updateSearch({ notTags: splitList(val, ",") })}
+                              placeholder="e.g. tutor, extra-turn, counterspell"
+                              fetchOptions={searchTagsCombo}
+                              debounceMs={30}
+                            />
+                          </div>
+                          <div className="space-y-1">
                             <Label htmlFor="q-like" className="text-xs text-muted-foreground">
                               Like seed card(s) (semicolon-sep)
                             </Label>
@@ -1266,12 +1536,23 @@ export function App() {
                               fetchOptions={searchCardNamesCombo}
                             />
                           </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="q-edhrec" className="text-xs text-muted-foreground">
+                              EDHREC commander, theme, or URL
+                            </Label>
+                            <Input
+                              id="q-edhrec"
+                              value={draftEdhrec}
+                              onChange={(e) => setDraftEdhrec(e.target.value)}
+                              placeholder="e.g. Atraxa, Praetors' Voice, tags/wheels, or URL"
+                            />
+                          </div>
                         </div>
 
-                        {/* Group 2: Text, Name & Identity Alias */}
+                        {/* Group 2: Text, Stats & Date */}
                         <div className="space-y-3">
                           <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                            Text, Name &amp; Identity Alias
+                            Text, Stats &amp; Date
                           </p>
                           <div className="space-y-1">
                             <Label htmlFor="q-name" className="text-xs text-muted-foreground">
@@ -1330,6 +1611,77 @@ export function App() {
                               />
                             </div>
                           </div>
+                          <div className="grid grid-cols-4 gap-2">
+                            <div className="space-y-1">
+                              <Label htmlFor="q-mv-min" className="text-xs text-muted-foreground">
+                                MV min
+                              </Label>
+                              <Input
+                                id="q-mv-min"
+                                type="number"
+                                min={0}
+                                step={1}
+                                value={draftMvMin}
+                                onChange={(e) => setDraftMvMin(e.target.value)}
+                                placeholder="0"
+                                className="h-8 px-2 text-xs"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <Label htmlFor="q-pow-min" className="text-xs text-muted-foreground">
+                                Pow min
+                              </Label>
+                              <Input
+                                id="q-pow-min"
+                                type="number"
+                                step={1}
+                                value={draftPowerMin}
+                                onChange={(e) => setDraftPowerMin(e.target.value)}
+                                placeholder="—"
+                                className="h-8 px-2 text-xs"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <Label htmlFor="q-pow-max" className="text-xs text-muted-foreground">
+                                Pow max
+                              </Label>
+                              <Input
+                                id="q-pow-max"
+                                type="number"
+                                step={1}
+                                value={draftPowerMax}
+                                onChange={(e) => setDraftPowerMax(e.target.value)}
+                                placeholder="—"
+                                className="h-8 px-2 text-xs"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <Label htmlFor="q-tou-min" className="text-xs text-muted-foreground">
+                                Tou min
+                              </Label>
+                              <Input
+                                id="q-tou-min"
+                                type="number"
+                                step={1}
+                                value={draftToughMin}
+                                onChange={(e) => setDraftToughMin(e.target.value)}
+                                placeholder="—"
+                                className="h-8 px-2 text-xs"
+                              />
+                            </div>
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="q-released-after" className="text-xs text-muted-foreground">
+                              Released on or after
+                            </Label>
+                            <Input
+                              id="q-released-after"
+                              type="date"
+                              value={draftReleasedAfter}
+                              onChange={(e) => setDraftReleasedAfter(e.target.value)}
+                              className="h-8 text-xs"
+                            />
+                          </div>
                         </div>
 
                         {/* Group 3: Exclusions & Mode */}
@@ -1366,6 +1718,60 @@ export function App() {
                               />
                               Exclude &amp; seed from active deck
                             </label>
+                            <label
+                              className={cn(
+                                "flex items-center gap-2 text-sm",
+                                hasActiveRankingChannel || search.noPop ? "cursor-pointer" : "cursor-not-allowed opacity-55"
+                              )}
+                              title={
+                                hasActiveRankingChannel
+                                  ? "Disable EDHREC popularity tiebreaking in Discover ranking"
+                                  : "Applies when ranking by concept, similar card, deck, or EDHREC"
+                              }
+                            >
+                              <Checkbox
+                                checked={search.noPop}
+                                disabled={!hasActiveRankingChannel && !search.noPop}
+                                onCheckedChange={(v) => updateSearch({ noPop: v === true })}
+                              />
+                              <span>
+                                Ignore popularity tiebreak
+                                {!hasActiveRankingChannel && (
+                                  <span className="ml-1 text-xs text-muted-foreground">(ranked queries)</span>
+                                )}
+                              </span>
+                            </label>
+                          </div>
+                          <div className="space-y-1.5 pt-1">
+                            <span className="block text-xs font-medium text-muted-foreground">Exclude types</span>
+                            <div className="flex flex-wrap gap-1" role="group" aria-label="Exclude card types">
+                              {EXCLUDABLE_TYPES.map((t) => {
+                                const on = search.notTypes.includes(t);
+                                return (
+                                  <Button
+                                    key={t}
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    aria-pressed={on}
+                                    onClick={() => {
+                                      const nextTypes = on
+                                        ? search.notTypes.filter((x) => x !== t)
+                                        : [...search.notTypes, t];
+                                      updateSearch({ notTypes: nextTypes });
+                                    }}
+                                    className={cn(
+                                      "h-6 px-2 text-[11px] capitalize",
+                                      on
+                                        ? "border-rose-600/70 bg-rose-500/15 text-rose-800 hover:bg-rose-500/20 hover:text-rose-900 dark:border-rose-500/60 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:text-rose-200"
+                                        : "text-muted-foreground hover:text-foreground"
+                                    )}
+                                  >
+                                    {t}
+                                  </Button>
+                                );
+                              })}
+                            </div>
                           </div>
                           <div className="space-y-1 pt-1">
                             <Label className="text-xs text-muted-foreground">Structured tags/regex mode</Label>
@@ -1432,9 +1838,36 @@ export function App() {
                 </form>
               </Card>
 
+              {/* Persistent partial EDHREC warning */}
+              {edhrecWarning && (
+                <div
+                  role="alert"
+                  className="flex items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-300"
+                >
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="size-3.5 shrink-0" />
+                    <span>{edhrecWarning}</span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Dismiss EDHREC warning"
+                    onClick={() => setEdhrecWarning("")}
+                    className="rounded p-0.5 hover:bg-background/50"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              )}
+
               {/* Results toolbar */}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div id="discover-meta" aria-live="polite" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  {discoverLoading && (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                      <Loader2 className="size-3.5 animate-spin" />
+                      {discoverLoadingLabel || "Searching…"}
+                    </span>
+                  )}
                   {discoverMeta && (
                     <>
                       <span>
@@ -1444,6 +1877,9 @@ export function App() {
                       </span>
                       {discoverMeta.inferred.length > 0 && (
                         <span>· Inferred tags: {discoverMeta.inferred.slice(0, 6).join(", ")}</span>
+                      )}
+                      {discoverMeta.edhrecPages.length > 0 && (
+                        <span>· EDHREC: {discoverMeta.edhrecPages.join(", ")}</span>
                       )}
                     </>
                   )}
@@ -1469,7 +1905,11 @@ export function App() {
               </div>
 
               {/* Results Grid / List / Skeletons */}
-              <div id="discover-grid">
+              <div
+                id="discover-grid"
+                aria-busy={discoverLoading}
+                className={cn(discoverLoading && hasSearchedOnce && "opacity-60 transition-opacity")}
+              >
                 {!hasSearchedOnce ? (
                   <CardGridSkeleton count={10} />
                 ) : (
@@ -1702,6 +2142,7 @@ export function App() {
                 onClearDeck={handleClearDeck}
                 onApplyGapQuery={handleApplyGapQuery}
                 onDeckDiscoveryShortcut={handleDeckDiscoveryShortcut}
+                onDeckEdhrecShortcut={handleDeckEdhrecShortcut}
                 onInspectRoleCards={inspectCardNames}
               />
             </TabsContent>
@@ -1723,7 +2164,7 @@ export function App() {
         <footer className="border-t px-4 py-3 text-xs text-muted-foreground">
           <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
             <span>
-              Runs locally in WebAssembly (BM25 + TF-IDF + Functional Tag-IDF). CLI adds Potion-32M, BGE-small, EDHREC &amp; Spellbook. Unofficial Fan Content · Card data &amp; art © Scryfall / Wizards of the Coast.
+              Runs locally in WebAssembly (BM25 + TF-IDF + Functional Tag-IDF + live EDHREC). CLI adds SVD-192, Potion-32M, BGE-small &amp; Spellbook. Unofficial Fan Content · Card data &amp; art © Scryfall / Wizards of the Coast.
             </span>
             {engine.manifest && (
               <span id="footer-meta">

@@ -54,20 +54,62 @@ export const SEARCH_DEFAULTS: SearchState = {
   q: "",
   tags: [],
   any: [],
+  notTags: [],
   like: [],
+  edhrec: [],
   rx: "",
   name: "",
   ci: "",
+  mvMin: "",
   mv: "",
+  powerMin: "",
+  powerMax: "",
+  toughMin: "",
   type: "",
+  notTypes: [],
   trig: "",
+  releasedAfter: "",
   sort: "rrf",
   noGc: false,
   noLands: false,
   newOnly: false,
+  noPop: false,
   useDeck: false,
   boost: false,
 };
+
+export const EXCLUDABLE_TYPES = [
+  "creature",
+  "artifact",
+  "enchantment",
+  "instant",
+  "sorcery",
+  "planeswalker",
+  "land",
+] as const;
+
+export function parseFiniteNumber(raw: string | null | undefined): number | null {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function sanitizeNumParam(raw: string | null | undefined, { min = -99 }: { min?: number } = {}): string {
+  const n = parseFiniteNumber(raw);
+  if (n === null || n < min) return "";
+  return String(n);
+}
+
+export function sanitizeIsoDate(raw: string | null | undefined): string {
+  const s = String(raw ?? "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return "";
+  const [y, m, d] = s.split("-").map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31 || y < 1993 || y > 2100) return "";
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return "";
+  return s;
+}
 
 export function cardKey(name: string): string {
   return String(name || "").split(" // ")[0].trim().toLowerCase();
@@ -79,10 +121,18 @@ export function smallImageUrl(url: string | null | undefined): string {
 }
 
 export function splitList(val: string | null | undefined, sep = ","): string[] {
-  return String(val || "")
-    .split(sep)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of String(val || "").split(sep)) {
+    const clean = part.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out;
 }
 
 export function resolveCiAlias(raw: string): string {
@@ -97,7 +147,13 @@ export function resolveCiAlias(raw: string): string {
 
 export function formatChannelSummary(groups: string[] | null | undefined): string {
   if (!Array.isArray(groups) || !groups.length) return "";
-  const map: Record<string, string> = { structured: "tags", concept: "concept", like: "similar", for_deck: "deck" };
+  const map: Record<string, string> = {
+    structured: "tags",
+    concept: "concept",
+    like: "similar",
+    for_deck: "deck",
+    edhrec: "EDHREC",
+  };
   return `Matched: ${groups.map((g) => map[g] || g).join(" + ")}`;
 }
 
@@ -127,17 +183,26 @@ export function readStateFromUrl(): {
       .map((g) => splitList(g, ","))
       .filter((g) => g.length > 0);
   }
+  if (params.get("not_tags")) next.notTags = splitList(params.get("not_tags"), ",");
   if (params.get("like")) next.like = splitList(params.get("like"), ";");
+  if (params.get("edh")) next.edhrec = splitList(params.get("edh"), ";").slice(0, 4);
   if (params.get("rx")) next.rx = params.get("rx")!;
   if (params.get("name")) next.name = params.get("name")!;
   if (params.get("ci")) next.ci = params.get("ci")!;
-  if (params.get("mv")) next.mv = params.get("mv")!;
+  next.mvMin = sanitizeNumParam(params.get("mv_min"), { min: 0 });
+  next.mv = sanitizeNumParam(params.get("mv"), { min: 0 });
+  next.powerMin = sanitizeNumParam(params.get("pmin"));
+  next.powerMax = sanitizeNumParam(params.get("pmax"));
+  next.toughMin = sanitizeNumParam(params.get("tmin"));
   if (params.get("type")) next.type = params.get("type")!;
+  if (params.get("not_types")) next.notTypes = splitList(params.get("not_types"), ",");
   if (params.get("trig")) next.trig = params.get("trig")!;
+  next.releasedAfter = sanitizeIsoDate(params.get("after"));
   if (params.get("sort")) next.sort = params.get("sort")!;
   if (params.get("nogc") === "1") next.noGc = true;
   if (params.get("nolands") === "1") next.noLands = true;
   if (params.get("new") === "1") next.newOnly = true;
+  if (params.get("nopop") === "1") next.noPop = true;
   if (params.get("deck") === "1") next.useDeck = true;
   if (params.get("boost") === "1") next.boost = true;
 
@@ -162,17 +227,26 @@ export function writeStateToUrl(
   if (state.q) params.set("q", state.q);
   if (state.tags.length) params.set("tags", state.tags.join(","));
   if (state.any.length) params.set("any", state.any.map((g) => g.join(",")).join(";"));
+  if (state.notTags.length) params.set("not_tags", state.notTags.join(","));
   if (state.like.length) params.set("like", state.like.join(";"));
+  if (state.edhrec.length) params.set("edh", state.edhrec.join(";"));
   if (state.rx) params.set("rx", state.rx);
   if (state.name) params.set("name", state.name);
   if (state.ci) params.set("ci", state.ci);
+  if (state.mvMin) params.set("mv_min", state.mvMin);
   if (state.mv) params.set("mv", state.mv);
+  if (state.powerMin) params.set("pmin", state.powerMin);
+  if (state.powerMax) params.set("pmax", state.powerMax);
+  if (state.toughMin) params.set("tmin", state.toughMin);
   if (state.type) params.set("type", state.type);
+  if (state.notTypes.length) params.set("not_types", state.notTypes.join(","));
   if (state.trig) params.set("trig", state.trig);
+  if (state.releasedAfter) params.set("after", state.releasedAfter);
   if (state.sort && state.sort !== "rrf") params.set("sort", state.sort);
   if (state.noGc) params.set("nogc", "1");
   if (state.noLands) params.set("nolands", "1");
   if (state.newOnly) params.set("new", "1");
+  if (state.noPop) params.set("nopop", "1");
   if (state.useDeck) params.set("deck", "1");
   if (state.boost) params.set("boost", "1");
   if (viewMode === "list") params.set("view", "list");

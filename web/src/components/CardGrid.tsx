@@ -6,6 +6,7 @@ import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
 import { cardKey, formatChannelSummary, smallImageUrl } from "@/lib/deckCodec";
+import { formatEdhrecBadge } from "@/lib/edhrec";
 import type { CardHit, TriageDecision, TriageRecord, ViewMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -113,6 +114,7 @@ function GridCardTile({
   if (card.stats) subBits.push(card.stats);
   if (card.edhrec_rank) subBits.push(`#${card.edhrec_rank.toLocaleString()}`);
   const matchLabel = formatChannelSummary(card.channel_groups);
+  const edhBadge = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
 
   return (
     <Card
@@ -185,6 +187,14 @@ function GridCardTile({
               Sim {Math.round(card.sim * 100)}%
             </Badge>
           )}
+          {edhBadge && (
+            <Badge
+              variant="outline"
+              className="border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
+            >
+              {edhBadge}
+            </Badge>
+          )}
           {card.game_changer && (
             <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
               GC
@@ -251,6 +261,7 @@ function ListCardRow({
   if (card.stats) metaBits.push(card.stats);
   if (card.edhrec_rank) metaBits.push(`#${card.edhrec_rank.toLocaleString()}`);
   const matchLabel = formatChannelSummary(card.channel_groups);
+  const edhBadge = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
 
   return (
     <Card
@@ -297,6 +308,14 @@ function ListCardRow({
             </Badge>
           )}
           {matchLabel && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">{matchLabel}</Badge>}
+          {edhBadge && (
+            <Badge
+              variant="outline"
+              className="border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
+            >
+              {edhBadge}
+            </Badge>
+          )}
         </div>
 
         <OracleText text={card.oracle} className="text-xs text-foreground/85 sm:text-sm" />

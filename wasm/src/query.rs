@@ -8,9 +8,23 @@ use crate::pack::{
 };
 use crate::text::parse_color_identity_bits;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct EdhrecRow {
+    pub name: String,
+    pub synergy: Option<f32>,
+    pub lift: Option<f32>,
+    pub num_decks: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EdhrecPage {
+    pub page: String,
+    pub rows: Vec<EdhrecRow>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct QueryRequest {
     pub concept: Option<String>,
     pub tags: Option<Vec<String>>,
@@ -18,6 +32,8 @@ pub struct QueryRequest {
     pub not_tags: Option<Vec<String>>,
     pub like: Option<Vec<String>>,
     pub for_deck_text: Option<String>,
+    pub edhrec: Option<Vec<EdhrecPage>>,
+    pub edhrec_top: Option<usize>,
     pub ci: Option<String>,
     pub mv_min: Option<f32>,
     pub mv_max: Option<f32>,
@@ -69,6 +85,14 @@ pub struct CardHitOut {
     pub relevance: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_groups: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edhrec_synergy: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edhrec_lift: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edhrec_num_decks: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edhrec_pages: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,6 +180,10 @@ pub fn format_hit(pack: &Pack, idx_opt: Option<&SearchIndex>, i: usize) -> CardH
         sim: None,
         relevance: None,
         channel_groups: None,
+        edhrec_synergy: None,
+        edhrec_lift: None,
+        edhrec_num_decks: None,
+        edhrec_pages: None,
     }
 }
 
@@ -547,34 +575,9 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
             eff_req_excl_lands = Some(true);
         }
     }
-    let mut adj_req = QueryRequest {
-        concept: req.concept.clone(),
-        tags: req.tags.clone(),
-        any_tags: req.any_tags.clone(),
-        not_tags: req.not_tags.clone(),
-        like: req.like.clone(),
-        for_deck_text: None,
-        ci: req.ci.clone(),
-        mv_min: req.mv_min,
-        mv_max: req.mv_max,
-        power_min: req.power_min,
-        power_max: req.power_max,
-        toughness_min: req.toughness_min,
-        card_types: req.card_types.clone(),
-        not_types: req.not_types.clone(),
-        trigger_subject: req.trigger_subject.clone(),
-        released_after: req.released_after.clone(),
-        new_only: req.new_only,
-        no_gc: req.no_gc,
-        exclude_lands: eff_req_excl_lands,
-        exclude_names: req.exclude_names.clone(),
-        strict_structured: req.strict_structured,
-        no_pop_tiebreak: req.no_pop_tiebreak,
-        sort: req.sort.clone(),
-        top: req.top,
-        name_contains: req.name_contains.clone(),
-        use_js_mask: req.use_js_mask,
-    };
+    let mut adj_req = req.clone();
+    adj_req.for_deck_text = None;
+    adj_req.exclude_lands = eff_req_excl_lands;
 
     let has_structured = adj_req.tags.as_ref().is_some_and(|v| !v.is_empty())
         || adj_req.any_tags.as_ref().is_some_and(|v| !v.is_empty())
@@ -685,6 +688,52 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
         channels.push(("structured".into(), ordered, 1.6));
     }
 
+    struct EdhrecMeta {
+        synergy: Option<f32>,
+        lift: Option<f32>,
+        num_decks: Option<u32>,
+        pages: Vec<String>,
+    }
+    let mut edhrec_meta: HashMap<usize, EdhrecMeta> = HashMap::new();
+    let mut seen_edhrec_pages: HashSet<String> = HashSet::new();
+    let edhrec_top = adj_req.edhrec_top.unwrap_or(60);
+    for pg in adj_req.edhrec.iter().flatten() {
+        // Dedupe duplicate pages to match Python's dict-keyed `ranked_channels[f"edhrec:{page}"]`
+        if !seen_edhrec_pages.insert(pg.page.clone()) {
+            continue;
+        }
+        let mut page_idxs: Vec<usize> = Vec::new();
+        let mut seen_in_page: HashSet<usize> = HashSet::new();
+        for r in &pg.rows {
+            if edhrec_top > 0 && page_idxs.len() >= edhrec_top {
+                break;
+            }
+            let trimmed = r.name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(ci_i) = pack.lookup_card(trimmed).or_else(|| pack.lookup_card(base_name(trimmed))) else {
+                continue;
+            };
+            if !vmask[ci_i] || excl_set.contains(&ci_i) || !seen_in_page.insert(ci_i) {
+                continue;
+            }
+            page_idxs.push(ci_i);
+            let entry = edhrec_meta.entry(ci_i).or_insert_with(|| EdhrecMeta {
+                synergy: r.synergy,
+                lift: r.lift,
+                num_decks: r.num_decks,
+                pages: Vec::new(),
+            });
+            if !entry.pages.iter().any(|p| p == &pg.page) {
+                entry.pages.push(pg.page.clone());
+            }
+        }
+        if !page_idxs.is_empty() {
+            channels.push((format!("edhrec:{}", pg.page), page_idxs, 1.2));
+        }
+    }
+
     let only_structured = channels.len() == 1 && channels[0].0 == "structured";
     if pop_w > 0.0 && !channels.is_empty() && !only_structured {
         let pre: Vec<usize> = rrf_fuse(&channels, DEFAULT_RRF_K)
@@ -707,6 +756,8 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
             "like"
         } else if ch == "deck_synergy" {
             "for_deck"
+        } else if ch.starts_with("edhrec:") {
+            "edhrec"
         } else {
             ""
         }
@@ -735,6 +786,12 @@ pub fn run_discover(pack: &Pack, sidx: &SearchIndex, req: &QueryRequest, js_mask
             grps.dedup();
             hit.rrf_score = Some((sc * 100000.0).round() / 100000.0);
             hit.channel_groups = Some(grps);
+            if let Some(em) = edhrec_meta.get(&i) {
+                hit.edhrec_synergy = em.synergy;
+                hit.edhrec_lift = em.lift;
+                hit.edhrec_num_decks = em.num_decks;
+                hit.edhrec_pages = Some(em.pages.clone());
+            }
             hit
         })
         .collect();

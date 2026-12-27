@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Compass,
   Copy,
   FileUp,
   Layers,
@@ -37,6 +38,7 @@ interface DeckGapsViewProps {
   onClearDeck: () => void;
   onApplyGapQuery: (q: GapQuerySpec) => void;
   onDeckDiscoveryShortcut: (sortMode: string, newOnly: boolean) => void;
+  onDeckEdhrecShortcut: () => void;
   onInspectRoleCards: (cards: string[], clickedIndex: number, trigger: HTMLElement | null) => void;
 }
 
@@ -58,6 +60,7 @@ export function DeckGapsView({
   onClearDeck,
   onApplyGapQuery,
   onDeckDiscoveryShortcut,
+  onDeckEdhrecShortcut,
   onInspectRoleCards,
 }: DeckGapsViewProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -209,6 +212,18 @@ export function DeckGapsView({
             >
               Scan New Releases
             </Button>
+            {rep && rep.commanders.length > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onDeckEdhrecShortcut}
+                className="gap-1.5"
+              >
+                <Compass className="size-3.5" />
+                + EDHREC: {rep.commanders.map((c) => c.split(",")[0].split(" // ")[0]).join(" / ")}
+              </Button>
+            )}
             <Button type="button" variant="outline" size="sm" onClick={handleShare} className="gap-1.5">
               <Share2 className="size-3.5" />
               Share Link
