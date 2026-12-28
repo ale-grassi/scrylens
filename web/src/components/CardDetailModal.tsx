@@ -113,6 +113,13 @@ export function CardDetailModal({
   const whyMatch = formatChannelSummary(card.channel_groups);
   if (whyMatch) scoreBits.push(`Why it matched: ${whyMatch}`);
   if (card.sim != null) scoreBits.push(`Similarity: ${(card.sim * 100).toFixed(0)}%`);
+  if (card.is_sleeper) {
+    scoreBits.push(
+      card.edhrec_rank
+        ? `Underplayed Gem: ranked #${card.edhrec_rank.toLocaleString()} on EDHREC (outside top 3,500 staples)`
+        : "Underplayed Gem: unranked on EDHREC (outside top 3,500 staples)"
+    );
+  }
   const edhMeta = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
   if (edhMeta) {
     const decksBit = card.edhrec_num_decks ? ` (${card.edhrec_num_decks.toLocaleString()} decks)` : "";

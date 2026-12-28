@@ -1673,7 +1673,7 @@ export function App() {
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value="rrf">Best Match</SelectItem>
-                          <SelectItem value="sleeper">Hidden Gems</SelectItem>
+                          <SelectItem value="sleeper">Underplayed Gems (#3,500+)</SelectItem>
                           <SelectItem value="newest">Newest Releases</SelectItem>
                           <SelectItem value="mv">Lowest Mana Cost</SelectItem>
                           <SelectItem value="agreement">Multi-Signal Match</SelectItem>
@@ -2174,6 +2174,11 @@ export function App() {
                       {discoverMeta.activeModels.length > 0 && (
                         <span id="discover-active-models" className="font-medium text-emerald-700 dark:text-emerald-400">
                           · {discoverMeta.activeModels.map(formatModelLabel).join(" + ")} active
+                        </span>
+                      )}
+                      {search.sort === "sleeper" && (
+                        <span className="text-sky-700 dark:text-sky-400">
+                          · Prioritizing rarely played cards (EDHREC #3,500+ or unranked)
                         </span>
                       )}
                     </>

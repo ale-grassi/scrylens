@@ -224,10 +224,14 @@ function GridCardTile({
           {card.is_sleeper && (
             <Badge
               variant="outline"
-              title="Underplayed hidden gem on EDHREC"
+              title={
+                card.edhrec_rank
+                  ? `Underplayed in Commander (EDHREC rank #${card.edhrec_rank.toLocaleString()} — outside the top 3,500 staples)`
+                  : "Rarely played / unranked on EDHREC — outside the top 3,500 staples"
+              }
               className="border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-400"
             >
-              Hidden Gem
+              {card.edhrec_rank ? `Underplayed #${card.edhrec_rank.toLocaleString()}` : "Underplayed"}
             </Badge>
           )}
           {card.two_card_combo_with && card.two_card_combo_with.length > 0 && (
@@ -335,8 +339,16 @@ function ListCardRow({
             </Badge>
           )}
           {card.is_sleeper && (
-            <Badge variant="outline" className="border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-400">
-              Hidden Gem
+            <Badge
+              variant="outline"
+              title={
+                card.edhrec_rank
+                  ? `Underplayed in Commander (EDHREC rank #${card.edhrec_rank.toLocaleString()} — outside the top 3,500 staples)`
+                  : "Rarely played / unranked on EDHREC — outside the top 3,500 staples"
+              }
+              className="border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-400"
+            >
+              {card.edhrec_rank ? `Underplayed #${card.edhrec_rank.toLocaleString()}` : "Underplayed"}
             </Badge>
           )}
           {matchLabel && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">{matchLabel}</Badge>}

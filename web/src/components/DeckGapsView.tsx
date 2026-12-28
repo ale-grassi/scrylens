@@ -966,48 +966,62 @@ export function DeckGapsView({
                 </div>
               )}
 
-              {/* Quick 3-button upgrade launcher */}
-              <div className="flex flex-wrap gap-2">
-                <Button
+              {/* Quick 4-card upgrade launcher with plain-English explanations */}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                <button
                   type="button"
-                  variant="secondary"
-                  size="sm"
                   onClick={() => onDeckDiscoveryShortcut("rrf", false)}
-                  className="gap-1.5"
+                  className="flex flex-col items-start gap-1 rounded-lg border bg-secondary/40 p-3 text-left transition-colors hover:border-ring hover:bg-secondary/70"
                 >
-                  <Sparkles className="size-3.5" />
-                  Top Deck Synergy
-                </Button>
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <Sparkles className="size-3.5 text-primary" />
+                    Top Deck Synergy
+                  </span>
+                  <span className="text-[11px] leading-snug text-muted-foreground">
+                    Best overall upgrades ranked by Deck Synergy AI.
+                  </span>
+                </button>
                 {rep.commanders.length > 0 && (
-                  <Button
+                  <button
                     type="button"
-                    variant="outline"
-                    size="sm"
                     onClick={onDeckEdhrecShortcut}
-                    className="gap-1.5"
+                    className="flex flex-col items-start gap-1 rounded-lg border bg-background p-3 text-left transition-colors hover:border-ring hover:bg-secondary/40"
                   >
-                    <Compass className="size-3.5" />
-                    EDHREC Picks ({commanderShortNames})
-                  </Button>
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                      <Compass className="size-3.5 text-violet-500" />
+                      EDHREC Picks ({commanderShortNames})
+                    </span>
+                    <span className="text-[11px] leading-snug text-muted-foreground">
+                      Popular high-synergy cards played with your commander.
+                    </span>
+                  </button>
                 )}
-                <Button
+                <button
                   type="button"
-                  variant="outline"
-                  size="sm"
                   onClick={() => onDeckDiscoveryShortcut("sleeper", false)}
-                  className="gap-1.5"
+                  className="flex flex-col items-start gap-1 rounded-lg border bg-background p-3 text-left transition-colors hover:border-ring hover:bg-secondary/40"
                 >
-                  <Gem className="size-3.5" />
-                  Hidden Gems
-                </Button>
-                <Button
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <Gem className="size-3.5 text-sky-500" />
+                    Underplayed Gems
+                  </span>
+                  <span className="text-[11px] leading-snug text-muted-foreground">
+                    Strong matches most players miss (outside top 3,500 staples).
+                  </span>
+                </button>
+                <button
                   type="button"
-                  variant="outline"
-                  size="sm"
                   onClick={() => onDeckDiscoveryShortcut("newest", true)}
+                  className="flex flex-col items-start gap-1 rounded-lg border bg-background p-3 text-left transition-colors hover:border-ring hover:bg-secondary/40"
                 >
-                  New Releases
-                </Button>
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <Sparkles className="size-3.5 text-emerald-500" />
+                    New Releases
+                  </span>
+                  <span className="text-[11px] leading-snug text-muted-foreground">
+                    Recent 2025–2026 cards that fit your deck.
+                  </span>
+                </button>
               </div>
             </CardContent>
           </Card>
@@ -1280,13 +1294,21 @@ export function DeckGapsView({
                     : deckCombos.one_card_away;
                 return (
                   <>
+                    {/* Clear plain-English context for whichever combo bucket is selected */}
+                    <p className="rounded-md bg-muted/45 px-3 py-2 text-xs text-muted-foreground">
+                      {comboTab === "present"
+                        ? "All cards required for these combos are already in your 100-card deck. Click any card to inspect it, or open the Step-by-Step Guide on Commander Spellbook to see the exact turn sequence and timing rules."
+                        : comboTab === "one_card_away"
+                        ? "You already own the cards shown in gray. Adding the highlighted amber card (+ Card) completes a known Commander Spellbook combo with your deck."
+                        : "These combos need one extra generic piece on the battlefield (such as any sacrifice outlet or extra creature)."}
+                    </p>
+
                     {deckCombos.two_card_present_count > 0 && comboTab === "present" && (
                       <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-300">
                         <AlertTriangle className="size-3.5 shrink-0" />
                         <span>
-                          Found {deckCombos.two_card_present_count} two-card combo
-                          {deckCombos.two_card_present_count === 1 ? "" : "s"} in your deck. Click{" "}
-                          <strong>View Steps</strong> to check exact rules and prerequisites.
+                          Bracket note: your deck contains {deckCombos.two_card_present_count} two-card combo
+                          {deckCombos.two_card_present_count === 1 ? "" : "s"}. Check the Step-by-Step Guide to confirm whether it fits your pod&apos;s bracket.
                         </span>
                       </div>
                     )}
@@ -1303,30 +1325,49 @@ export function DeckGapsView({
                         {activeList.map((c) => (
                           <div
                             key={`${c.state}-${c.id}-${c.cards.join("|")}`}
-                            className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0.5 last:pb-0.5"
+                            className="flex flex-col gap-2.5 py-3 first:pt-1 last:pb-1 sm:flex-row sm:items-start sm:justify-between"
                           >
-                            <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="min-w-0 flex-1 space-y-2">
+                              {/* Line 1: Cards joined with visible + signs */}
                               <div className="flex flex-wrap items-center gap-1.5">
                                 {c.cards.map((nm, ci) => {
                                   const isMissing = Boolean(c.missing_card && c.missing_card === nm);
                                   return (
-                                    <Button
-                                      key={`${nm}-${ci}`}
-                                      type="button"
-                                      variant={isMissing ? "secondary" : "outline"}
-                                      size="sm"
-                                      onClick={(e) => onInspectRoleCards(c.cards, ci, e.currentTarget)}
-                                      className={cn(
-                                        "h-7 px-2.5 text-xs font-medium",
-                                        isMissing &&
-                                          "border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                                    <span key={`${nm}-${ci}`} className="inline-flex items-center gap-1.5">
+                                      {ci > 0 && (
+                                        <span className="text-xs font-bold text-muted-foreground">+</span>
                                       )}
-                                      title={isMissing ? "Missing card needed to complete this combo" : "Click to inspect card"}
-                                    >
-                                      {isMissing ? `+ ${nm}` : nm}
-                                    </Button>
+                                      <Button
+                                        type="button"
+                                        variant={isMissing ? "secondary" : "outline"}
+                                        size="sm"
+                                        onClick={(e) => onInspectRoleCards(c.cards, ci, e.currentTarget)}
+                                        className={cn(
+                                          "h-7 px-2.5 text-xs font-medium",
+                                          isMissing &&
+                                            "border-amber-500/60 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:text-amber-300"
+                                        )}
+                                        title={
+                                          isMissing
+                                            ? "Not in your deck — adding this card completes the combo"
+                                            : "Already in your deck — click to inspect card"
+                                        }
+                                      >
+                                        {isMissing ? `Add: ${nm}` : nm}
+                                      </Button>
+                                    </span>
                                   );
                                 })}
+                              </div>
+
+                              {/* Line 2: What the combo produces */}
+                              <p className="m-0 text-xs text-foreground">
+                                <span className="font-semibold text-muted-foreground">Result: </span>
+                                {c.result}
+                              </p>
+
+                              {/* Line 3: Plain-English power & requirement notes */}
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                                 {c.n_cards === 2 && !c.has_template && (
                                   <Badge
                                     variant="outline"
@@ -1336,22 +1377,37 @@ export function DeckGapsView({
                                   </Badge>
                                 )}
                                 {c.bracket_tag && (
-                                  <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-                                    {SPELLBOOK_TAG_LABELS[c.bracket_tag] || `Tag ${c.bracket_tag}`}
+                                  <Badge
+                                    variant="secondary"
+                                    title="Commander Spellbook's power/bracket rating for this combo"
+                                    className="px-1.5 py-0 text-[10px]"
+                                  >
+                                    Power: {SPELLBOOK_TAG_LABELS[c.bracket_tag] || c.bracket_tag}
                                   </Badge>
                                 )}
                                 {c.has_notable_prereq && (
-                                  <Badge variant="outline" className="px-1.5 py-0 text-[10px] text-muted-foreground">
-                                    Needs setup
+                                  <Badge
+                                    variant="outline"
+                                    title="Requires specific board state, mana, or combat conditions — see the Step-by-Step Guide for exact rules"
+                                    className="px-1.5 py-0 text-[10px] text-muted-foreground"
+                                  >
+                                    Requires extra setup or timing
                                   </Badge>
                                 )}
                               </div>
-                              <p className="m-0 text-xs text-muted-foreground">{c.result}</p>
                             </div>
+
                             {c.url && (
-                              <Button type="button" variant="outline" size="sm" asChild className="h-7 shrink-0 gap-1 px-2.5 text-xs">
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                asChild
+                                title="Open exact turn-by-turn combo instructions and prerequisites on Commander Spellbook"
+                                className="h-8 shrink-0 gap-1.5 px-3 text-xs"
+                              >
                                 <a href={c.url} target="_blank" rel="noopener noreferrer">
-                                  View Steps
+                                  Step-by-Step Guide
                                   <ExternalLink className="size-3" />
                                 </a>
                               </Button>
@@ -1361,7 +1417,7 @@ export function DeckGapsView({
                       </div>
                     )}
                     <p className="m-0 pt-1 text-[11px] text-muted-foreground">
-                      Data from{" "}
+                      Combo index from{" "}
                       <a
                         href="https://commanderspellbook.com/"
                         target="_blank"
@@ -1370,7 +1426,7 @@ export function DeckGapsView({
                       >
                         Commander Spellbook
                       </a>
-                      .
+                      . Full turn-by-turn instructions open on Commander Spellbook so this app stays fast and offline-ready.
                     </p>
                   </>
                 );
