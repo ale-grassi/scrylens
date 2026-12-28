@@ -42,6 +42,14 @@ const DECISION_ORDER: Record<TriageDecision, number> = {
   reject: 3,
 };
 
+const DECISION_LABELS: Record<"all" | TriageDecision, string> = {
+  all: "All",
+  keep: "Saved",
+  spare: "Maybe",
+  reject: "Hidden",
+  pending: "Notes",
+};
+
 const BADGE_CLS: Record<TriageDecision, string> = {
   keep: "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
   spare: "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-400",
@@ -95,8 +103,8 @@ function TriageRow({
             {item.name}
           </button>
           {item.mana_cost && <ManaSymbols text={item.mana_cost} className="text-xs" />}
-          <Badge variant="outline" className={cn("px-1.5 py-0 text-[10px] uppercase", BADGE_CLS[item.decision])}>
-            {item.decision}
+          <Badge variant="outline" className={cn("px-1.5 py-0 text-[10px]", BADGE_CLS[item.decision])}>
+            {DECISION_LABELS[item.decision]}
           </Badge>
         </div>
         <Button
@@ -134,9 +142,9 @@ function TriageRow({
                 flushReason();
                 onDecide(item, dec, { toggleOff: false });
               }}
-              className={cn("h-6 px-2 text-[11px] capitalize", on ? activeStyle : "text-muted-foreground")}
+              className={cn("h-6 px-2 text-[11px]", on ? activeStyle : "text-muted-foreground")}
             >
-              {dec}
+              {DECISION_LABELS[dec]}
             </Button>
           );
         })}
@@ -216,15 +224,15 @@ export function TriageSheet({
         className="flex w-full max-w-md flex-col gap-3 p-4 sm:max-w-md"
       >
         <SheetHeader className="space-y-1 p-0 text-left">
-          <SheetTitle>Local Triage Ledger</SheetTitle>
+          <SheetTitle>Saved Shortlist</SheetTitle>
           <SheetDescription className="text-xs">
-            Stored in your browser · lossless CLI <code>triage.json</code> import &amp; export.
+            Cards you saved, marked as maybe, or hid — stored locally in your browser.
           </SheetDescription>
         </SheetHeader>
 
         {/* Filter tabs with valid ARIA roles and live counts */}
-        <div className="flex flex-wrap gap-1" role="tablist" aria-label="Filter triage decisions">
-          {(["all", "pending", "keep", "spare", "reject"] as const).map((k) => (
+        <div className="flex flex-wrap gap-1" role="tablist" aria-label="Filter saved cards">
+          {(["all", "keep", "spare", "reject", "pending"] as const).map((k) => (
             <Button
               key={k}
               type="button"
@@ -233,9 +241,9 @@ export function TriageSheet({
               variant={filter === k ? "secondary" : "outline"}
               size="sm"
               onClick={() => setFilter(k)}
-              className="h-7 gap-1 px-2 text-xs capitalize"
+              className="h-7 gap-1 px-2 text-xs"
             >
-              {k}
+              {DECISION_LABELS[k]}
               <span className="rounded-full bg-background/60 px-1.5 text-[10px] text-muted-foreground">
                 {counts[k]}
               </span>

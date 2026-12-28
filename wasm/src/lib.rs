@@ -475,6 +475,25 @@ pub extern "C" fn gaps(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
+#[no_mangle]
+pub extern "C" fn deck_cards(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let req: GapsReq = match serde_json::from_slice(bytes) {
+            Ok(r) => r,
+            Err(e) => return s.set_err(&format!("Invalid deck_cards JSON: {e}")),
+        };
+        let Some(ref p) = s.pack else {
+            return s.set_err("Pack not loaded");
+        };
+        match query::deck_cards(p, s.index.as_ref(), &req.deck) {
+            Ok(val) => s.set_ok(&val),
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
 #[derive(Deserialize)]
 struct TagsReq {
     query: Option<String>,

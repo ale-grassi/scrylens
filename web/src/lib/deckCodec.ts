@@ -4,6 +4,7 @@ export const MAX_DECK_FRAGMENT_BYTES = 256 * 1024;
 
 export const ROLE_TARGETS = [
   { key: "ramp", label: "Ramp", target: 8, blueOnly: false },
+  { key: "draw_engine", label: "Card Draw", target: 8, blueOnly: false },
   { key: "spot_removal", label: "Spot Removal", target: 6, blueOnly: false },
   { key: "board_wipe", label: "Board Wipes", target: 3, blueOnly: false },
   { key: "stack_counters", label: "Counterspells", target: 3, blueOnly: true },
@@ -11,22 +12,36 @@ export const ROLE_TARGETS = [
 ] as const;
 
 export const ROLE_LABELS: Record<string, string> = {
-  draw_engine: "Draw Engines",
-  draw_matters: "Draw Matters",
-  second_draw_matters: "2nd-Draw Matters",
-  own_draw_damage: "Own-Draw Damage",
-  own_draw_board: "Own-Draw Board",
-  opponent_draw_trigger: "Opp-Draw Triggers",
-  token_producer: "Token Producers",
+  draw_engine: "Card Draw",
+  draw_matters: "Draw Payoffs",
+  second_draw_matters: "2nd-Draw Payoffs",
+  own_draw_damage: "Draw-to-Damage",
+  own_draw_board: "Draw-to-Tokens",
+  opponent_draw_trigger: "Punish Opponent Draw",
+  token_producer: "Token Makers",
   token_payoff: "Token Payoffs",
-  phasing_protection: "Phasing / Protection",
-  lifegain: "Lifegain / Drain",
-  self_life_loss: "Self Life Loss",
+  phasing_protection: "Phasing & Protection",
+  lifegain: "Lifegain & Drain",
+  self_life_loss: "Life Payment",
   ramp: "Ramp",
   spot_removal: "Spot Removal",
   board_wipe: "Board Wipes",
   stack_counters: "Counterspells",
   graveyard_hate: "Graveyard Hate",
+};
+
+export const GAP_TITLES: Record<string, string> = {
+  own_draw_payoffs: "Thin Draw Payoffs",
+  draw_engine_with_damage: "Add Draw Engines with Board Impact",
+  token_payoffs: "Few Token Payoffs",
+  board_wipes: "Light on Board Wipes",
+  graveyard_hate: "Light on Graveyard Hate",
+  four_drop_crowding: "Crowded 4-Mana Slot",
+  ramp: "Light on Ramp",
+  spot_removal: "Light on Spot Removal",
+  stack_counters: "Light on Counterspells",
+  lifegain_offset: "Heavy Self Life Loss",
+  game_changers_over_cap: "Over Bracket 3 Game Changer Cap",
 };
 
 export const CI_ALIAS_MAP: Record<string, string> = {
@@ -149,13 +164,13 @@ export function resolveCiAlias(raw: string): string {
 export function formatChannelSummary(groups: string[] | null | undefined): string {
   if (!Array.isArray(groups) || !groups.length) return "";
   const map: Record<string, string> = {
-    structured: "tags",
-    concept: "concept",
-    like: "similar",
-    for_deck: "deck",
+    structured: "Tag Match",
+    concept: "Effect Match",
+    like: "Similar",
+    for_deck: "Deck Synergy",
     edhrec: "EDHREC",
   };
-  return `Matched: ${groups.map((g) => map[g] || g).join(" + ")}`;
+  return groups.map((g) => map[g] || g).join(" + ");
 }
 
 export function validateRegex(pattern: string): string | null {

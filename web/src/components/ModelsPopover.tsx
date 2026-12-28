@@ -27,19 +27,19 @@ const MODEL_META: Record<
   { title: string; subtitle: string; detail: string; experimental?: boolean }
 > = {
   synergy: {
-    title: "Synergy-128",
-    subtitle: "Deck synergy recommendations",
-    detail: "Trained on public Commander decklists (boosts Deck Synergy, not Similar).",
+    title: "Deck Synergy AI",
+    subtitle: "Smarter card recommendations for your deck",
+    detail: "Learns which cards are played together in real Commander decks (recommended).",
   },
   svd: {
-    title: "SVD-192 (LSA)",
-    subtitle: "Better Similar cards & Deck Synergy",
-    detail: "Adds latent semantic similarity (17% of seed blend).",
+    title: "Similar Cards AI",
+    subtitle: "Better 'Find Similar' & backup synergy",
+    detail: "Finds cards that play the same mechanical role even with different wording.",
   },
   potion: {
-    title: "Potion-32M",
-    subtitle: "Neural semantic embeddings",
-    detail: "Adds dense concept boost + paraphrase recall (pure WASM).",
+    title: "Natural Language AI",
+    subtitle: "Understands plain-English descriptions",
+    detail: "Boosts concept searches when you describe an effect in your own words.",
     experimental: true,
   },
 };
@@ -73,14 +73,14 @@ export function ModelsPopover({
           variant="outline"
           size="sm"
           className="h-8 gap-1.5"
-          aria-label="Configure optional local search models"
+          aria-label="Configure smart search AI"
         >
           {isDownloading ? (
             <Loader2 className="size-3.5 animate-spin text-primary" />
           ) : (
             <Cpu className={cn("size-3.5", activeModels.length > 0 && "text-emerald-500")} />
           )}
-          <span className="hidden sm:inline">Models</span>
+          <span className="hidden sm:inline">Smart AI</span>
           {activeModels.length > 0 && (
             <Badge id="models-count" variant="secondary" className="h-4 px-1.5 text-[10px]">
               {activeModels.length}
@@ -92,13 +92,13 @@ export function ModelsPopover({
       <PopoverContent align="end" aria-labelledby="models-popover-title" className="w-[348px] p-0">
         <div className="space-y-1 px-4 py-3">
           <div className="flex items-center justify-between gap-2">
-            <h2 id="models-popover-title" className="text-sm font-semibold">Optional Local Models</h2>
+            <h2 id="models-popover-title" className="text-sm font-semibold">Smart Search AI</h2>
             <Badge variant="outline" className="text-[10px] font-normal text-muted-foreground">
-              100% browser WASM
+              Runs locally
             </Badge>
           </div>
           <p className="text-xs text-muted-foreground">
-            Downloaded on demand, cached locally in your browser. Search stays fast while loading.
+            Downloads once and caches in your browser. Nothing leaves your device.
           </p>
         </div>
 

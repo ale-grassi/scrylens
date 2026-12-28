@@ -578,8 +578,10 @@ pub fn analyze_gaps(pack: &Pack, deck_text: &str) -> Result<GapReportOut, String
         .collect();
 
     let rc = |k: &str| *role_counts.get(k).unwrap_or(&0);
+    let is_draw_theme =
+        rc("draw_matters") >= 2 || rc("opponent_draw_trigger") >= 3 || rc("second_draw_matters") >= 1;
     let mut gaps = Vec::new();
-    if rc("draw_engine") >= 10 && (rc("own_draw_damage") <= 3 || rc("own_draw_board") == 0 || rc("second_draw_matters") <= 1) {
+    if is_draw_theme && rc("draw_engine") >= 10 && (rc("own_draw_damage") <= 3 || rc("own_draw_board") == 0 || rc("second_draw_matters") <= 1) {
         gaps.push(GapFinding {
             id: "own_draw_payoffs".into(),
             severity: "high".into(),
@@ -597,7 +599,7 @@ pub fn analyze_gaps(pack: &Pack, deck_text: &str) -> Result<GapReportOut, String
             }),
         });
     }
-    if rc("draw_engine") >= 10 && rc("own_draw_damage") <= 4 {
+    if is_draw_theme && rc("draw_engine") >= 10 && rc("own_draw_damage") <= 4 {
         gaps.push(GapFinding {
             id: "draw_engine_with_damage".into(),
             severity: "medium".into(),

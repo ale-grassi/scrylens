@@ -49,23 +49,21 @@ const ALL_MODEL_IDS: readonly ModelId[] = ["synergy", "svd", "potion"];
 function loadEnabledModelPrefs(): ModelId[] {
   try {
     const raw = localStorage.getItem(ENABLED_MODELS_KEY);
-    if (!raw) return [];
+    // Default Deck Synergy AI (3 MB, cached permanently) ON for new users so deck recommendations are smart out of the box
+    if (raw === null) return ["synergy"];
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) return ["synergy"];
     return parsed.filter((x): x is ModelId => x === "synergy" || x === "svd" || x === "potion");
   } catch {
-    return [];
+    return ["synergy"];
   }
 }
 
 function saveEnabledModelPrefs(ids: ModelId[]) {
   try {
     const uniq = Array.from(new Set(ids));
-    if (uniq.length === 0) {
-      localStorage.removeItem(ENABLED_MODELS_KEY);
-    } else {
-      localStorage.setItem(ENABLED_MODELS_KEY, JSON.stringify(uniq));
-    }
+    // Always persist explicit array (including "[]") so opting out of default Synergy AI stays off
+    localStorage.setItem(ENABLED_MODELS_KEY, JSON.stringify(uniq));
   } catch {
     // ignore storage restrictions
   }
@@ -244,9 +242,9 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
   }, []);
 
   /**
-   * Restore previously-enabled models ONLY when the current manifest's binary is already cached on disk.
-   * Never silently re-downloads multi-MB files after a daily deploy (UI shows "Update available" instead).
-   * Called by App AFTER initial search results render so cold boot is never delayed.
+   * Restore previously-enabled models after initial search results render so cold boot stays instant.
+   * Deck Synergy AI (`synergy`, ~3 MB gz) auto-loads in the background when enabled; heavier models
+   * (`svd`, `potion`) only auto-restore when already cached on disk.
    */
   const restoreSavedModels = useCallback(() => {
     initialModelsRestoredRef.current = true;
@@ -254,7 +252,8 @@ export function useScrylensWorker(options: { onModelReady?: (ev: ModelReadyEvent
     const saved = enabledModelsRef.current;
     const avail = manifestRef.current?.models;
     for (const id of saved) {
-      if (avail?.[id] && cachedModelsRef.current[id]) {
+      if (!avail?.[id]) continue;
+      if (id === "synergy" || cachedModelsRef.current[id]) {
         requestModelLoad(id, true);
       }
     }

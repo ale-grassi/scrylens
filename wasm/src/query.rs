@@ -1153,6 +1153,56 @@ pub fn run_tags(pack: &Pack, query: &str, limit: usize) -> Vec<TagSearchItem> {
     hits
 }
 
+#[derive(Debug, Serialize)]
+pub struct DeckCardEntry {
+    pub qty: usize,
+    pub category: String,
+    pub card: CardHitOut,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeckCardsOut {
+    pub commanders: Vec<CardHitOut>,
+    pub mainboard: Vec<DeckCardEntry>,
+    pub unresolved: Vec<String>,
+}
+
+pub fn deck_cards(pack: &Pack, idx_opt: Option<&SearchIndex>, deck_text: &str) -> Result<DeckCardsOut, String> {
+    let parsed = crate::gaps::parse_decklist_text(deck_text)?;
+    let mut commanders = Vec::new();
+    let mut unresolved = Vec::new();
+    for nm in &parsed.commanders {
+        if let Some(i) = pack.lookup_card(nm).or_else(|| pack.lookup_card(base_name(nm))) {
+            commanders.push(format_hit(pack, idx_opt, i));
+        } else {
+            unresolved.push(nm.clone());
+        }
+    }
+    let mut mainboard: Vec<DeckCardEntry> = Vec::new();
+    let mut by_idx: HashMap<usize, usize> = HashMap::new();
+    for (nm, cat) in &parsed.mainboard {
+        if let Some(i) = pack.lookup_card(nm).or_else(|| pack.lookup_card(base_name(nm))) {
+            if let Some(&pos) = by_idx.get(&i) {
+                mainboard[pos].qty += 1;
+            } else {
+                by_idx.insert(i, mainboard.len());
+                mainboard.push(DeckCardEntry {
+                    qty: 1,
+                    category: cat.clone(),
+                    card: format_hit(pack, idx_opt, i),
+                });
+            }
+        } else {
+            unresolved.push(nm.clone());
+        }
+    }
+    Ok(DeckCardsOut {
+        commanders,
+        mainboard,
+        unresolved,
+    })
+}
+
 pub fn card_detail(pack: &Pack, idx_opt: Option<&SearchIndex>, name_or_idx: &str) -> Result<CardHitOut, String> {
     if let Ok(i) = name_or_idx.trim().parse::<usize>() {
         if i < pack.n_cards {

@@ -312,7 +312,13 @@ def analyze_deck_gaps(
     excl_suffix = "" if is_virtual_deck else f" --exclude-deck {deck_arg}"
     gaps: list[dict[str, Any]] = []
 
-    if len(roles["draw_engine"]) >= 10 and (
+    is_draw_theme = (
+        len(roles["draw_matters"]) >= 2
+        or len(roles["opponent_draw_trigger"]) >= 3
+        or len(roles["second_draw_matters"]) >= 1
+    )
+
+    if is_draw_theme and len(roles["draw_engine"]) >= 10 and (
         len(roles["own_draw_damage"]) <= 3 or len(roles["own_draw_board"]) == 0 or len(roles["second_draw_matters"]) <= 1
     ):
         gaps.append({
@@ -338,7 +344,7 @@ def analyze_deck_gaps(
             ),
         })
 
-    if len(roles["draw_engine"]) >= 10 and len(roles["own_draw_damage"]) <= 4:
+    if is_draw_theme and len(roles["draw_engine"]) >= 10 and len(roles["own_draw_damage"]) <= 4:
         gaps.append({
             "id": "draw_engine_with_damage",
             "severity": "medium",

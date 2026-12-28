@@ -366,11 +366,11 @@ export function formatEdhrecBadge(synergy?: number | null, numDecks?: number | n
     const rounded = Math.round(synergy);
     if (rounded !== 0) {
       const sign = rounded > 0 ? "+" : "";
-      bits.push(`${sign}${rounded}% syn`);
+      bits.push(`${sign}${rounded}% EDHREC`);
     }
   }
-  if (numDecks != null && Number.isFinite(numDecks) && numDecks > 0) {
-    bits.push(`${numDecks.toLocaleString()} decks`);
+  if (!bits.length && numDecks != null && Number.isFinite(numDecks) && numDecks > 0) {
+    bits.push(`${numDecks.toLocaleString()} EDHREC decks`);
   }
   return bits.join(" · ");
 }

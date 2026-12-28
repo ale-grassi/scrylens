@@ -1,16 +1,24 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Compass,
   Copy,
   ExternalLink,
   FileUp,
+  Gem,
   Layers,
+  LayoutGrid,
+  List,
   Loader2,
+  Pencil,
+  Search,
   Share2,
   Sparkles,
   Trash2,
+  X,
   Zap,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -19,16 +27,24 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
-import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
 import { ManaSymbols } from "@/components/ManaText";
 import {
   copyToClipboard,
   encodeDeckFragment,
+  GAP_TITLES,
   ROLE_LABELS,
   ROLE_TARGETS,
+  smallImageUrl,
 } from "@/lib/deckCodec";
-import type { ComboHit, CommittedDeck, DeckCombosReport, GapQuerySpec } from "@/lib/types";
+import type {
+  CardHit,
+  ComboHit,
+  CommittedDeck,
+  DeckCardEntry,
+  DeckCombosReport,
+  GapQuerySpec,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 interface DeckGapsViewProps {
@@ -48,6 +64,7 @@ interface DeckGapsViewProps {
   onDeckDiscoveryShortcut: (sortMode: string, newOnly: boolean) => void;
   onDeckEdhrecShortcut: () => void;
   onInspectRoleCards: (cards: string[], clickedIndex: number, trigger: HTMLElement | null) => void;
+  onInspectCardHits: (cards: CardHit[], clickedIndex: number, trigger: HTMLElement | null) => void;
 }
 
 const COLOR_BAR_CLS: Record<string, string> = {
@@ -58,15 +75,86 @@ const COLOR_BAR_CLS: Record<string, string> = {
   G: "bg-[#48b863]",
 };
 
-const SPELLBOOK_TAG_LABELS: Record<string, string> = {
-  R: "Ruthless (cEDH / Bracket 5)",
-  S: "Spicy (Optimized / Bracket 4)",
-  E: "Exhibition (Upgraded / Bracket 3)",
-  C: "Core (Bracket 2)",
-  P: "Precon-level",
-  O: "Oddball / Casual",
-  B: "Bans / Special",
+const COLOR_NAMES: Record<string, string> = {
+  W: "White",
+  U: "Blue",
+  B: "Black",
+  R: "Red",
+  G: "Green",
 };
+
+const SPELLBOOK_TAG_LABELS: Record<string, string> = {
+  R: "Bracket 5 · cEDH",
+  S: "Bracket 4 · Spicy",
+  E: "Bracket 3 · Upgraded",
+  C: "Bracket 2 · Core",
+  P: "Precon",
+  O: "Casual",
+  B: "Special",
+};
+
+type DeckSubTab = "overview" | "cards" | "combos";
+type GroupByMode = "type" | "mv" | "role";
+type DeckCardView = "list" | "visual";
+
+function primaryTypeGroup(card: CardHit): string {
+  const front = (card.type_line || "").split(" // ")[0];
+  if (front.includes("Land")) return "Lands";
+  if (front.includes("Creature")) return "Creatures";
+  if (front.includes("Planeswalker")) return "Planeswalkers";
+  if (front.includes("Artifact")) return "Artifacts";
+  if (front.includes("Enchantment")) return "Enchantments";
+  if (front.includes("Instant")) return "Instants";
+  if (front.includes("Sorcery")) return "Sorceries";
+  return "Other";
+}
+
+function isMdfcLand(card: CardHit): boolean {
+  const parts = (card.type_line || "").split(" // ");
+  return parts.length > 1 && !parts[0].includes("Land") && parts[1].includes("Land");
+}
+
+function mvGroupLabel(card: CardHit): string {
+  const front = (card.type_line || "").split(" // ")[0];
+  if (front.includes("Land")) return "Lands";
+  const cmc = Math.floor(card.cmc || 0);
+  if (cmc <= 1) return "0–1 Mana";
+  if (cmc >= 6) return "6+ Mana";
+  return `${cmc} Mana`;
+}
+
+const TYPE_GROUP_ORDER = [
+  "Commanders",
+  "Creatures",
+  "Instants",
+  "Sorceries",
+  "Artifacts",
+  "Enchantments",
+  "Planeswalkers",
+  "Lands",
+  "Other",
+];
+
+const MV_GROUP_ORDER = [
+  "Commanders",
+  "0–1 Mana",
+  "2 Mana",
+  "3 Mana",
+  "4 Mana",
+  "5 Mana",
+  "6+ Mana",
+  "Lands",
+];
+
+const ROLE_GROUP_PRIORITY = [
+  { key: "ramp", label: "Ramp" },
+  { key: "draw_engine", label: "Card Draw" },
+  { key: "spot_removal", label: "Spot Removal" },
+  { key: "board_wipe", label: "Board Wipes" },
+  { key: "stack_counters", label: "Counterspells" },
+  { key: "graveyard_hate", label: "Graveyard Hate" },
+  { key: "phasing_protection", label: "Protection" },
+];
 
 export function DeckGapsView({
   deckText,
@@ -85,12 +173,30 @@ export function DeckGapsView({
   onDeckDiscoveryShortcut,
   onDeckEdhrecShortcut,
   onInspectRoleCards,
+  onInspectCardHits,
 }: DeckGapsViewProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [subTab, setSubTab] = useState<DeckSubTab>("overview");
   const [expandedRole, setExpandedRole] = useState<string | null>(null);
+  const [showExtraRoles, setShowExtraRoles] = useState(false);
   const [shareFallbackUrl, setShareFallbackUrl] = useState<string>("");
   const [comboTab, setComboTab] = useState<"present" | "conditional" | "one_card_away">("present");
+
+  // Decklist browser controls
+  const [cardFilter, setCardFilter] = useState("");
+  const [groupBy, setGroupBy] = useState<GroupByMode>("type");
+  const [deckCardView, setDeckCardView] = useState<DeckCardView>("list");
+
+  // Collapse editor automatically whenever a new deck is committed
+  useEffect(() => {
+    if (committedDeck) {
+      setEditorOpen(false);
+      setExpandedRole(null);
+    }
+  }, [committedDeck]);
 
   useEffect(() => {
     if (!deckCombos) return;
@@ -114,6 +220,8 @@ export function DeckGapsView({
           textareaRef.current.setSelectionRange(idx, idx + m[1].length);
         }
       }
+    } else if (!errMsg) {
+      setEditorOpen(false);
     }
   };
 
@@ -129,7 +237,7 @@ export function DeckGapsView({
       const ok = await copyToClipboard(url);
       if (ok) {
         setShareFallbackUrl("");
-        toast.success("Copied shareable #deck= link!");
+        toast.success("Copied shareable deck link!");
       } else {
         setShareFallbackUrl(url);
       }
@@ -139,128 +247,251 @@ export function DeckGapsView({
   };
 
   const rep = committedDeck?.report ?? null;
+  const deckCards = committedDeck?.cards ?? null;
+
+  // Build grouped decklist for the "Decklist" sub-tab
+  const groupedDeckSections = useMemo(() => {
+    if (!deckCards || !rep) return { sections: [] as { title: string; count: number; entries: DeckCardEntry[] }[], flatCards: [] as CardHit[] };
+    const q = cardFilter.trim().toLowerCase();
+
+    const matchesFilter = (c: CardHit) => {
+      if (!q) return true;
+      return (
+        c.name.toLowerCase().includes(q) ||
+        c.type_line.toLowerCase().includes(q) ||
+        c.oracle.toLowerCase().includes(q)
+      );
+    };
+
+    // Map card name -> first matching priority role for groupBy === "role"
+    const roleByName = new Map<string, string>();
+    if (groupBy === "role") {
+      for (const r of ROLE_GROUP_PRIORITY) {
+        for (const nm of rep.roles[r.key] || []) {
+          if (!roleByName.has(nm)) roleByName.set(nm, r.label);
+        }
+      }
+    }
+
+    const buckets = new Map<string, DeckCardEntry[]>();
+    const pushTo = (title: string, entry: DeckCardEntry) => {
+      const arr = buckets.get(title) || [];
+      arr.push(entry);
+      buckets.set(title, arr);
+    };
+
+    for (const cmdr of deckCards.commanders) {
+      if (matchesFilter(cmdr)) {
+        pushTo("Commanders", { qty: 1, category: "Commander", card: cmdr });
+      }
+    }
+    for (const entry of deckCards.mainboard) {
+      if (!matchesFilter(entry.card)) continue;
+      let grp: string;
+      if (groupBy === "type") {
+        grp = primaryTypeGroup(entry.card);
+      } else if (groupBy === "mv") {
+        grp = mvGroupLabel(entry.card);
+      } else {
+        const front = (entry.card.type_line || "").split(" // ")[0];
+        if (front.includes("Land")) grp = "Lands";
+        else grp = roleByName.get(entry.card.name) || "Core Threats & Synergy";
+      }
+      pushTo(grp, entry);
+    }
+
+    const order =
+      groupBy === "type"
+        ? TYPE_GROUP_ORDER
+        : groupBy === "mv"
+        ? MV_GROUP_ORDER
+        : ["Commanders", ...ROLE_GROUP_PRIORITY.map((r) => r.label), "Core Threats & Synergy", "Lands"];
+
+    const sections: { title: string; count: number; entries: DeckCardEntry[] }[] = [];
+    for (const title of order) {
+      const entries = buckets.get(title);
+      if (!entries || entries.length === 0) continue;
+      entries.sort((a, b) => a.card.cmc - b.card.cmc || a.card.name.localeCompare(b.card.name));
+      const count = entries.reduce((sum, e) => sum + e.qty, 0);
+      sections.push({ title, count, entries });
+      buckets.delete(title);
+    }
+    for (const [title, entries] of buckets.entries()) {
+      entries.sort((a, b) => a.card.cmc - b.card.cmc || a.card.name.localeCompare(b.card.name));
+      const count = entries.reduce((sum, e) => sum + e.qty, 0);
+      sections.push({ title, count, entries });
+    }
+
+    const flatCards = sections.flatMap((s) => s.entries.map((e) => e.card));
+    return { sections, flatCards };
+  }, [cardFilter, deckCards, groupBy, rep]);
+
+  // Extra non-zero role traits for the collapsible "More traits" section
+  const extraNonZeroRoles = useMemo(() => {
+    if (!rep) return [];
+    const primaryKeys = new Set(
+      ROLE_TARGETS.filter((t) => !t.blueOnly || rep.color_identity.includes("U")).map((t) => t.key)
+    );
+    return Object.entries(rep.role_counts)
+      .filter(([k, cnt]) => !primaryKeys.has(k as (typeof ROLE_TARGETS)[number]["key"]) && cnt > 0)
+      .sort((a, b) => b[1] - a[1]);
+  }, [rep]);
+
+  const hiddenFileInput = (
+    <input
+      ref={fileRef}
+      type="file"
+      accept=".txt,.dck,.dec"
+      className="hidden"
+      onChange={async (e) => {
+        const f = e.target.files?.[0];
+        if (!f) return;
+        const txt = await f.text();
+        e.target.value = "";
+        setExpandedRole(null);
+        const errMsg = await onLoadFile(txt);
+        if (errMsg && textareaRef.current) {
+          const m = /Unparseable decklist line:\s*'(.+)'/.exec(errMsg);
+          if (m) {
+            const idx = txt.indexOf(m[1]);
+            if (idx >= 0) {
+              textareaRef.current.focus();
+              textareaRef.current.setSelectionRange(idx, idx + m[1].length);
+            }
+          }
+        }
+      }}
+    />
+  );
+
+  // EMPTY STATE: Clean, friendly deck import card
+  if (!rep) {
+    return (
+      <div className="mx-auto max-w-3xl space-y-4">
+        {hiddenFileInput}
+        <Card>
+          <CardHeader className="pb-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <CardTitle className="text-xl">Analyze Your Commander Deck</CardTitle>
+                <CardDescription className="mt-1 text-sm">
+                  Paste any Archidekt, Moxfield, MTGA, or MTGO list to check mana curve, card roles, combos, and upgrade ideas.
+                </CardDescription>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" variant="secondary" size="sm" onClick={onLoadSample} className="gap-1.5">
+                  <Layers className="size-3.5" />
+                  Try Sample Deck
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => fileRef.current?.click()}
+                  className="gap-1.5"
+                >
+                  <FileUp className="size-3.5" />
+                  Load File
+                </Button>
+              </div>
+            </div>
+          </CardHeader>
+
+          <CardContent className="space-y-3">
+            <Textarea
+              ref={textareaRef}
+              rows={10}
+              value={deckText}
+              onChange={(e) => onDeckTextChange(e.target.value)}
+              placeholder={"Commander\n1 Kaalia of the Vast\n\nDeck\n1 Sol Ring\n1 Arcane Signet\n..."}
+              aria-label="Commander decklist text"
+              className="h-56 max-h-80 resize-y overflow-y-auto font-mono text-xs leading-relaxed [field-sizing:fixed]"
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" onClick={handleAnalyze} size="sm" className="px-5">
+                Analyze Deck
+              </Button>
+              {deckText && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={onClearDeck}
+                  className="ml-auto gap-1 text-muted-foreground"
+                >
+                  <Trash2 className="size-3.5" />
+                  Clear
+                </Button>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
+  const totalManaSources = rep.composition.lands + rep.composition.mdfc_lands;
+  const gcOverCap = rep.composition.game_changers_count > 3;
+  const hasLegalityIssues = rep.legality_issues.length > 0 || rep.missing_from_oracle.length > 0;
+  const commanderShortNames = rep.commanders.map((c) => c.split(",")[0].split(" // ")[0]).join(" / ");
 
   return (
     <div className="space-y-4">
-      <Card>
-        <CardHeader className="flex flex-col gap-3 space-y-0 pb-3 sm:flex-row sm:items-start sm:justify-between">
-          <div>
-            <CardTitle className="text-lg">Commander Deck Analyzer</CardTitle>
-            <CardDescription className="mt-1 text-xs">
-              Paste Archidekt, Moxfield, MTGO, MTGA, or Forge format — or open from CLI with{" "}
-              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
-                scrylens open &lt;url-or-file&gt;
-              </code>
-              .
-            </CardDescription>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button type="button" variant="secondary" size="sm" onClick={onLoadSample} className="gap-1.5">
-              <Layers className="size-3.5" />
-              Try Sample Deck
-            </Button>
-            <input
-              ref={fileRef}
-              type="file"
-              accept=".txt,.dck,.dec"
-              className="hidden"
-              onChange={async (e) => {
-                const f = e.target.files?.[0];
-                if (!f) return;
-                const txt = await f.text();
-                e.target.value = "";
-                setExpandedRole(null);
-                const errMsg = await onLoadFile(txt);
-                if (errMsg && textareaRef.current) {
-                  const m = /Unparseable decklist line:\s*'(.+)'/.exec(errMsg);
-                  if (m) {
-                    const idx = txt.indexOf(m[1]);
-                    if (idx >= 0) {
-                      textareaRef.current.focus();
-                      textareaRef.current.setSelectionRange(idx, idx + m[1].length);
-                    }
-                  }
-                }
-              }}
-            />
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => fileRef.current?.click()}
-              className="gap-1.5"
-            >
-              <FileUp className="size-3.5" />
-              Load File
-            </Button>
-          </div>
-        </CardHeader>
+      {hiddenFileInput}
 
-        <CardContent className="space-y-3">
-          {isDirty && (
-            <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300">
-              <AlertTriangle className="size-3.5 shrink-0" />
-              Decklist edited — click Analyze Gaps &amp; Legality to refresh the report and active deck filter.
+      {/* Collapsible Edit Deck Drawer Card (hidden by default once loaded!) */}
+      {editorOpen && (
+        <Card className="border-ring/50">
+          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
+            <div>
+              <CardTitle className="text-base">Edit or Paste New Decklist</CardTitle>
+              <CardDescription className="text-xs">
+                Supports Archidekt, Moxfield, MTGO, MTGA, and Forge formats.
+              </CardDescription>
             </div>
-          )}
-
-          <Textarea
-            ref={textareaRef}
-            rows={8}
-            value={deckText}
-            onChange={(e) => onDeckTextChange(e.target.value)}
-            placeholder={"Commander\n1 Tymna the Weaver\n1 Sakashima of a Thousand Faces\n\nDeck\n1 Sol Ring\n..."}
-            aria-label="Commander decklist text"
-            className="h-48 max-h-72 resize-y overflow-y-auto font-mono text-xs leading-relaxed [field-sizing:fixed]"
-          />
-
-          <div className="flex flex-wrap gap-2">
-            <Button type="button" onClick={handleAnalyze} size="sm">
-              Analyze Gaps &amp; Legality
-            </Button>
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={() => onDeckDiscoveryShortcut("rrf", false)}
-              className="gap-1.5"
-            >
-              <Sparkles className="size-3.5" />
-              Find Synergy
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => onDeckDiscoveryShortcut("sleeper", false)}
-            >
-              Find Sleepers
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => onDeckDiscoveryShortcut("newest", true)}
-            >
-              Scan New Releases
-            </Button>
-            {rep && rep.commanders.length > 0 && (
+            <div className="flex items-center gap-1.5">
+              <Button type="button" variant="outline" size="sm" onClick={() => fileRef.current?.click()} className="h-7 gap-1 text-xs">
+                <FileUp className="size-3.5" />
+                Load File
+              </Button>
+              <Button type="button" variant="outline" size="sm" onClick={onLoadSample} className="h-7 gap-1 text-xs">
+                <Layers className="size-3.5" />
+                Sample
+              </Button>
               <Button
                 type="button"
-                variant="outline"
-                size="sm"
-                onClick={onDeckEdhrecShortcut}
-                className="gap-1.5"
+                variant="ghost"
+                size="icon"
+                aria-label="Close deck editor"
+                onClick={() => setEditorOpen(false)}
+                className="size-7"
               >
-                <Compass className="size-3.5" />
-                + EDHREC: {rep.commanders.map((c) => c.split(",")[0].split(" // ")[0]).join(" / ")}
+                <X className="size-4" />
               </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {isDirty && (
+              <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300">
+                <AlertTriangle className="size-3.5 shrink-0" />
+                Decklist edited — click Update Deck to refresh.
+              </div>
             )}
-            <Button type="button" variant="outline" size="sm" onClick={handleShare} className="gap-1.5">
-              <Share2 className="size-3.5" />
-              Share Link
-            </Button>
-            {(deckText || committedDeck) && (
+            <Textarea
+              ref={textareaRef}
+              rows={9}
+              value={deckText}
+              onChange={(e) => onDeckTextChange(e.target.value)}
+              aria-label="Commander decklist text"
+              className="h-52 max-h-80 resize-y overflow-y-auto font-mono text-xs leading-relaxed [field-sizing:fixed]"
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" onClick={handleAnalyze} size="sm">
+                Update Deck
+              </Button>
+              <Button type="button" variant="ghost" size="sm" onClick={() => setEditorOpen(false)}>
+                Cancel
+              </Button>
               <Button
                 type="button"
                 variant="ghost"
@@ -268,14 +499,122 @@ export function DeckGapsView({
                 onClick={() => {
                   setExpandedRole(null);
                   setShareFallbackUrl("");
+                  setEditorOpen(false);
                   onClearDeck();
                 }}
-                className="ml-auto gap-1 text-muted-foreground"
+                className="ml-auto gap-1 text-destructive hover:text-destructive"
               >
                 <Trash2 className="size-3.5" />
-                Clear
+                Remove Deck
               </Button>
-            )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* HERO DECK HEADER */}
+      <Card className="overflow-hidden">
+        <CardContent className="space-y-4 p-4 sm:p-5">
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+            {/* Left: Commander Art + Title + Status Badges */}
+            <div className="flex items-start gap-3.5">
+              {deckCards && deckCards.commanders.length > 0 && (
+                <div className="flex shrink-0 -space-x-4">
+                  {deckCards.commanders.map((cmdr, i) => (
+                    <button
+                      key={cmdr.name}
+                      type="button"
+                      onClick={(e) => onInspectCardHits(deckCards.commanders, i, e.currentTarget)}
+                      title={`Inspect ${cmdr.name}`}
+                      className="relative aspect-[488/680] w-16 overflow-hidden rounded-md border border-border/80 bg-muted shadow-md transition-transform hover:z-10 hover:scale-105 sm:w-[74px]"
+                    >
+                      {cmdr.image_url ? (
+                        <img src={smallImageUrl(cmdr.image_url) || cmdr.image_url} alt={cmdr.name} className="h-full w-full object-cover" />
+                      ) : (
+                        <span className="flex h-full items-center justify-center p-1 text-center text-[10px] font-medium">
+                          {cmdr.name}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="min-w-0 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-xl font-bold tracking-tight text-foreground sm:text-2xl">
+                    {rep.commanders.join(" + ") || "Commander Deck"}
+                  </h1>
+                  <ManaSymbols
+                    text={rep.color_identity.split("").map((c) => `{${c}}`).join("")}
+                    className="text-base"
+                  />
+                </div>
+
+                {/* Clear status badges */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {hasLegalityIssues ? (
+                    <Badge variant="destructive" className="gap-1 text-xs font-medium">
+                      <AlertTriangle className="size-3" />
+                      {rep.legality_issues.length + rep.missing_from_oracle.length} Legality Issue(s)
+                    </Badge>
+                  ) : (
+                    <Badge
+                      variant="outline"
+                      className="gap-1 border-emerald-500/40 bg-emerald-500/10 text-xs font-medium text-emerald-700 dark:text-emerald-400"
+                    >
+                      <CheckCircle2 className="size-3" />
+                      Legal {rep.composition.total}-Card Deck
+                    </Badge>
+                  )}
+
+                  <Badge
+                    variant={gcOverCap ? "destructive" : "secondary"}
+                    title={
+                      rep.composition.game_changers.length > 0
+                        ? `Game Changers: ${rep.composition.game_changers.join(", ")}`
+                        : "No Game Changers in deck"
+                    }
+                    className="text-xs font-medium"
+                  >
+                    Game Changers: {rep.composition.game_changers_count} / 3
+                  </Badge>
+
+                  {rep.composition.game_changers.length > 0 && (
+                    <span className="text-xs text-muted-foreground">
+                      ({rep.composition.game_changers.join(", ")})
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Right: 3 Clean Primary Actions */}
+            <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => onDeckDiscoveryShortcut("rrf", false)}
+                className="gap-1.5"
+              >
+                <Sparkles className="size-3.5" />
+                Find Upgrades
+              </Button>
+              <Button type="button" variant="outline" size="sm" onClick={handleShare} className="gap-1.5">
+                <Share2 className="size-3.5" />
+                Share Link
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setEditorOpen((o) => !o)}
+                className="gap-1.5"
+              >
+                <Pencil className="size-3.5" />
+                Edit Deck
+              </Button>
+            </div>
           </div>
 
           {shareFallbackUrl && (
@@ -295,358 +634,199 @@ export function DeckGapsView({
               </Button>
             </div>
           )}
+
+          {/* 4 Scannable Stat Tiles */}
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
+              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Mana Sources</p>
+              <p className="mt-0.5 text-lg font-bold text-foreground">{totalManaSources}</p>
+              <p className="text-xs text-muted-foreground">
+                {rep.composition.lands} lands{rep.composition.mdfc_lands > 0 ? ` + ${rep.composition.mdfc_lands} MDFCs` : ""}
+              </p>
+            </div>
+            <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
+              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Avg Mana Cost</p>
+              <p className="mt-0.5 text-lg font-bold text-foreground">{rep.composition.avg_mv_nonland}</p>
+              <p className="text-xs text-muted-foreground">nonland spells</p>
+            </div>
+            <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
+              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Card Split</p>
+              <p className="mt-0.5 text-lg font-bold text-foreground">
+                {rep.composition.creatures} <span className="text-sm font-normal text-muted-foreground">/</span> {rep.composition.noncreatures}
+              </p>
+              <p className="text-xs text-muted-foreground">creatures / noncreatures</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSubTab("combos")}
+              className="rounded-lg border bg-secondary/35 px-3 py-2.5 text-left transition-colors hover:border-ring"
+            >
+              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Combos</p>
+              <p className="mt-0.5 text-lg font-bold text-foreground">
+                {combosLoading ? "…" : deckCombos ? deckCombos.present_count : "—"}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {combosLoading
+                  ? "checking…"
+                  : deckCombos
+                  ? `${deckCombos.one_card_away_count} one card away`
+                  : "click to inspect"}
+              </p>
+            </button>
+          </div>
         </CardContent>
       </Card>
 
-      {!rep ? (
-        <Card className="border-dashed p-8 text-center">
-          <p className="text-sm font-medium">Analyze legality, mana curve, role targets, and upgrade gaps in ~10ms</p>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Click <strong>Try Sample Deck</strong> to explore a 100-card Esper deck with real gaps and MDFC lands, or paste your own decklist.
-          </p>
-        </Card>
-      ) : (
-        <div className="space-y-4">
-          {/* Summary + Charts */}
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="flex flex-wrap items-center gap-2 text-base">
-                <span>{rep.commanders.join(" // ") || "No commander detected"}</span>
-                <ManaSymbols
-                  text={rep.color_identity.split("").map((c) => `{${c}}`).join("")}
-                  className="text-sm"
-                />
-              </CardTitle>
-              <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1 text-xs text-muted-foreground">
-                <span>Total: <strong className="text-foreground">{rep.composition.total}</strong></span>
-                <span>
-                  Lands: <strong className="text-foreground">{rep.composition.lands}</strong>
-                  {rep.composition.mdfc_lands > 0 && ` (+${rep.composition.mdfc_lands} MDFC)`}
-                </span>
-                <span>Creatures: <strong className="text-foreground">{rep.composition.creatures}</strong></span>
-                <span>Noncreatures: <strong className="text-foreground">{rep.composition.noncreatures}</strong></span>
-                <span>Avg MV: <strong className="text-foreground">{rep.composition.avg_mv_nonland}</strong></span>
-                <span>Eff. 4-drops: <strong className="text-foreground">{rep.composition.effective_four_drops}</strong></span>
-                <span>
-                  Game Changers: <strong className="text-foreground">{rep.composition.game_changers_count}</strong>
-                  {rep.composition.game_changers.length > 0 && ` (${rep.composition.game_changers.join(", ")})`}
-                </span>
-              </div>
-            </CardHeader>
+      {/* Legality Issues Alert (only rendered when there are actual problems) */}
+      {hasLegalityIssues && (
+        <div className="space-y-1 rounded-lg border border-destructive/40 bg-destructive/10 p-3.5 text-sm text-destructive dark:text-rose-300">
+          <p className="font-semibold">Legality Issues</p>
+          {rep.legality_issues.map((iss, i) => (
+            <p key={i} className="text-xs">• {iss}</p>
+          ))}
+          {rep.missing_from_oracle.length > 0 && (
+            <p className="text-xs">• Unrecognized cards: {rep.missing_from_oracle.join(", ")}</p>
+          )}
+        </div>
+      )}
 
-            <CardContent className="space-y-4">
-              <Separator />
-              <div className="grid grid-cols-1 gap-6 md:grid-cols-[1.4fr_1fr]">
-                {/* Mana curve */}
-                <div>
-                  <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Mana Curve (Nonlands)
-                  </p>
-                  <div className="flex h-24 items-end gap-2.5">
-                    {(["0-1", "2", "3", "4", "5", "6+"] as const).map((bucket) => {
-                      const cnt = rep.composition.curve[bucket] || 0;
-                      const maxC = Math.max(1, ...["0-1", "2", "3", "4", "5", "6+"].map((b) => rep.composition.curve[b] || 0));
-                      const px = Math.max(4, Math.round((cnt / maxC) * 64));
+      {/* SUB-TAB NAVIGATION: Overview | Decklist (100) | Combos */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b pb-2.5">
+        <Button
+          type="button"
+          size="sm"
+          variant={subTab === "overview" ? "default" : "ghost"}
+          onClick={() => setSubTab("overview")}
+          className="h-8 gap-1.5 text-xs"
+        >
+          Overview
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant={subTab === "cards" ? "default" : "ghost"}
+          onClick={() => setSubTab("cards")}
+          className="h-8 gap-1.5 text-xs"
+        >
+          Decklist
+          <Badge variant={subTab === "cards" ? "secondary" : "outline"} className="h-4 px-1.5 text-[10px]">
+            {rep.composition.total}
+          </Badge>
+        </Button>
+        {hasCombosManifest && (
+          <Button
+            type="button"
+            size="sm"
+            variant={subTab === "combos" ? "default" : "ghost"}
+            onClick={() => setSubTab("combos")}
+            className="h-8 gap-1.5 text-xs"
+          >
+            <Zap className="size-3.5" />
+            Combos
+            {deckCombos && (
+              <Badge
+                variant={deckCombos.two_card_present_count > 0 ? "destructive" : "secondary"}
+                className="h-4 px-1.5 text-[10px]"
+              >
+                {deckCombos.present_count}
+              </Badge>
+            )}
+          </Button>
+        )}
+      </div>
+
+      {/* SUB-TAB 1: OVERVIEW */}
+      {subTab === "overview" && (
+        <div className="space-y-4">
+          {/* Mana Curve + Color Breakdown */}
+          <Card>
+            <CardContent className="grid grid-cols-1 gap-6 p-5 md:grid-cols-[1.4fr_1fr]">
+              <div>
+                <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  Mana Curve (Nonland Cards)
+                </p>
+                <div className="flex h-28 items-end gap-3">
+                  {(["0-1", "2", "3", "4", "5", "6+"] as const).map((bucket) => {
+                    const cnt = rep.composition.curve[bucket] || 0;
+                    const maxC = Math.max(
+                      1,
+                      ...["0-1", "2", "3", "4", "5", "6+"].map((b) => rep.composition.curve[b] || 0)
+                    );
+                    const px = Math.max(6, Math.round((cnt / maxC) * 76));
+                    return (
+                      <div key={bucket} className="flex flex-1 flex-col items-center gap-1.5">
+                        <span className="text-xs font-semibold text-foreground">{cnt}</span>
+                        <div className="w-full max-w-11 rounded-t-md bg-primary/85" style={{ height: `${px}px` }} />
+                        <span className="text-xs text-muted-foreground">{bucket}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  Color Balance (Nonland Cards)
+                </p>
+                <div className="space-y-2.5">
+                  {(["W", "U", "B", "R", "G"] as const)
+                    .filter((c) => (rep.composition.color_counts[c] || 0) > 0 || rep.color_identity.includes(c))
+                    .map((c) => {
+                      const cnt = rep.composition.color_counts[c] || 0;
+                      const maxCol = Math.max(
+                        1,
+                        ...["W", "U", "B", "R", "G"].map((k) => rep.composition.color_counts[k] || 0)
+                      );
+                      const pct = Math.round((cnt / maxCol) * 100);
                       return (
-                        <div key={bucket} className="flex flex-1 flex-col items-center gap-1 text-xs text-muted-foreground">
-                          <span className="text-[11px] font-medium text-foreground">{cnt}</span>
-                          <div className="w-full max-w-10 rounded-t bg-primary/85" style={{ height: `${px}px` }} />
-                          <span className="text-[11px]">{bucket}</span>
+                        <div key={c} className="grid grid-cols-[72px_1fr_32px] items-center gap-2 text-xs">
+                          <span className="flex items-center gap-1.5 font-medium text-foreground">
+                            <ManaSymbols text={`{${c}}`} />
+                            <span>{COLOR_NAMES[c]}</span>
+                          </span>
+                          <div className="h-2.5 overflow-hidden rounded-full bg-muted">
+                            <div className={cn("h-full rounded-full", COLOR_BAR_CLS[c])} style={{ width: `${pct}%` }} />
+                          </div>
+                          <span className="text-right font-mono text-muted-foreground">{cnt}</span>
                         </div>
                       );
                     })}
-                  </div>
-                </div>
-
-                {/* Nonland cards by color */}
-                <div>
-                  <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Nonland cards by color
-                  </p>
-                  <div className="space-y-2">
-                    {(["W", "U", "B", "R", "G"] as const)
-                      .filter((c) => (rep.composition.color_counts[c] || 0) > 0 || rep.color_identity.includes(c))
-                      .map((c) => {
-                        const cnt = rep.composition.color_counts[c] || 0;
-                        const maxCol = Math.max(1, ...["W", "U", "B", "R", "G"].map((k) => rep.composition.color_counts[k] || 0));
-                        const pct = Math.round((cnt / maxCol) * 100);
-                        return (
-                          <div key={c} className="grid grid-cols-[22px_1fr_28px] items-center gap-2 text-xs">
-                            <ManaSymbols text={`{${c}}`} />
-                            <div className="h-2.5 overflow-hidden rounded-full bg-muted">
-                              <div className={cn("h-full rounded-full", COLOR_BAR_CLS[c])} style={{ width: `${pct}%` }} />
-                            </div>
-                            <span className="text-right font-mono text-muted-foreground">{cnt}</span>
-                          </div>
-                        );
-                      })}
-                  </div>
                 </div>
               </div>
-
-              {rep.legality_issues.length > 0 || rep.missing_from_oracle.length > 0 ? (
-                <div className="space-y-1 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive dark:text-rose-300">
-                  {rep.legality_issues.map((iss, i) => (
-                    <p key={i} className="m-0">• {iss}</p>
-                  ))}
-                  {rep.missing_from_oracle.length > 0 && (
-                    <p className="m-0">• Unrecognized cards: {rep.missing_from_oracle.join(", ")}</p>
-                  )}
-                </div>
-              ) : (
-                <div className="flex items-center gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-400">
-                  <CheckCircle2 className="size-4 shrink-0" />
-                  Legality checks passed (100 cards, valid commander pairing, singleton, color identity).
-                </div>
-              )}
             </CardContent>
           </Card>
 
-          {/* Detected Gaps */}
-          <Card>
-            <CardHeader className="pb-2">
-              <CardTitle className="text-base">Detected Gaps ({rep.gaps.length})</CardTitle>
-            </CardHeader>
-            <CardContent className="divide-y divide-border">
-              {rep.gaps.length === 0 ? (
-                <p className="py-2 text-xs text-muted-foreground">No major baseline gaps detected.</p>
-              ) : (
-                rep.gaps.map((g) => {
-                  const sev = g.severity.toLowerCase();
-                  const badgeCls =
-                    sev === "high"
-                      ? "border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-400"
-                      : sev === "medium"
-                      ? "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-400"
-                      : "border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-400";
-                  return (
-                    <div key={g.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5 first:pt-1 last:pb-1">
-                      <div className="min-w-0 flex-1 text-sm">
-                        <Badge variant="outline" className={cn("mr-2 px-1.5 py-0 text-[10px] uppercase", badgeCls)}>
-                          {g.severity}
-                        </Badge>
-                        <strong className="font-mono text-xs">{g.id}:</strong>{" "}
-                        <span className="text-muted-foreground">{g.summary}</span>
-                      </div>
-                      {g.query && (
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => onApplyGapQuery(g.query!)}
-                          className="h-7 shrink-0 text-xs"
-                        >
-                          Search Upgrades
-                        </Button>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </CardContent>
-          </Card>
-
-          {/* Local Commander Spellbook Combos */}
-          {hasCombosManifest && (
-            <Card id="deck-combos-card">
-              <CardHeader className="flex flex-col gap-2 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <CardTitle className="flex items-center gap-2 text-base">
-                    <Zap className="size-4 text-amber-500" />
-                    Commander Spellbook Combos (Local)
-                  </CardTitle>
-                  <CardDescription className="mt-0.5 text-xs">
-                    {deckCombos
-                      ? `Scanned ${deckCombos.n_variants_indexed.toLocaleString()} Commander-legal variants locally (snapshot ${deckCombos.snapshot_date || "cached"}).`
-                      : "Scanning local Commander Spellbook index…"}
-                  </CardDescription>
-                </div>
-                {deckCombos && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={comboTab === "present" ? "secondary" : "outline"}
-                      onClick={() => setComboTab("present")}
-                      className="h-7 gap-1.5 text-xs"
-                    >
-                      Present
-                      <Badge
-                        variant={deckCombos.two_card_present_count > 0 ? "destructive" : "secondary"}
-                        className="h-4 px-1.5 text-[10px]"
-                      >
-                        {deckCombos.present_count}
-                      </Badge>
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={comboTab === "conditional" ? "secondary" : "outline"}
-                      onClick={() => setComboTab("conditional")}
-                      className="h-7 gap-1.5 text-xs"
-                    >
-                      Conditional
-                      <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
-                        {deckCombos.conditional_count}
-                      </Badge>
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={comboTab === "one_card_away" ? "secondary" : "outline"}
-                      onClick={() => setComboTab("one_card_away")}
-                      className="h-7 gap-1.5 text-xs"
-                    >
-                      1-Card Away
-                      <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
-                        {deckCombos.one_card_away_count}
-                      </Badge>
-                    </Button>
-                  </div>
-                )}
-              </CardHeader>
-
-              <CardContent className="space-y-3">
-                {combosLoading ? (
-                  <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
-                    <Loader2 className="size-3.5 animate-spin" />
-                    Loading local Commander Spellbook combo pack…
-                  </div>
-                ) : combosError ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive dark:text-rose-300">
-                    <span>{combosError}</span>
-                    <Button type="button" variant="outline" size="sm" onClick={onRetryCombos} className="h-7 text-xs">
-                      Retry
-                    </Button>
-                  </div>
-                ) : deckCombos ? (
-                  (() => {
-                    const activeList: ComboHit[] =
-                      comboTab === "present"
-                        ? deckCombos.present
-                        : comboTab === "conditional"
-                        ? deckCombos.conditional
-                        : deckCombos.one_card_away;
-                    return (
-                      <>
-                        {deckCombos.two_card_present_count > 0 && (
-                          <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300">
-                            <AlertTriangle className="size-3.5 shrink-0" />
-                            <span>
-                              Detected {deckCombos.two_card_present_count} 2-card Spellbook combo
-                              {deckCombos.two_card_present_count === 1 ? "" : "s"} in this decklist (and{" "}
-                              {deckCombos.two_card_completer_count} card
-                              {deckCombos.two_card_completer_count === 1 ? "" : "s"} one card away — some require notable prerequisites; click Steps to verify).
-                            </span>
-                          </div>
-                        )}
-                        {activeList.length === 0 ? (
-                          <p className="py-1 text-xs text-muted-foreground">
-                            {comboTab === "present"
-                              ? "No exact Commander Spellbook combos detected in this decklist."
-                              : comboTab === "conditional"
-                              ? "No template-conditional combos matched."
-                              : "No in-color-identity 1-card-away combos matched."}
-                          </p>
-                        ) : (
-                          <div className="divide-y divide-border">
-                            {activeList.map((c) => (
-                              <div
-                                key={`${c.state}-${c.id}-${c.cards.join("|")}`}
-                                className="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-0.5 last:pb-0.5"
-                              >
-                                <div className="min-w-0 flex-1 space-y-1">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    {c.cards.map((nm, ci) => {
-                                      const isMissing = Boolean(c.missing_card && c.missing_card === nm);
-                                      return (
-                                        <Button
-                                          key={`${nm}-${ci}`}
-                                          type="button"
-                                          variant={isMissing ? "secondary" : "outline"}
-                                          size="sm"
-                                          onClick={(e) => onInspectRoleCards(c.cards, ci, e.currentTarget)}
-                                          className={cn(
-                                            "h-6 px-2 text-xs font-medium",
-                                            isMissing &&
-                                              "border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300"
-                                          )}
-                                          title={isMissing ? "Missing piece (1 card away)" : "Click to inspect card"}
-                                        >
-                                          {isMissing ? `+ ${nm}` : nm}
-                                        </Button>
-                                      );
-                                    })}
-                                    {c.n_cards === 2 && !c.has_template && (
-                                      <Badge
-                                        variant="outline"
-                                        className="border-amber-500/40 bg-amber-500/10 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
-                                      >
-                                        2-card
-                                      </Badge>
-                                    )}
-                                    {c.bracket_tag && (
-                                      <Badge
-                                        variant="secondary"
-                                        title={SPELLBOOK_TAG_LABELS[c.bracket_tag] || `Commander Spellbook tag ${c.bracket_tag}`}
-                                        className="px-1.5 py-0 font-mono text-[10px]"
-                                      >
-                                        Tag {c.bracket_tag}
-                                      </Badge>
-                                    )}
-                                    {c.has_notable_prereq && (
-                                      <Badge variant="outline" className="px-1.5 py-0 text-[10px] text-muted-foreground">
-                                        Prereq
-                                      </Badge>
-                                    )}
-                                  </div>
-                                  <p className="m-0 text-xs text-muted-foreground">{c.result}</p>
-                                </div>
-                                {c.url && (
-                                  <Button type="button" variant="ghost" size="sm" asChild className="h-7 shrink-0 gap-1 px-2 text-xs">
-                                    <a href={c.url} target="_blank" rel="noopener noreferrer">
-                                      Steps
-                                      <ExternalLink className="size-3" />
-                                    </a>
-                                  </Button>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                        <p className="m-0 pt-1 text-[11px] text-muted-foreground">
-                          Combo index powered by{" "}
-                          <a
-                            href="https://commanderspellbook.com/"
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="underline hover:text-foreground"
-                          >
-                            Commander Spellbook
-                          </a>
-                          . Click <strong>Steps</strong> to verify exact prerequisites and lines on Commander Spellbook.
-                        </p>
-                      </>
-                    );
-                  })()
-                ) : null}
-              </CardContent>
-            </Card>
-          )}
-
-          {/* Role Coverage */}
+          {/* Deck Health: Core Commander Pillars */}
           <Card>
             <CardHeader className="pb-3">
-              <CardTitle className="text-base">Role Coverage</CardTitle>
-              <CardDescription className="text-xs">
-                Click any role to inspect its cards in this deck.
-              </CardDescription>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <CardTitle className="text-base">Deck Fundamentals</CardTitle>
+                  <CardDescription className="text-xs">
+                    Click any category to see which cards in your deck fill that role.
+                  </CardDescription>
+                </div>
+                {extraNonZeroRoles.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setShowExtraRoles((s) => !s)}
+                    className="h-7 gap-1 text-xs text-muted-foreground"
+                  >
+                    {showExtraRoles ? "Hide extra traits" : `More traits (${extraNonZeroRoles.length})`}
+                    {showExtraRoles ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                  </Button>
+                )}
+              </div>
             </CardHeader>
+
             <CardContent className="space-y-3">
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                 {ROLE_TARGETS.filter((t) => !t.blueOnly || rep.color_identity.includes("U")).map((t) => {
                   const cnt = rep.role_counts[t.key] || 0;
                   const pct = Math.min(100, Math.round((cnt / t.target) * 100));
+                  const ok = cnt >= t.target;
                   const active = expandedRole === t.key;
                   return (
                     <button
@@ -654,57 +834,64 @@ export function DeckGapsView({
                       type="button"
                       onClick={() => setExpandedRole(active ? null : t.key)}
                       className={cn(
-                        "role-target-card flex flex-col gap-2 rounded-lg border bg-secondary/40 p-2.5 text-left transition-colors hover:border-ring",
+                        "role-target-card flex flex-col gap-2 rounded-lg border bg-secondary/35 p-3 text-left transition-colors hover:border-ring",
                         active && "border-ring ring-1 ring-ring"
                       )}
                     >
-                      <div className="flex items-center justify-between text-xs font-medium">
+                      <div className="flex items-center justify-between text-sm font-medium">
                         <span>{t.label}</span>
-                        <span className={cn("font-mono", cnt >= t.target ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400")}>
-                          {cnt} / {t.target}
+                        <span className={cn("text-xs font-semibold", ok ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400")}>
+                          {cnt} <span className="font-normal text-muted-foreground">/ {t.target}+</span>
                         </span>
                       </div>
                       <Progress
                         value={pct}
-                        className={cn("h-1.5", cnt >= t.target ? "[&>div]:bg-emerald-500" : "[&>div]:bg-amber-500")}
+                        className={cn("h-1.5", ok ? "[&>div]:bg-emerald-500" : "[&>div]:bg-amber-500")}
                       />
                     </button>
                   );
                 })}
               </div>
 
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
-                {Object.entries(rep.role_counts)
-                  .filter(([k]) => !ROLE_TARGETS.some((t) => t.key === k && (!t.blueOnly || rep.color_identity.includes("U"))))
-                  .map(([k, cnt]) => {
+              {showExtraRoles && extraNonZeroRoles.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {extraNonZeroRoles.map(([k, cnt]) => {
                     const active = expandedRole === k;
                     return (
-                      <button
+                      <Button
                         key={k}
                         type="button"
+                        variant={active ? "secondary" : "outline"}
+                        size="sm"
                         onClick={() => setExpandedRole(active ? null : k)}
-                        className={cn(
-                          "flex items-center justify-between rounded-md border bg-background px-2.5 py-1.5 text-left text-xs transition-colors hover:border-ring",
-                          active && "border-ring ring-1 ring-ring"
-                        )}
+                        className="h-7 gap-1.5 text-xs"
                       >
-                        <span className="truncate text-muted-foreground">{ROLE_LABELS[k] || k}</span>
-                        <strong className="ml-1.5 font-mono text-foreground">{cnt}</strong>
-                      </button>
+                        <span>{ROLE_LABELS[k] || k}</span>
+                        <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px]">
+                          {cnt}
+                        </Badge>
+                      </Button>
                     );
                   })}
-              </div>
+                </div>
+              )}
 
               {expandedRole && (
-                <div className="rounded-lg border bg-muted/30 p-3">
+                <div className="rounded-lg border bg-muted/35 p-3.5">
                   <div className="mb-2 flex items-center justify-between text-xs">
-                    <strong>
+                    <strong className="text-sm">
                       {ROLE_LABELS[expandedRole] || expandedRole} ({(rep.roles[expandedRole] || []).length})
                     </strong>
-                    <span className="text-muted-foreground">Click any card to inspect</span>
+                    <button
+                      type="button"
+                      onClick={() => setExpandedRole(null)}
+                      className="text-muted-foreground hover:text-foreground"
+                    >
+                      Close
+                    </button>
                   </div>
                   {(rep.roles[expandedRole] || []).length === 0 ? (
-                    <p className="text-xs text-muted-foreground">No cards in this deck match this role.</p>
+                    <p className="text-xs text-muted-foreground">No cards in this deck match this category.</p>
                   ) : (
                     <div className="flex flex-wrap gap-1.5">
                       {(rep.roles[expandedRole] || []).map((nm, i) => (
@@ -725,7 +912,472 @@ export function DeckGapsView({
               )}
             </CardContent>
           </Card>
+
+          {/* Suggestions & Upgrade Paths */}
+          <Card>
+            <CardHeader className="pb-3">
+              <CardTitle className="text-base">
+                {rep.gaps.length > 0 ? `Suggested Improvements (${rep.gaps.length})` : "Upgrade Ideas"}
+              </CardTitle>
+              <CardDescription className="text-xs">
+                {rep.gaps.length > 0
+                  ? "Areas where your deck falls below typical Commander baselines."
+                  : "Your core Commander ratios look solid — explore upgrades tailored to this deck."}
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              {rep.gaps.length > 0 && (
+                <div className="divide-y divide-border rounded-lg border">
+                  {rep.gaps.map((g) => {
+                    const sev = g.severity.toLowerCase();
+                    const badgeCls =
+                      sev === "high"
+                        ? "border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-400"
+                        : sev === "medium"
+                        ? "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-400"
+                        : "border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-400";
+                    return (
+                      <div key={g.id} className="flex flex-wrap items-center justify-between gap-3 p-3">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <Badge variant="outline" className={cn("px-1.5 py-0 text-[10px] uppercase", badgeCls)}>
+                              {g.severity}
+                            </Badge>
+                            <span className="text-sm font-semibold text-foreground">
+                              {GAP_TITLES[g.id] || g.id.replace(/_/g, " ")}
+                            </span>
+                          </div>
+                          <p className="text-xs text-muted-foreground">{g.summary}</p>
+                        </div>
+                        {g.query && (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => onApplyGapQuery(g.query!)}
+                            className="h-8 shrink-0 text-xs"
+                          >
+                            Find Upgrades
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Quick 3-button upgrade launcher */}
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => onDeckDiscoveryShortcut("rrf", false)}
+                  className="gap-1.5"
+                >
+                  <Sparkles className="size-3.5" />
+                  Top Deck Synergy
+                </Button>
+                {rep.commanders.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={onDeckEdhrecShortcut}
+                    className="gap-1.5"
+                  >
+                    <Compass className="size-3.5" />
+                    EDHREC Picks ({commanderShortNames})
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onDeckDiscoveryShortcut("sleeper", false)}
+                  className="gap-1.5"
+                >
+                  <Gem className="size-3.5" />
+                  Hidden Gems
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onDeckDiscoveryShortcut("newest", true)}
+                >
+                  New Releases
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
         </div>
+      )}
+
+      {/* SUB-TAB 2: FULL VISUAL / GROUPED DECKLIST */}
+      {subTab === "cards" && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="relative min-w-[220px] flex-1 max-w-sm">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                type="search"
+                value={cardFilter}
+                onChange={(e) => setCardFilter(e.target.value)}
+                placeholder="Filter cards in your deck…"
+                aria-label="Filter cards in your deck"
+                className="h-8 pl-8 text-xs [&::-webkit-search-cancel-button]:hidden"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center rounded-md border bg-secondary/40 p-0.5 text-xs">
+                {(
+                  [
+                    { id: "type", label: "By Type" },
+                    { id: "mv", label: "By Cost" },
+                    { id: "role", label: "By Role" },
+                  ] as const
+                ).map((g) => (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => setGroupBy(g.id)}
+                    className={cn(
+                      "rounded px-2.5 py-1 font-medium transition-colors",
+                      groupBy === g.id
+                        ? "bg-background text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    {g.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center rounded-md border bg-secondary/40 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setDeckCardView("list")}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium transition-colors",
+                    deckCardView === "list"
+                      ? "bg-background text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  <List className="size-3.5" />
+                  List
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDeckCardView("visual")}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium transition-colors",
+                    deckCardView === "visual"
+                      ? "bg-background text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  <LayoutGrid className="size-3.5" />
+                  Visual
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {!deckCards ? (
+            <Card className="p-8 text-center text-sm text-muted-foreground">
+              Loading deck cards…
+            </Card>
+          ) : groupedDeckSections.sections.length === 0 ? (
+            <Card className="border-dashed p-8 text-center text-sm text-muted-foreground">
+              No cards in this deck matched &ldquo;{cardFilter}&rdquo;.
+            </Card>
+          ) : deckCardView === "list" ? (
+            <div className="columns-1 gap-4 space-y-4 md:columns-2">
+              {groupedDeckSections.sections.map((sec) => (
+                <Card key={sec.title} className="break-inside-avoid">
+                  <CardHeader className="flex flex-row items-center justify-between space-y-0 px-4 py-2.5">
+                    <CardTitle className="text-sm font-semibold">{sec.title}</CardTitle>
+                    <Badge variant="secondary" className="font-mono text-[11px]">
+                      {sec.count}
+                    </Badge>
+                  </CardHeader>
+                  <CardContent className="divide-y divide-border/60 px-2 pb-2 pt-0">
+                    {sec.entries.map((entry) => {
+                      const flatIdx = groupedDeckSections.flatCards.findIndex((c) => c.name === entry.card.name);
+                      const mdfc = isMdfcLand(entry.card);
+                      return (
+                        <button
+                          key={entry.card.name}
+                          type="button"
+                          onClick={(e) => onInspectCardHits(groupedDeckSections.flatCards, Math.max(0, flatIdx), e.currentTarget)}
+                          className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors hover:bg-muted/70"
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {entry.qty > 1 && (
+                              <span className="font-mono font-semibold text-muted-foreground">{entry.qty}×</span>
+                            )}
+                            <span className="truncate font-medium text-foreground">{entry.card.name}</span>
+                            {entry.card.game_changer && (
+                              <Badge variant="destructive" className="h-4 px-1 text-[9px]">
+                                Game Changer
+                              </Badge>
+                            )}
+                            {mdfc && (
+                              <Badge variant="outline" className="h-4 px-1 text-[9px] text-muted-foreground">
+                                MDFC Land
+                              </Badge>
+                            )}
+                          </div>
+                          <ManaSymbols text={entry.card.mana_cost} className="shrink-0 text-xs" />
+                        </button>
+                      );
+                    })}
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {groupedDeckSections.sections.map((sec) => (
+                <div key={sec.title} className="space-y-2.5">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-sm font-semibold text-foreground">{sec.title}</h3>
+                    <Badge variant="secondary" className="font-mono text-[11px]">
+                      {sec.count}
+                    </Badge>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
+                    {sec.entries.map((entry) => {
+                      const flatIdx = groupedDeckSections.flatCards.findIndex((c) => c.name === entry.card.name);
+                      return (
+                        <button
+                          key={entry.card.name}
+                          type="button"
+                          onClick={(e) => onInspectCardHits(groupedDeckSections.flatCards, Math.max(0, flatIdx), e.currentTarget)}
+                          className="group relative flex flex-col overflow-hidden rounded-lg border border-border/70 bg-card text-left transition-transform hover:-translate-y-0.5 hover:border-ring"
+                        >
+                          <div className="relative aspect-[488/680] w-full bg-muted">
+                            {entry.card.image_url ? (
+                              <img
+                                src={entry.card.image_url}
+                                alt={entry.card.name}
+                                loading="lazy"
+                                decoding="async"
+                                className="h-full w-full object-cover"
+                              />
+                            ) : (
+                              <span className="flex h-full items-center justify-center p-2 text-center text-xs font-medium text-muted-foreground">
+                                {entry.card.name}
+                              </span>
+                            )}
+                            {entry.qty > 1 && (
+                              <Badge className="absolute right-1.5 top-1.5 font-mono text-[10px]">
+                                {entry.qty}×
+                              </Badge>
+                            )}
+                            {entry.card.game_changer && (
+                              <Badge variant="destructive" className="absolute left-1.5 top-1.5 px-1.5 py-0 text-[9px]">
+                                GC
+                              </Badge>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SUB-TAB 3: COMMANDER SPELLBOOK COMBOS */}
+      {subTab === "combos" && hasCombosManifest && (
+        <Card id="deck-combos-card">
+          <CardHeader className="flex flex-col gap-2 space-y-0 pb-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <Zap className="size-4 text-amber-500" />
+                Commander Spellbook Combos
+              </CardTitle>
+              <CardDescription className="mt-0.5 text-xs">
+                {deckCombos
+                  ? `Checked ${deckCombos.n_variants_indexed.toLocaleString()} known Commander combos locally.`
+                  : "Checking local Commander Spellbook database…"}
+              </CardDescription>
+            </div>
+            {deckCombos && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={comboTab === "present" ? "secondary" : "outline"}
+                  onClick={() => setComboTab("present")}
+                  className="h-7 gap-1.5 text-xs"
+                >
+                  In Deck
+                  <Badge
+                    variant={deckCombos.two_card_present_count > 0 ? "destructive" : "secondary"}
+                    className="h-4 px-1.5 text-[10px]"
+                  >
+                    {deckCombos.present_count}
+                  </Badge>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={comboTab === "one_card_away" ? "secondary" : "outline"}
+                  onClick={() => setComboTab("one_card_away")}
+                  className="h-7 gap-1.5 text-xs"
+                >
+                  1 Card Away
+                  <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
+                    {deckCombos.one_card_away_count}
+                  </Badge>
+                </Button>
+                {deckCombos.conditional_count > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={comboTab === "conditional" ? "secondary" : "outline"}
+                    onClick={() => setComboTab("conditional")}
+                    className="h-7 gap-1.5 text-xs"
+                  >
+                    Conditional
+                    <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
+                      {deckCombos.conditional_count}
+                    </Badge>
+                  </Button>
+                )}
+              </div>
+            )}
+          </CardHeader>
+
+          <CardContent className="space-y-3">
+            {combosLoading ? (
+              <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+                <Loader2 className="size-3.5 animate-spin" />
+                Loading Commander Spellbook combos…
+              </div>
+            ) : combosError ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive dark:text-rose-300">
+                <span>{combosError}</span>
+                <Button type="button" variant="outline" size="sm" onClick={onRetryCombos} className="h-7 text-xs">
+                  Retry
+                </Button>
+              </div>
+            ) : deckCombos ? (
+              (() => {
+                const activeList: ComboHit[] =
+                  comboTab === "present"
+                    ? deckCombos.present
+                    : comboTab === "conditional"
+                    ? deckCombos.conditional
+                    : deckCombos.one_card_away;
+                return (
+                  <>
+                    {deckCombos.two_card_present_count > 0 && comboTab === "present" && (
+                      <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-300">
+                        <AlertTriangle className="size-3.5 shrink-0" />
+                        <span>
+                          Found {deckCombos.two_card_present_count} two-card combo
+                          {deckCombos.two_card_present_count === 1 ? "" : "s"} in your deck. Click{" "}
+                          <strong>View Steps</strong> to check exact rules and prerequisites.
+                        </span>
+                      </div>
+                    )}
+                    {activeList.length === 0 ? (
+                      <p className="py-2 text-xs text-muted-foreground">
+                        {comboTab === "present"
+                          ? "No known Commander Spellbook combos detected in this decklist."
+                          : comboTab === "conditional"
+                          ? "No conditional combos matched."
+                          : "No 1-card-away combos matched in your color identity."}
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-border">
+                        {activeList.map((c) => (
+                          <div
+                            key={`${c.state}-${c.id}-${c.cards.join("|")}`}
+                            className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0.5 last:pb-0.5"
+                          >
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {c.cards.map((nm, ci) => {
+                                  const isMissing = Boolean(c.missing_card && c.missing_card === nm);
+                                  return (
+                                    <Button
+                                      key={`${nm}-${ci}`}
+                                      type="button"
+                                      variant={isMissing ? "secondary" : "outline"}
+                                      size="sm"
+                                      onClick={(e) => onInspectRoleCards(c.cards, ci, e.currentTarget)}
+                                      className={cn(
+                                        "h-7 px-2.5 text-xs font-medium",
+                                        isMissing &&
+                                          "border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                                      )}
+                                      title={isMissing ? "Missing card needed to complete this combo" : "Click to inspect card"}
+                                    >
+                                      {isMissing ? `+ ${nm}` : nm}
+                                    </Button>
+                                  );
+                                })}
+                                {c.n_cards === 2 && !c.has_template && (
+                                  <Badge
+                                    variant="outline"
+                                    className="border-amber-500/40 bg-amber-500/10 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
+                                  >
+                                    2-Card Combo
+                                  </Badge>
+                                )}
+                                {c.bracket_tag && (
+                                  <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                                    {SPELLBOOK_TAG_LABELS[c.bracket_tag] || `Tag ${c.bracket_tag}`}
+                                  </Badge>
+                                )}
+                                {c.has_notable_prereq && (
+                                  <Badge variant="outline" className="px-1.5 py-0 text-[10px] text-muted-foreground">
+                                    Needs setup
+                                  </Badge>
+                                )}
+                              </div>
+                              <p className="m-0 text-xs text-muted-foreground">{c.result}</p>
+                            </div>
+                            {c.url && (
+                              <Button type="button" variant="outline" size="sm" asChild className="h-7 shrink-0 gap-1 px-2.5 text-xs">
+                                <a href={c.url} target="_blank" rel="noopener noreferrer">
+                                  View Steps
+                                  <ExternalLink className="size-3" />
+                                </a>
+                              </Button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <p className="m-0 pt-1 text-[11px] text-muted-foreground">
+                      Data from{" "}
+                      <a
+                        href="https://commanderspellbook.com/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline hover:text-foreground"
+                      >
+                        Commander Spellbook
+                      </a>
+                      .
+                    </p>
+                  </>
+                );
+              })()
+            ) : null}
+          </CardContent>
+        </Card>
       )}
     </div>
   );

@@ -1,5 +1,5 @@
 import { memo, useState } from "react";
-import { RotateCw, Sparkles } from "lucide-react";
+import { Bookmark, Clock, RotateCw, Sparkles, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -24,28 +24,34 @@ export function DecisionButtons({
   responsiveCompact = false,
   onDecide,
 }: DecisionButtonsProps & { responsiveCompact?: boolean }) {
-  const buttons: { id: TriageDecision; shortLabel: string; fullLabel: string; title: string; activeCls: string }[] = [
+  const buttons: {
+    id: TriageDecision;
+    fullLabel: string;
+    title: string;
+    icon: typeof Bookmark;
+    activeCls: string;
+  }[] = [
     {
       id: "keep",
-      shortLabel: "K",
-      fullLabel: "Keep",
-      title: "Keep",
+      fullLabel: "Save",
+      title: "Save to shortlist (K)",
+      icon: Bookmark,
       activeCls:
         "border-emerald-500/70 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 hover:text-emerald-800 dark:text-emerald-400 dark:hover:text-emerald-300",
     },
     {
       id: "spare",
-      shortLabel: "S",
-      fullLabel: "Spare",
-      title: "Spare / Maybe",
+      fullLabel: "Maybe",
+      title: "Mark as maybe (S)",
+      icon: Clock,
       activeCls:
         "border-amber-500/70 bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-300",
     },
     {
       id: "reject",
-      shortLabel: "R",
-      fullLabel: "Reject",
-      title: "Reject",
+      fullLabel: "Hide",
+      title: "Mark as not interested (R)",
+      icon: X,
       activeCls:
         "border-rose-500/70 bg-rose-500/15 text-rose-700 hover:bg-rose-500/25 hover:text-rose-800 dark:text-rose-400 dark:hover:text-rose-300",
     },
@@ -55,6 +61,7 @@ export function DecisionButtons({
     <>
       {buttons.map((b) => {
         const isOn = currentDecision === b.id;
+        const Icon = b.icon;
         return (
           <Button
             key={b.id}
@@ -62,7 +69,7 @@ export function DecisionButtons({
             variant="outline"
             size="sm"
             title={b.title}
-            aria-label={`${b.title} ${card.name}`}
+            aria-label={`${b.fullLabel} ${card.name}`}
             aria-pressed={isOn}
             data-dec={b.id}
             onClick={(e) => {
@@ -70,19 +77,14 @@ export function DecisionButtons({
               onDecide(card, b.id);
             }}
             className={cn(
-              "h-7 min-w-0 px-1.5 text-xs font-medium",
+              "h-7 gap-1 text-xs font-medium",
+              compact ? "w-7 shrink-0 px-0" : "min-w-0 px-2",
               isOn ? b.activeCls : "text-muted-foreground hover:text-foreground"
             )}
           >
-            {compact ? (
-              b.shortLabel
-            ) : responsiveCompact ? (
-              <>
-                <span className="hidden xl:inline">{b.fullLabel}</span>
-                <span className="xl:hidden">{b.shortLabel}</span>
-              </>
-            ) : (
-              b.fullLabel
+            <Icon className="size-3 shrink-0" />
+            {!compact && (
+              <span className={cn(responsiveCompact && "hidden xl:inline")}>{b.fullLabel}</span>
             )}
           </Button>
         );
@@ -112,14 +114,16 @@ function GridCardTile({
   const imgSrc = back && card.back_image_url ? card.back_image_url : card.image_url || "";
   const subBits = [card.type_line.split(" — ")[0]];
   if (card.stats) subBits.push(card.stats);
-  if (card.edhrec_rank) subBits.push(`#${card.edhrec_rank.toLocaleString()}`);
   const matchLabel = formatChannelSummary(card.channel_groups);
   const edhBadge = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
 
   return (
     <Card
       data-card-key={cardKey(card.name)}
-      className="group flex flex-col gap-0 overflow-hidden border-border/80 bg-card p-0 transition-all duration-150 hover:-translate-y-0.5 hover:border-ring/60 hover:shadow-lg motion-reduce:hover:translate-y-0"
+      className={cn(
+        "group flex flex-col gap-0 overflow-hidden border-border/80 bg-card p-0 transition-all duration-150 hover:-translate-y-0.5 hover:border-ring/60 hover:shadow-lg motion-reduce:hover:translate-y-0",
+        decision === "reject" && "opacity-55"
+      )}
     >
       <button
         type="button"
@@ -184,20 +188,29 @@ function GridCardTile({
           )}
           {card.sim != null && (
             <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
-              Sim {Math.round(card.sim * 100)}%
+              {Math.round(card.sim * 100)}% match
             </Badge>
           )}
           {edhBadge && (
             <Badge
               variant="outline"
+              title={
+                card.edhrec_num_decks
+                  ? `Seen in ${card.edhrec_num_decks.toLocaleString()} EDHREC decks`
+                  : "EDHREC synergy"
+              }
               className="border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
             >
               {edhBadge}
             </Badge>
           )}
           {card.game_changer && (
-            <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
-              GC
+            <Badge
+              variant="destructive"
+              title="Official Commander Game Changer (Bracket 3 allows up to 3)"
+              className="px-1.5 py-0 text-[10px]"
+            >
+              Game Changer
             </Badge>
           )}
           {card.is_new_release && (
@@ -205,43 +218,46 @@ function GridCardTile({
               variant="outline"
               className="border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-400"
             >
-              NEW {card.released_at.slice(0, 4)}
+              New {card.released_at.slice(0, 4)}
             </Badge>
           )}
           {card.is_sleeper && (
             <Badge
               variant="outline"
+              title="Underplayed hidden gem on EDHREC"
               className="border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-400"
             >
-              SLEEPER
+              Hidden Gem
             </Badge>
           )}
           {card.two_card_combo_with && card.two_card_combo_with.length > 0 && (
             <Badge
               variant="outline"
-              title={`Completes a known 2-card Spellbook combo with: ${card.two_card_combo_with.join(", ")}`}
+              title={`Completes a known 2-card Commander Spellbook combo with: ${card.two_card_combo_with.join(", ")}`}
               className="border-amber-500/50 bg-amber-500/15 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
             >
-              2-card w/ {card.two_card_combo_with[0].split(",")[0].split(" // ")[0]}
+              2-card combo w/ {card.two_card_combo_with[0].split(",")[0].split(" // ")[0]}
             </Badge>
           )}
         </div>
 
-        <div className="mt-auto hidden grid-cols-4 gap-1 pt-1.5 sm:grid">
+        <div className="mt-auto hidden items-center gap-1 pt-1.5 sm:flex">
           <Button
             type="button"
             variant="outline"
             size="sm"
-            title="Find similar cards"
+            title={`Find cards similar to ${card.name}`}
+            aria-label={`Find cards similar to ${card.name}`}
             onClick={(e) => {
               e.stopPropagation();
               onSimilar(card.name);
             }}
-            className="h-7 min-w-0 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+            className="h-7 min-w-0 flex-1 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
           >
-            Sim
+            <Sparkles className="size-3 shrink-0" />
+            <span className="truncate">Similar</span>
           </Button>
-          <DecisionButtons card={card} currentDecision={decision} responsiveCompact onDecide={onDecide} />
+          <DecisionButtons card={card} currentDecision={decision} compact onDecide={onDecide} />
         </div>
       </div>
     </Card>
@@ -268,14 +284,17 @@ function ListCardRow({
   const thumb = smallImageUrl(card.image_url) || card.image_url || "";
   const metaBits = [card.type_line];
   if (card.stats) metaBits.push(card.stats);
-  if (card.edhrec_rank) metaBits.push(`#${card.edhrec_rank.toLocaleString()}`);
+  if (card.edhrec_rank) metaBits.push(`Rank #${card.edhrec_rank.toLocaleString()}`);
   const matchLabel = formatChannelSummary(card.channel_groups);
   const edhBadge = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
 
   return (
     <Card
       data-card-key={cardKey(card.name)}
-      className="grid grid-cols-[52px_minmax(0,1fr)] gap-3 border-border/80 bg-card p-3 transition-colors hover:border-ring/60 sm:grid-cols-[56px_minmax(0,1fr)_auto]"
+      className={cn(
+        "grid grid-cols-[52px_minmax(0,1fr)] gap-3 border-border/80 bg-card p-3 transition-colors hover:border-ring/60 sm:grid-cols-[56px_minmax(0,1fr)_auto]",
+        decision === "reject" && "opacity-55"
+      )}
     >
       <button
         type="button"
@@ -305,15 +324,19 @@ function ListCardRow({
           </button>
           <ManaSymbols text={card.mana_cost} className="text-sm" />
           <span className="text-xs text-muted-foreground">{metaBits.join(" · ")}</span>
-          {card.game_changer && <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">GC</Badge>}
+          {card.game_changer && (
+            <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
+              Game Changer
+            </Badge>
+          )}
           {card.is_new_release && (
             <Badge variant="outline" className="border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-400">
-              NEW {card.released_at.slice(0, 4)}
+              New {card.released_at.slice(0, 4)}
             </Badge>
           )}
           {card.is_sleeper && (
             <Badge variant="outline" className="border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-400">
-              SLEEPER
+              Hidden Gem
             </Badge>
           )}
           {matchLabel && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">{matchLabel}</Badge>}
@@ -328,10 +351,10 @@ function ListCardRow({
           {card.two_card_combo_with && card.two_card_combo_with.length > 0 && (
             <Badge
               variant="outline"
-              title={`Completes a known 2-card Spellbook combo with: ${card.two_card_combo_with.join(", ")}`}
+              title={`Completes a known 2-card Commander Spellbook combo with: ${card.two_card_combo_with.join(", ")}`}
               className="border-amber-500/50 bg-amber-500/15 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
             >
-              2-card w/ {card.two_card_combo_with[0].split(",")[0].split(" // ")[0]}
+              2-card combo w/ {card.two_card_combo_with[0].split(",")[0].split(" // ")[0]}
             </Badge>
           )}
         </div>
@@ -345,10 +368,10 @@ function ListCardRow({
                 key={slug}
                 type="button"
                 onClick={() => onAddTag(slug)}
-                title={`Add tag filter: ${slug}`}
-                className="rounded border border-border bg-secondary/70 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground hover:border-ring hover:text-foreground"
+                title={`Filter by category: ${slug}`}
+                className="rounded border border-border bg-secondary/70 px-1.5 py-0.5 text-[11px] text-muted-foreground hover:border-ring hover:text-foreground"
               >
-                {slug}
+                {slug.replace(/-/g, " ")}
               </button>
             ))}
           </div>

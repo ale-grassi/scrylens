@@ -199,9 +199,22 @@ export interface DeckCombosReport {
   one_card_away: ComboHit[];
 }
 
+export interface DeckCardEntry {
+  qty: number;
+  category: string;
+  card: CardHit;
+}
+
+export interface DeckCardsResponse {
+  commanders: CardHit[];
+  mainboard: DeckCardEntry[];
+  unresolved: string[];
+}
+
 export interface CommittedDeck {
   text: string;
   report: GapReport;
+  cards?: DeckCardsResponse | null;
 }
 
 export interface SearchState {

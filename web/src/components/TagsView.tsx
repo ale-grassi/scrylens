@@ -44,14 +44,14 @@ export function TagsView({
             type="search"
             value={query}
             onChange={(e) => onQueryChange(e.target.value)}
-            placeholder="Filter 2,700+ functional Scryfall Oracle Tags (e.g. draw, sweeper, ramp, token, sacrifice)"
-            aria-label="Filter Scryfall Oracle Tags"
+            placeholder="Search 2,700+ card categories (e.g. ramp, card draw, sweeper, token, sacrifice)"
+            aria-label="Filter card categories"
             className="pl-9 [&::-webkit-search-cancel-button]:hidden"
           />
         </div>
         <p className="mt-2 text-xs text-muted-foreground">
-          Click <strong>+ Add to filters</strong> to combine with your active Discover query, or{" "}
-          <strong>Search only</strong> to inspect just that tag.
+          Click <strong>+ Add to filters</strong> to combine with your active Discover search, or{" "}
+          <strong>Search only</strong> to browse just that category.
         </p>
       </Card>
 

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
-  BookmarkCheck,
+  Bookmark,
+  ChevronDown,
+  ChevronUp,
   Compass,
   ExternalLink,
   LayoutGrid,
@@ -62,6 +64,7 @@ import { buildCommanderEdhrecSpec, edhrecSpecsMatch, fetchEdhrecInput, MAX_EDHRE
 import type {
   CardHit,
   CommittedDeck,
+  DeckCardsResponse,
   DeckCombosReport,
   EdhrecPageData,
   GapQuerySpec,
@@ -89,6 +92,15 @@ const STARTER_EXAMPLES: { label: string; patch: Partial<SearchState> }[] = [
   { label: "Draw-punishers", patch: { tags: ["draw-hate"], noGc: true } },
   { label: "Draw-token sleepers", patch: { q: "create a creature token whenever you draw a card", sort: "sleeper" } },
   { label: "Fast ramp ≤2", patch: { tags: ["ramp"], mv: "2", noLands: true, noGc: true } },
+];
+
+const DECK_UPGRADE_CHIPS: { label: string; patch: Partial<SearchState> }[] = [
+  { label: "Creatures", patch: { type: "creature", tags: [] } },
+  { label: "Card Draw", patch: { type: "", tags: ["draw-engine"] } },
+  { label: "Removal", patch: { type: "", tags: ["spot-removal"] } },
+  { label: "Board Wipes", patch: { type: "", tags: ["sweeper"] } },
+  { label: "Ramp ≤3", patch: { type: "", tags: ["ramp"], mv: "3" } },
+  { label: "New Releases", patch: { type: "", tags: [], newOnly: true, sort: "newest" } },
 ];
 
 const PIP_STYLES: Record<string, string> = {
@@ -126,9 +138,9 @@ function loadSavedTheme(): "dark" | "light" {
 }
 
 function formatModelLabel(id: string): string {
-  if (id === "synergy") return "Synergy-128";
-  if (id === "svd") return "SVD-192";
-  if (id === "potion") return "Potion-32M";
+  if (id === "synergy") return "Deck Synergy AI";
+  if (id === "svd") return "Similar Cards AI";
+  if (id === "potion") return "Natural Language AI";
   return id;
 }
 
@@ -152,6 +164,11 @@ export function App() {
     if (!hasSearchedOnceRef.current) return;
     const affectsCurrent = modelAffectsViewRef.current(ev.model);
     if (affectsCurrent) {
+      // Auto-apply default Deck Synergy AI silently when it finishes warming up in the background
+      if (ev.autoRestored && ev.model === "synergy") {
+        rerunActiveTabRef.current();
+        return;
+      }
       setModelPrompt({ text: `${label} is ready.` });
     }
     if (!ev.autoRestored) {
@@ -161,18 +178,18 @@ export function App() {
       const desc = affectsCurrent
         ? ev.fromCache
           ? "Loaded from browser cache."
-          : "Cached locally for future sessions."
+          : "Cached locally for future visits."
         : ev.model === "synergy"
-        ? "Boosts Deck Synergy recommendations."
+        ? "Improves Deck Synergy upgrade suggestions."
         : ev.model === "svd"
-        ? "Boosts Similar, Like seeds & Deck Synergy."
-        : "Boosts Concept Search & Similar.";
-      modelToastIdRef.current = toast.success(`${label} loaded`, {
+        ? "Improves Similar Cards & Deck Synergy."
+        : "Improves plain-English effect searches.";
+      modelToastIdRef.current = toast.success(`${label} enabled`, {
         description: desc,
         ...(affectsCurrent
           ? {
               action: {
-                label: "Re-run search",
+                label: "Refresh results",
                 onClick: () => rerunActiveTabRef.current(),
               },
             }
@@ -189,6 +206,7 @@ export function App() {
   const [viewMode, setViewMode] = useState<ViewMode>(loadSavedView);
   const [triageOpen, setTriageOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [powerFiltersOpen, setPowerFiltersOpen] = useState(false);
 
   // Unified Discover state + draft strings for text inputs (so typing before submit is never erased!)
   const [search, setSearchState] = useState<SearchState>(SEARCH_DEFAULTS);
@@ -553,7 +571,6 @@ export function App() {
       pendingRunRef.current = null;
       const seq = ++similarSeqRef.current;
       setSimilarLoading(true);
-      const t0 = performance.now();
       const useCi = overrides?.ci !== undefined ? overrides.ci : simCi;
       const useMv = overrides?.mv !== undefined ? overrides.mv : simMv;
       const useType = overrides?.type !== undefined ? overrides.type : simType;
@@ -570,14 +587,13 @@ export function App() {
           top: limit,
         });
         if (seq !== similarSeqRef.current) return;
-        const ms = Math.round(performance.now() - t0);
         setSimilarItems(res.top || []);
         setHasSearchedSimilar(true);
         const modStr =
           res.active_models && res.active_models.length > 0
-            ? ` · Models: ${res.active_models.map(formatModelLabel).join(" + ")}`
+            ? ` · ${res.active_models.map(formatModelLabel).join(" + ")}`
             : "";
-        setSimilarMeta(`Top ${res.shown} cards similar to ${seeds.join(", ")} · ${ms} ms${modStr}`);
+        setSimilarMeta(`Top ${res.shown} cards similar to ${seeds.join(", ")}${modStr}`);
       } catch (err) {
         if (seq !== similarSeqRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
@@ -635,8 +651,11 @@ export function App() {
       }
       engine.setEngineError("");
       try {
-        const rep = await engine.call<GapReport>("gaps", { deck: trimmed });
-        const committed: CommittedDeck = { text: trimmed, report: rep };
+        const [rep, cards] = await Promise.all([
+          engine.call<GapReport>("gaps", { deck: trimmed }),
+          engine.call<DeckCardsResponse>("deck_cards", { deck: trimmed }).catch(() => null),
+        ]);
+        const committed: CommittedDeck = { text: trimmed, report: rep, cards };
         setCommittedDeck(committed);
         committedDeckRef.current = committed;
         if (!fromHash && lastHashDeckRef.current !== null && trimmed !== lastHashDeckRef.current) {
@@ -1008,7 +1027,14 @@ export function App() {
       return;
     }
     updateSearch(
-      { noGc: true, noLands: true, newOnly, useDeck: true, sort: sortMode },
+      {
+        ci: deck.report.color_identity || "",
+        noGc: true,
+        noLands: true,
+        newOnly,
+        useDeck: true,
+        sort: sortMode,
+      },
       { reset: true, push: true, tab: "discover" }
     );
   };
@@ -1030,7 +1056,14 @@ export function App() {
       return;
     }
     updateSearch(
-      { edhrec: [spec], useDeck: true, noGc: true, noLands: true, sort: "rrf" },
+      {
+        ci: deck.report.color_identity || "",
+        edhrec: [spec],
+        useDeck: true,
+        noGc: true,
+        noLands: true,
+        sort: "rrf",
+      },
       { reset: true, push: true, tab: "discover" }
     );
   };
@@ -1095,7 +1128,7 @@ export function App() {
   // Active filter pills + advanced count
   const activePills = useMemo(() => {
     const list: { key: string; label: string; clear: () => void }[] = [];
-    if (search.ci) list.push({ key: "ci", label: `CI: ${search.ci}`, clear: () => updateSearch({ ci: "" }) });
+    if (search.ci) list.push({ key: "ci", label: `Colors: ${search.ci}`, clear: () => updateSearch({ ci: "" }) });
     for (const t of search.tags) {
       list.push({
         key: `t-${t}`,
@@ -1178,9 +1211,14 @@ export function App() {
     if (search.newOnly) list.push({ key: "new", label: "First printings", clear: () => updateSearch({ newOnly: false }) });
     if (search.noPop) list.push({ key: "nopop", label: "Ignore popularity", clear: () => updateSearch({ noPop: false }) });
     if (search.useDeck && committedDeck) {
-      list.push({ key: "deck", label: "Seeded from deck", clear: () => updateSearch({ useDeck: false }) });
+      const cmdrName = committedDeck.report.commanders[0]?.split(",")[0] || "active deck";
+      list.push({
+        key: "deck",
+        label: `Upgrades for ${cmdrName}`,
+        clear: () => updateSearch({ useDeck: false }),
+      });
     }
-    if (search.boost) list.push({ key: "boost", label: "Tags: Boost", clear: () => updateSearch({ boost: false }) });
+    if (search.boost) list.push({ key: "boost", label: "Soft tag ranking", clear: () => updateSearch({ boost: false }) });
     return list;
   }, [committedDeck, search, updateSearch]);
 
@@ -1198,12 +1236,8 @@ export function App() {
     search.notTypes.length +
     (search.trig ? 1 : 0) +
     (search.releasedAfter ? 1 : 0) +
-    (search.noGc ? 1 : 0) +
-    (search.noLands ? 1 : 0) +
-    (search.no2c && committedDeck ? 1 : 0) +
     (search.newOnly ? 1 : 0) +
     (search.noPop ? 1 : 0) +
-    (search.useDeck && committedDeck ? 1 : 0) +
     (search.boost ? 1 : 0);
 
   const hasActiveRankingChannel = Boolean(
@@ -1317,6 +1351,11 @@ export function App() {
               <span
                 id="status-pill"
                 aria-live="polite"
+                title={
+                  engine.status === "ready"
+                    ? `${engine.statusText} · ${engine.statusDetail}`
+                    : engine.statusText
+                }
                 className="inline-flex items-center gap-1.5 rounded-full border bg-secondary/70 px-2.5 py-0.5 text-xs font-medium text-muted-foreground"
               >
                 <span
@@ -1330,19 +1369,16 @@ export function App() {
                   )}
                 />
                 <span id="status-text" className="truncate">
-                  {engine.statusText}
-                  {engine.statusDetail && (
-                    <span className="hidden md:inline"> · {engine.statusDetail}</span>
-                  )}
+                  {engine.status === "ready" ? "Ready" : engine.statusText}
                 </span>
               </span>
             </div>
 
             {/* Center Tabs (moves to full-width row 2 on mobile) */}
             <TabsList className="order-3 grid w-full grid-cols-4 sm:order-2 sm:w-auto">
+              <TabsTrigger value="deck" data-tab="deck">My Deck</TabsTrigger>
               <TabsTrigger value="discover" data-tab="discover">Discover</TabsTrigger>
               <TabsTrigger value="similar" data-tab="similar">Similar</TabsTrigger>
-              <TabsTrigger value="deck" data-tab="deck">Deck Gaps</TabsTrigger>
               <TabsTrigger value="tags" data-tab="tags">Tags</TabsTrigger>
             </TabsList>
 
@@ -1369,8 +1405,8 @@ export function App() {
                 onClick={() => setTriageOpen(true)}
                 className="h-8 gap-1.5"
               >
-                <BookmarkCheck className="size-3.5" />
-                <span>Triage</span>
+                <Bookmark className="size-3.5" />
+                <span>Saved</span>
                 <Badge id="triage-count" variant="secondary" className="h-4 px-1.5 text-[10px]">
                   {triage.counts.all}
                 </Badge>
@@ -1409,19 +1445,19 @@ export function App() {
           </div>
         )}
 
-        {/* Persistent Active Deck Context Bar */}
-        {committedDeck && (
+        {/* Active Deck Context Bar (only shown on non-Deck tabs to avoid duplicating the Deck header!) */}
+        {committedDeck && activeTab !== "deck" && (
           <div id="active-deck-bar" className="border-b bg-secondary/40 px-4 py-2 text-xs">
             <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <strong className="text-foreground">
-                  {committedDeck.report.commanders.join(" // ") || "Loaded Deck"}
+                  {committedDeck.report.commanders.join(" + ") || "Loaded Deck"}
                 </strong>
                 <ManaSymbols
                   text={committedDeck.report.color_identity.split("").map((c) => `{${c}}`).join("")}
                 />
                 <span className="text-muted-foreground">
-                  · {committedDeck.report.composition.total} cards · {committedDeck.report.gaps.length} gap(s)
+                  · {committedDeck.report.composition.total} cards
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -1429,10 +1465,17 @@ export function App() {
                   type="button"
                   variant={search.useDeck ? "secondary" : "outline"}
                   size="sm"
-                  onClick={() => updateSearch({ useDeck: !search.useDeck })}
+                  onClick={() =>
+                    updateSearch({
+                      useDeck: !search.useDeck,
+                      ...(!search.useDeck && committedDeck.report.color_identity
+                        ? { ci: committedDeck.report.color_identity }
+                        : {}),
+                    })
+                  }
                   className="h-7 text-xs"
                 >
-                  {search.useDeck ? "Using in Search ✓" : "Use in Search"}
+                  {search.useDeck ? "Matching This Deck ✓" : "Match This Deck"}
                 </Button>
                 {deckCommanderEdhSpec && (
                   <Button
@@ -1444,14 +1487,14 @@ export function App() {
                     className="h-7 gap-1 text-xs"
                   >
                     <Compass className="size-3" />
-                    {isDeckEdhrecActive ? "EDHREC ✓" : "+ EDHREC"}
+                    {isDeckEdhrecActive ? "EDHREC On ✓" : "+ EDHREC"}
                   </Button>
                 )}
                 <Button type="button" variant="ghost" size="sm" onClick={() => handleTabChange("deck")} className="h-7 text-xs">
-                  View Gaps
+                  Back to Deck
                 </Button>
                 <Button type="button" variant="ghost" size="sm" onClick={handleClearDeck} className="h-7 text-xs text-muted-foreground">
-                  Clear Deck
+                  Clear
                 </Button>
               </div>
             </div>
@@ -1505,21 +1548,41 @@ export function App() {
                     </Button>
                   </div>
 
-                  {/* Starter example chips */}
+                  {/* Starter example chips (or deck-aware quick filters when browsing upgrades!) */}
                   <div id="example-chips" className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-xs font-medium text-muted-foreground">Try:</span>
-                    {STARTER_EXAMPLES.map((ex) => (
-                      <Button
-                        key={ex.label}
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => updateSearch(ex.patch, { reset: true, push: true })}
-                        className="chip-example h-6 rounded-full px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
-                      >
-                        {ex.label}
-                      </Button>
-                    ))}
+                    {search.useDeck && committedDeck ? (
+                      <>
+                        <span className="text-xs font-medium text-muted-foreground">Narrow upgrades:</span>
+                        {DECK_UPGRADE_CHIPS.map((ex) => (
+                          <Button
+                            key={ex.label}
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => updateSearch({ ...ex.patch, useDeck: true }, { push: true })}
+                            className="chip-example h-6 rounded-full px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+                          >
+                            {ex.label}
+                          </Button>
+                        ))}
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-xs font-medium text-muted-foreground">Try:</span>
+                        {STARTER_EXAMPLES.map((ex) => (
+                          <Button
+                            key={ex.label}
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => updateSearch(ex.patch, { reset: true, push: true })}
+                            className="chip-example h-6 rounded-full px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+                          >
+                            {ex.label}
+                          </Button>
+                        ))}
+                      </>
+                    )}
                   </div>
 
                   {/* Quick filter row */}
@@ -1605,130 +1668,70 @@ export function App() {
                         value={search.sort}
                         onValueChange={(v) => updateSearch({ sort: v })}
                       >
-                        <SelectTrigger className="h-8 w-[148px] text-xs" aria-label="Sort order">
+                        <SelectTrigger className="h-8 w-[156px] text-xs" aria-label="Sort order">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="rrf">Relevance</SelectItem>
-                          <SelectItem value="sleeper">Sleepers (low rank)</SelectItem>
-                          <SelectItem value="newest">Newest printings</SelectItem>
-                          <SelectItem value="agreement">Channel agreement</SelectItem>
-                          <SelectItem value="mv">Mana Value</SelectItem>
+                          <SelectItem value="rrf">Best Match</SelectItem>
+                          <SelectItem value="sleeper">Hidden Gems</SelectItem>
+                          <SelectItem value="newest">Newest Releases</SelectItem>
+                          <SelectItem value="mv">Lowest Mana Cost</SelectItem>
+                          <SelectItem value="agreement">Multi-Signal Match</SelectItem>
                         </SelectContent>
                       </Select>
                     </div>
 
-                    <Button
-                      id="filters-toggle"
-                      type="button"
-                      variant={filtersOpen ? "secondary" : "outline"}
-                      size="sm"
-                      aria-expanded={filtersOpen}
-                      onClick={() => setFiltersOpen((o) => !o)}
-                      className="h-8 gap-1.5 text-xs sm:ml-auto"
-                    >
-                      <SlidersHorizontal className="size-3.5" />
-                      Filters
-                      {advancedCount > 0 && (
-                        <Badge variant="default" className="h-4 px-1.5 text-[10px]">
-                          {advancedCount}
-                        </Badge>
+                    <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+                      <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
+                        <Checkbox
+                          checked={search.noGc}
+                          onCheckedChange={(v) => updateSearch({ noGc: v === true })}
+                        />
+                        No Game Changers
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
+                        <Checkbox
+                          checked={search.noLands}
+                          onCheckedChange={(v) => updateSearch({ noLands: v === true })}
+                        />
+                        No Lands
+                      </label>
+                      {committedDeck && (
+                        <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
+                          <Checkbox
+                            id="chk-no-2c-combos"
+                            checked={search.no2c}
+                            onCheckedChange={(v) => updateSearch({ no2c: v === true })}
+                          />
+                          Hide 2-Card Combos
+                        </label>
                       )}
-                    </Button>
+                      <Button
+                        id="filters-toggle"
+                        type="button"
+                        variant={filtersOpen ? "secondary" : "outline"}
+                        size="sm"
+                        aria-expanded={filtersOpen}
+                        onClick={() => setFiltersOpen((o) => !o)}
+                        className="h-8 gap-1.5 text-xs"
+                      >
+                        <SlidersHorizontal className="size-3.5" />
+                        More Filters
+                        {advancedCount > 0 && (
+                          <Badge variant="default" className="h-4 px-1.5 text-[10px]">
+                            {advancedCount}
+                          </Badge>
+                        )}
+                      </Button>
+                    </div>
                   </div>
 
-                  {/* Collapsible Advanced Filters */}
+                  {/* Two-Tier Collapsible Filters: Standard first, Power-User syntax hidden cleanly */}
                   {filtersOpen && (
                     <div className="space-y-4 border-t pt-4">
+                      {/* Standard Filters (Plain English) */}
                       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                        {/* Group 1: Tags & Seeds */}
                         <div className="space-y-3">
-                          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                            Tags &amp; Seeds
-                          </p>
-                          <div className="space-y-1">
-                            <Label htmlFor="q-tags" className="text-xs text-muted-foreground">
-                              Require all Scryfall tags (comma-sep)
-                            </Label>
-                            <TokenCombobox
-                              id="q-tags"
-                              value={draftTags}
-                              onChange={setDraftTags}
-                              onCommit={(val) => updateSearch({ tags: splitList(val, ",") })}
-                              placeholder="e.g. draw-matters, sweeper"
-                              fetchOptions={searchTagsCombo}
-                              debounceMs={30}
-                            />
-                          </div>
-                          <div className="space-y-1">
-                            <Label htmlFor="q-any-tags" className="text-xs text-muted-foreground">
-                              Any tag OR-groups (comma OR, semicolon AND)
-                            </Label>
-                            <TokenCombobox
-                              id="q-any-tags"
-                              value={draftAny}
-                              onChange={setDraftAny}
-                              onCommit={(val) =>
-                                updateSearch({
-                                  any: splitList(val, ";")
-                                    .map((g) => splitList(g, ","))
-                                    .filter((g) => g.length > 0),
-                                })
-                              }
-                              placeholder="e.g. opponent-loses-life, repeatable-creature-tokens"
-                              multiSep
-                              fetchOptions={searchTagsCombo}
-                              debounceMs={30}
-                            />
-                          </div>
-                          <div className="space-y-1">
-                            <Label htmlFor="q-not-tags" className="text-xs text-muted-foreground">
-                              Exclude tags (comma-sep)
-                            </Label>
-                            <TokenCombobox
-                              id="q-not-tags"
-                              value={draftNotTags}
-                              onChange={setDraftNotTags}
-                              onCommit={(val) => updateSearch({ notTags: splitList(val, ",") })}
-                              placeholder="e.g. tutor, extra-turn, counterspell"
-                              fetchOptions={searchTagsCombo}
-                              debounceMs={30}
-                            />
-                          </div>
-                          <div className="space-y-1">
-                            <Label htmlFor="q-like" className="text-xs text-muted-foreground">
-                              Like seed card(s) (semicolon-sep)
-                            </Label>
-                            <TokenCombobox
-                              id="q-like"
-                              value={draftLike}
-                              onChange={setDraftLike}
-                              onCommit={(val) => updateSearch({ like: splitList(val, ";") })}
-                              placeholder="e.g. Smuggler's Share; Ominous Seas"
-                              separator=";"
-                              minChars={2}
-                              debounceMs={80}
-                              fetchOptions={searchCardNamesCombo}
-                            />
-                          </div>
-                          <div className="space-y-1">
-                            <Label htmlFor="q-edhrec" className="text-xs text-muted-foreground">
-                              EDHREC commander, theme, or URL
-                            </Label>
-                            <Input
-                              id="q-edhrec"
-                              value={draftEdhrec}
-                              onChange={(e) => setDraftEdhrec(e.target.value)}
-                              placeholder="e.g. Atraxa, Praetors' Voice, tags/wheels, or URL"
-                            />
-                          </div>
-                        </div>
-
-                        {/* Group 2: Text, Stats & Date */}
-                        <div className="space-y-3">
-                          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                            Text, Stats &amp; Date
-                          </p>
                           <div className="space-y-1">
                             <Label htmlFor="q-name" className="text-xs text-muted-foreground">
                               Card name contains
@@ -1737,59 +1740,43 @@ export function App() {
                               id="q-name"
                               value={draftName}
                               onChange={(e) => setDraftName(e.target.value)}
-                              placeholder="e.g. Sheoldred, Sink into"
+                              placeholder="e.g. Sheoldred, Deluge"
                             />
                           </div>
                           <div className="space-y-1">
-                            <Label htmlFor="q-regex" className="text-xs text-muted-foreground">
-                              Oracle regex (JS RegExp)
+                            <Label htmlFor="q-like" className="text-xs text-muted-foreground">
+                              Similar to card(s)
+                            </Label>
+                            <TokenCombobox
+                              id="q-like"
+                              value={draftLike}
+                              onChange={setDraftLike}
+                              onCommit={(val) => updateSearch({ like: splitList(val, ";") })}
+                              placeholder="e.g. Smuggler's Share; Rhystic Study"
+                              separator=";"
+                              minChars={2}
+                              debounceMs={80}
+                              fetchOptions={searchCardNamesCombo}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-3">
+                          <div className="space-y-1">
+                            <Label htmlFor="q-edhrec" className="text-xs text-muted-foreground">
+                              EDHREC commander or theme
                             </Label>
                             <Input
-                              id="q-regex"
-                              value={draftRx}
-                              onChange={(e) => setDraftRx(e.target.value)}
-                              placeholder="e.g. second card each turn"
+                              id="q-edhrec"
+                              value={draftEdhrec}
+                              onChange={(e) => setDraftEdhrec(e.target.value)}
+                              placeholder="e.g. Kaalia of the Vast, tags/wheels"
                             />
-                            {rxError && (
-                              <p role="alert" className="text-xs font-medium text-destructive dark:text-rose-400">
-                                {rxError}
-                              </p>
-                            )}
                           </div>
                           <div className="grid grid-cols-2 gap-2">
                             <div className="space-y-1">
-                              <Label className="text-xs text-muted-foreground">Trigger subject</Label>
-                              <Select
-                                value={search.trig || "__any__"}
-                                onValueChange={(v) => updateSearch({ trig: v === "__any__" ? "" : v })}
-                              >
-                                <SelectTrigger className="h-9 text-xs" aria-label="Trigger subject">
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="__any__">Any</SelectItem>
-                                  <SelectItem value="you">You</SelectItem>
-                                  <SelectItem value="opponent">Opponent</SelectItem>
-                                  <SelectItem value="any">A player / each player</SelectItem>
-                                </SelectContent>
-                              </Select>
-                            </div>
-                            <div className="space-y-1">
-                              <Label htmlFor="q-ci" className="text-xs text-muted-foreground">
-                                Color alias / WUBRG
-                              </Label>
-                              <Input
-                                id="q-ci"
-                                value={draftCi}
-                                onChange={(e) => setDraftCi(e.target.value)}
-                                placeholder="esper, silverquill, C"
-                              />
-                            </div>
-                          </div>
-                          <div className="grid grid-cols-4 gap-2">
-                            <div className="space-y-1">
                               <Label htmlFor="q-mv-min" className="text-xs text-muted-foreground">
-                                MV min
+                                Min mana cost
                               </Label>
                               <Input
                                 id="q-mv-min"
@@ -1799,150 +1786,27 @@ export function App() {
                                 value={draftMvMin}
                                 onChange={(e) => setDraftMvMin(e.target.value)}
                                 placeholder="0"
-                                className="h-8 px-2 text-xs"
+                                className="h-9 px-2.5 text-xs"
                               />
                             </div>
                             <div className="space-y-1">
-                              <Label htmlFor="q-pow-min" className="text-xs text-muted-foreground">
-                                Pow min
+                              <Label htmlFor="q-released-after" className="text-xs text-muted-foreground">
+                                Released after
                               </Label>
                               <Input
-                                id="q-pow-min"
-                                type="number"
-                                step={1}
-                                value={draftPowerMin}
-                                onChange={(e) => setDraftPowerMin(e.target.value)}
-                                placeholder="—"
-                                className="h-8 px-2 text-xs"
+                                id="q-released-after"
+                                type="date"
+                                value={draftReleasedAfter}
+                                onChange={(e) => setDraftReleasedAfter(e.target.value)}
+                                className="h-9 text-xs"
                               />
                             </div>
-                            <div className="space-y-1">
-                              <Label htmlFor="q-pow-max" className="text-xs text-muted-foreground">
-                                Pow max
-                              </Label>
-                              <Input
-                                id="q-pow-max"
-                                type="number"
-                                step={1}
-                                value={draftPowerMax}
-                                onChange={(e) => setDraftPowerMax(e.target.value)}
-                                placeholder="—"
-                                className="h-8 px-2 text-xs"
-                              />
-                            </div>
-                            <div className="space-y-1">
-                              <Label htmlFor="q-tou-min" className="text-xs text-muted-foreground">
-                                Tou min
-                              </Label>
-                              <Input
-                                id="q-tou-min"
-                                type="number"
-                                step={1}
-                                value={draftToughMin}
-                                onChange={(e) => setDraftToughMin(e.target.value)}
-                                placeholder="—"
-                                className="h-8 px-2 text-xs"
-                              />
-                            </div>
-                          </div>
-                          <div className="space-y-1">
-                            <Label htmlFor="q-released-after" className="text-xs text-muted-foreground">
-                              Released on or after
-                            </Label>
-                            <Input
-                              id="q-released-after"
-                              type="date"
-                              value={draftReleasedAfter}
-                              onChange={(e) => setDraftReleasedAfter(e.target.value)}
-                              className="h-8 text-xs"
-                            />
                           </div>
                         </div>
 
-                        {/* Group 3: Exclusions & Mode */}
                         <div className="space-y-3">
-                          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                            Rules &amp; Exclusions
-                          </p>
-                          <div className="space-y-2.5 pt-0.5">
-                            <label className="flex cursor-pointer items-center gap-2 text-sm">
-                              <Checkbox
-                                checked={search.noGc}
-                                onCheckedChange={(v) => updateSearch({ noGc: v === true })}
-                              />
-                              Exclude Game Changers
-                            </label>
-                            <label className="flex cursor-pointer items-center gap-2 text-sm">
-                              <Checkbox
-                                checked={search.noLands}
-                                onCheckedChange={(v) => updateSearch({ noLands: v === true })}
-                              />
-                              Exclude Lands
-                            </label>
-                            <label className="flex cursor-pointer items-center gap-2 text-sm">
-                              <Checkbox
-                                checked={search.newOnly}
-                                onCheckedChange={(v) => updateSearch({ newOnly: v === true })}
-                              />
-                              First printings only
-                            </label>
-                            <label className="flex cursor-pointer items-center gap-2 text-sm">
-                              <Checkbox
-                                checked={search.useDeck}
-                                onCheckedChange={(v) => updateSearch({ useDeck: v === true })}
-                              />
-                              Exclude &amp; seed from active deck
-                            </label>
-                            <label
-                              className={cn(
-                                "flex items-center gap-2 text-sm",
-                                committedDeck || search.no2c ? "cursor-pointer" : "cursor-not-allowed opacity-55"
-                              )}
-                              title={
-                                committedDeck
-                                  ? "Hide cards that complete a known 2-card Commander Spellbook combo with your active deck"
-                                  : "Analyze a decklist in Deck Gaps first to filter 2-card combo completions"
-                              }
-                            >
-                              <Checkbox
-                                id="chk-no-2c-combos"
-                                checked={search.no2c}
-                                disabled={!committedDeck && !search.no2c}
-                                onCheckedChange={(v) => updateSearch({ no2c: v === true })}
-                              />
-                              <span>
-                                Hide known 2-card combo completions
-                                {!committedDeck && (
-                                  <span className="ml-1 text-xs text-muted-foreground">(load a deck)</span>
-                                )}
-                              </span>
-                            </label>
-                            <label
-                              className={cn(
-                                "flex items-center gap-2 text-sm",
-                                hasActiveRankingChannel || search.noPop ? "cursor-pointer" : "cursor-not-allowed opacity-55"
-                              )}
-                              title={
-                                hasActiveRankingChannel
-                                  ? "Disable EDHREC popularity tiebreaking in Discover ranking"
-                                  : "Applies when ranking by concept, similar card, deck, or EDHREC"
-                              }
-                            >
-                              <Checkbox
-                                checked={search.noPop}
-                                disabled={!hasActiveRankingChannel && !search.noPop}
-                                onCheckedChange={(v) => updateSearch({ noPop: v === true })}
-                              />
-                              <span>
-                                Ignore popularity tiebreak
-                                {!hasActiveRankingChannel && (
-                                  <span className="ml-1 text-xs text-muted-foreground">(ranked queries)</span>
-                                )}
-                              </span>
-                            </label>
-                          </div>
-                          <div className="space-y-1.5 pt-1">
-                            <span className="block text-xs font-medium text-muted-foreground">Exclude types</span>
+                          <div className="space-y-1.5">
+                            <span className="block text-xs font-medium text-muted-foreground">Exclude card types</span>
                             <div className="flex flex-wrap gap-1" role="group" aria-label="Exclude card types">
                               {EXCLUDABLE_TYPES.map((t) => {
                                 const on = search.notTypes.includes(t);
@@ -1972,22 +1836,218 @@ export function App() {
                               })}
                             </div>
                           </div>
-                          <div className="space-y-1 pt-1">
-                            <Label className="text-xs text-muted-foreground">Structured tags/regex mode</Label>
-                            <Select
-                              value={search.boost ? "boost" : "require"}
-                              onValueChange={(v) => updateSearch({ boost: v === "boost" })}
-                            >
-                              <SelectTrigger className="h-9 text-xs" aria-label="Structured tags and regex mode">
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                <SelectItem value="require">Require (strict filter)</SelectItem>
-                                <SelectItem value="boost">Boost (soft RRF ranking)</SelectItem>
-                              </SelectContent>
-                            </Select>
+                          <div className="space-y-2 pt-1">
+                            <label className="flex cursor-pointer items-center gap-2 text-xs">
+                              <Checkbox
+                                checked={search.newOnly}
+                                onCheckedChange={(v) => updateSearch({ newOnly: v === true })}
+                              />
+                              First printings only (skip reprints)
+                            </label>
+                            {committedDeck && (
+                              <label className="flex cursor-pointer items-center gap-2 text-xs">
+                                <Checkbox
+                                  checked={search.useDeck}
+                                  onCheckedChange={(v) => updateSearch({ useDeck: v === true })}
+                                />
+                                Exclude &amp; rank for active deck
+                              </label>
+                            )}
                           </div>
                         </div>
+                      </div>
+
+                      {/* Collapsible Power-User Syntax & Scryfall Tags */}
+                      <div className="rounded-lg border bg-muted/25 px-3 py-2">
+                        <button
+                          type="button"
+                          onClick={() => setPowerFiltersOpen((o) => !o)}
+                          className="flex w-full items-center justify-between text-xs font-medium text-muted-foreground hover:text-foreground"
+                        >
+                          <span>Power-User Filters (Scryfall Tags, Regex, Power/Toughness, Ranking Mode)</span>
+                          {powerFiltersOpen ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                        </button>
+
+                        {powerFiltersOpen && (
+                          <div className="mt-3 grid grid-cols-1 gap-4 border-t pt-3 md:grid-cols-3">
+                            <div className="space-y-3">
+                              <div className="space-y-1">
+                                <Label htmlFor="q-tags" className="text-xs text-muted-foreground">
+                                  Require Scryfall tags (comma-sep)
+                                </Label>
+                                <TokenCombobox
+                                  id="q-tags"
+                                  value={draftTags}
+                                  onChange={setDraftTags}
+                                  onCommit={(val) => updateSearch({ tags: splitList(val, ",") })}
+                                  placeholder="e.g. draw-matters, sweeper"
+                                  fetchOptions={searchTagsCombo}
+                                  debounceMs={30}
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <Label htmlFor="q-any-tags" className="text-xs text-muted-foreground">
+                                  Any tag OR-groups (comma OR, semicolon AND)
+                                </Label>
+                                <TokenCombobox
+                                  id="q-any-tags"
+                                  value={draftAny}
+                                  onChange={setDraftAny}
+                                  onCommit={(val) =>
+                                    updateSearch({
+                                      any: splitList(val, ";")
+                                        .map((g) => splitList(g, ","))
+                                        .filter((g) => g.length > 0),
+                                    })
+                                  }
+                                  placeholder="e.g. opponent-loses-life, repeatable-creature-tokens"
+                                  multiSep
+                                  fetchOptions={searchTagsCombo}
+                                  debounceMs={30}
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <Label htmlFor="q-not-tags" className="text-xs text-muted-foreground">
+                                  Exclude tags (comma-sep)
+                                </Label>
+                                <TokenCombobox
+                                  id="q-not-tags"
+                                  value={draftNotTags}
+                                  onChange={setDraftNotTags}
+                                  onCommit={(val) => updateSearch({ notTags: splitList(val, ",") })}
+                                  placeholder="e.g. tutor, extra-turn"
+                                  fetchOptions={searchTagsCombo}
+                                  debounceMs={30}
+                                />
+                              </div>
+                            </div>
+
+                            <div className="space-y-3">
+                              <div className="space-y-1">
+                                <Label htmlFor="q-regex" className="text-xs text-muted-foreground">
+                                  Oracle text regex
+                                </Label>
+                                <Input
+                                  id="q-regex"
+                                  value={draftRx}
+                                  onChange={(e) => setDraftRx(e.target.value)}
+                                  placeholder="e.g. second card each turn"
+                                />
+                                {rxError && (
+                                  <p role="alert" className="text-xs font-medium text-destructive dark:text-rose-400">
+                                    {rxError}
+                                  </p>
+                                )}
+                              </div>
+                              <div className="grid grid-cols-2 gap-2">
+                                <div className="space-y-1">
+                                  <Label className="text-xs text-muted-foreground">Trigger subject</Label>
+                                  <Select
+                                    value={search.trig || "__any__"}
+                                    onValueChange={(v) => updateSearch({ trig: v === "__any__" ? "" : v })}
+                                  >
+                                    <SelectTrigger className="h-8 text-xs" aria-label="Trigger subject">
+                                      <SelectValue />
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="__any__">Any</SelectItem>
+                                      <SelectItem value="you">You</SelectItem>
+                                      <SelectItem value="opponent">Opponent</SelectItem>
+                                      <SelectItem value="any">A player / each player</SelectItem>
+                                    </SelectContent>
+                                  </Select>
+                                </div>
+                                <div className="space-y-1">
+                                  <Label htmlFor="q-ci" className="text-xs text-muted-foreground">
+                                    Color alias
+                                  </Label>
+                                  <Input
+                                    id="q-ci"
+                                    value={draftCi}
+                                    onChange={(e) => setDraftCi(e.target.value)}
+                                    placeholder="mardu, esper, C"
+                                    className="h-8 text-xs"
+                                  />
+                                </div>
+                              </div>
+                              <div className="grid grid-cols-3 gap-2">
+                                <div className="space-y-1">
+                                  <Label htmlFor="q-pow-min" className="text-xs text-muted-foreground">
+                                    Power min
+                                  </Label>
+                                  <Input
+                                    id="q-pow-min"
+                                    type="number"
+                                    step={1}
+                                    value={draftPowerMin}
+                                    onChange={(e) => setDraftPowerMin(e.target.value)}
+                                    placeholder="—"
+                                    className="h-8 px-2 text-xs"
+                                  />
+                                </div>
+                                <div className="space-y-1">
+                                  <Label htmlFor="q-pow-max" className="text-xs text-muted-foreground">
+                                    Power max
+                                  </Label>
+                                  <Input
+                                    id="q-pow-max"
+                                    type="number"
+                                    step={1}
+                                    value={draftPowerMax}
+                                    onChange={(e) => setDraftPowerMax(e.target.value)}
+                                    placeholder="—"
+                                    className="h-8 px-2 text-xs"
+                                  />
+                                </div>
+                                <div className="space-y-1">
+                                  <Label htmlFor="q-tou-min" className="text-xs text-muted-foreground">
+                                    Tough min
+                                  </Label>
+                                  <Input
+                                    id="q-tou-min"
+                                    type="number"
+                                    step={1}
+                                    value={draftToughMin}
+                                    onChange={(e) => setDraftToughMin(e.target.value)}
+                                    placeholder="—"
+                                    className="h-8 px-2 text-xs"
+                                  />
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="space-y-3">
+                              <div className="space-y-1">
+                                <Label className="text-xs text-muted-foreground">Tag/regex matching mode</Label>
+                                <Select
+                                  value={search.boost ? "boost" : "require"}
+                                  onValueChange={(v) => updateSearch({ boost: v === "boost" })}
+                                >
+                                  <SelectTrigger className="h-8 text-xs" aria-label="Structured tags and regex mode">
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="require">Require exact match</SelectItem>
+                                    <SelectItem value="boost">Soft boost (rank higher)</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                              <label
+                                className={cn(
+                                  "flex items-center gap-2 pt-1 text-xs",
+                                  hasActiveRankingChannel || search.noPop ? "cursor-pointer" : "cursor-not-allowed opacity-55"
+                                )}
+                              >
+                                <Checkbox
+                                  checked={search.noPop}
+                                  disabled={!hasActiveRankingChannel && !search.noPop}
+                                  onCheckedChange={(v) => updateSearch({ noPop: v === true })}
+                                />
+                                <span>Ignore popularity tiebreak</span>
+                              </label>
+                            </div>
+                          </div>
+                        )}
                       </div>
 
                       <Separator />
@@ -2105,18 +2165,15 @@ export function App() {
                     <>
                       <span>
                         {discoverMeta.boost
-                          ? `Top ${discoverMeta.shown.toLocaleString()} ranked · ${discoverMeta.ms} ms`
-                          : `${discoverMeta.total.toLocaleString()} matches (showing ${discoverMeta.shown.toLocaleString()}) · ${discoverMeta.ms} ms`}
+                          ? `Top ${discoverMeta.shown.toLocaleString()} cards`
+                          : `Showing ${discoverMeta.shown.toLocaleString()} of ${discoverMeta.total.toLocaleString()} cards`}
                       </span>
-                      {discoverMeta.inferred.length > 0 && (
-                        <span>· Inferred tags: {discoverMeta.inferred.slice(0, 6).join(", ")}</span>
-                      )}
                       {discoverMeta.edhrecPages.length > 0 && (
-                        <span>· EDHREC: {discoverMeta.edhrecPages.join(", ")}</span>
+                        <span>· Blended with EDHREC</span>
                       )}
                       {discoverMeta.activeModels.length > 0 && (
-                        <span id="discover-active-models" className="font-medium text-emerald-700 dark:text-emerald-300">
-                          · Models: {discoverMeta.activeModels.map(formatModelLabel).join(" + ")}
+                        <span id="discover-active-models" className="font-medium text-emerald-700 dark:text-emerald-400">
+                          · {discoverMeta.activeModels.map(formatModelLabel).join(" + ")} active
                         </span>
                       )}
                     </>
@@ -2373,7 +2430,7 @@ export function App() {
                   </Card>
                 ) : (
                   <Card className="border-dashed p-8 text-center text-sm text-muted-foreground">
-                    Enter one or more seed cards above (or click <strong>Sim</strong> on any card) to find mechanical and functional-tag cousins.
+                    Enter one or more cards above (or click <strong>Similar</strong> on any card) to find mechanically similar replacements.
                   </Card>
                 )}
               </div>
@@ -2420,6 +2477,7 @@ export function App() {
                 onDeckDiscoveryShortcut={handleDeckDiscoveryShortcut}
                 onDeckEdhrecShortcut={handleDeckEdhrecShortcut}
                 onInspectRoleCards={inspectCardNames}
+                onInspectCardHits={(cards, idx, el) => openModalFrom("custom", idx, el, cards)}
               />
             </TabsContent>
 
@@ -2440,12 +2498,11 @@ export function App() {
         <footer className="border-t px-4 py-3 text-xs text-muted-foreground">
           <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
             <span>
-              Runs locally in WebAssembly (BM25 + TF-IDF + Functional Tag-IDF + live EDHREC + local Commander Spellbook combos + opt-in SVD-192 &amp; Potion-32M). Unofficial Fan Content · Card data &amp; art © Scryfall / Wizards of the Coast.
+              Runs 100% locally in your browser · Unofficial Fan Content · Card data &amp; art © Scryfall / Wizards of the Coast.
             </span>
             {engine.manifest && (
               <span id="footer-meta">
-                Scryfall: {(engine.manifest.oracle_updated_at || engine.manifest.built_at || "").slice(0, 10)} · Pack{" "}
-                {(engine.manifest.pack_gzip_bytes / 1e6).toFixed(2)} MB gz
+                Cards updated {(engine.manifest.oracle_updated_at || engine.manifest.built_at || "").slice(0, 10)}
               </span>
             )}
           </div>

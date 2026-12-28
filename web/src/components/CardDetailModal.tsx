@@ -13,7 +13,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { DecisionButtons } from "@/components/CardGrid";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
-import { copyToClipboard } from "@/lib/deckCodec";
+import { copyToClipboard, formatChannelSummary } from "@/lib/deckCodec";
 import { formatEdhrecBadge } from "@/lib/edhrec";
 import type { CardHit, TriageDecision, TriageRecord } from "@/lib/types";
 
@@ -105,19 +105,18 @@ export function CardDetailModal({
   const metaBits = [
     card.type_line,
     card.stats,
-    card.color_identity ? `CI: ${card.color_identity}` : "",
-    card.edhrec_rank ? `EDHREC #${card.edhrec_rank.toLocaleString()}` : "unranked",
-    card.released_at,
+    card.edhrec_rank ? `EDHREC #${card.edhrec_rank.toLocaleString()}` : "",
+    card.released_at ? `Released ${card.released_at.slice(0, 4)}` : "",
   ].filter(Boolean);
 
   const scoreBits: string[] = [];
-  if (card.rrf_score != null) scoreBits.push(`RRF: ${card.rrf_score.toFixed(4)}`);
-  if (card.sim != null) scoreBits.push(`Similarity: ${(card.sim * 100).toFixed(1)}%`);
-  if (card.channel_groups?.length) scoreBits.push(`Channels: ${card.channel_groups.join(", ")}`);
+  const whyMatch = formatChannelSummary(card.channel_groups);
+  if (whyMatch) scoreBits.push(`Why it matched: ${whyMatch}`);
+  if (card.sim != null) scoreBits.push(`Similarity: ${(card.sim * 100).toFixed(0)}%`);
   const edhMeta = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
   if (edhMeta) {
-    const liftBit = card.edhrec_lift != null && card.edhrec_lift > 0 ? ` · lift ${card.edhrec_lift.toFixed(2)}` : "";
-    scoreBits.push(`EDHREC: ${edhMeta}${liftBit}`);
+    const decksBit = card.edhrec_num_decks ? ` (${card.edhrec_num_decks.toLocaleString()} decks)` : "";
+    scoreBits.push(`${edhMeta}${decksBit}`);
   }
 
   const imgSrc = backFace && card.back_image_url ? card.back_image_url : card.image_url || "";
@@ -201,10 +200,10 @@ export function CardDetailModal({
               </DialogDescription>
             </DialogHeader>
 
-            {/* Inline Triage */}
+            {/* Inline Shortlist */}
             <div className="space-y-2 rounded-lg border bg-muted/35 p-2.5">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-xs font-medium text-muted-foreground">Triage (K / S / R):</span>
+                <span className="text-xs font-medium text-muted-foreground">Shortlist:</span>
                 <DecisionButtons
                   card={card}
                   currentDecision={rec?.decision}
@@ -214,7 +213,7 @@ export function CardDetailModal({
               <Input
                 type="text"
                 value={note}
-                placeholder="Add a 1-line triage note…"
+                placeholder="Add a personal note about this card…"
                 onChange={(e) => setNote(e.target.value)}
                 onBlur={() => {
                   if (note !== (rec?.reason || "")) {
@@ -224,7 +223,7 @@ export function CardDetailModal({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     onDecide(card, rec?.decision || "pending", { reason: note, toggleOff: false });
-                    toast.success("Saved triage note.");
+                    toast.success("Saved note.");
                   }
                 }}
                 className="h-8 text-xs"
