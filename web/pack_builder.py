@@ -428,8 +428,9 @@ def build_optional_model_files(
     cache_dir: Path | str | None,
     n_cards: int,
     card_keys_sha12: str,
+    synergy_only: bool = False,
 ) -> dict[str, Any]:
-    """Export aligned optional quantized models (`synergy`, `svd`, `potion`) alongside `pack-*.bin.gz`."""
+    """Export aligned quantized browser models (`synergy`, and optionally legacy `svd`/`potion`)."""
     paths = CachePaths.from_dir(cache_dir)
     for pattern in ("synergy-*.bin.gz", "svd-*.bin.gz", "potion-cards-*.bin.gz", "potion-tok-*.bin.gz"):
         for old in out.glob(pattern):
@@ -466,7 +467,7 @@ def build_optional_model_files(
         except Exception as exc:
             print(f"[warn] Skipping Synergy-128 model export ({exc}).", file=sys.stderr)
 
-    if not paths.emb_keys_cache.exists():
+    if synergy_only or not paths.emb_keys_cache.exists():
         return models_meta
     try:
         emb_keys = json.loads(paths.emb_keys_cache.read_text(encoding="utf-8"))
@@ -551,6 +552,7 @@ def build_site_bundle(
     wasm_path: Path | str | None = None,
     web_src_dir: Path | str | None = None,
     include_models: bool = True,
+    synergy_only: bool = False,
 ) -> dict[str, Any]:
     """Build gzipped content-addressed `pack-<sha12>.bin.gz`, optional quantized models, `manifest.json`, and static assets."""
     out = Path(out_dir)
@@ -571,6 +573,7 @@ def build_site_bundle(
             cache_dir=cache_dir,
             n_cards=int(meta["n_cards"]),
             card_keys_sha12=str(meta["card_keys_sha12"]),
+            synergy_only=synergy_only,
         )
         if include_models
         else {}
@@ -657,7 +660,12 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("web/dist"), help="Output directory (default: web/dist).")
     ap.add_argument("--cache-dir", default=None, help="Scryfall cache directory override.")
     ap.add_argument("--wasm", type=Path, default=None, help="Path to compiled scrylens_wasm.wasm.")
-    ap.add_argument("--no-models", action="store_true", help="Skip exporting optional SVD-192 and Potion-32M packs.")
+    ap.add_argument("--no-models", action="store_true", help="Skip exporting quantized model packs.")
+    ap.add_argument(
+        "--synergy-only",
+        action="store_true",
+        help="Export only our custom Synergy-128 v2 model (omit legacy SVD-192 & Potion-32M packs).",
+    )
     args = ap.parse_args()
 
     manifest = build_site_bundle(
@@ -665,6 +673,7 @@ def main() -> None:
         cache_dir=args.cache_dir,
         wasm_path=args.wasm,
         include_models=not args.no_models,
+        synergy_only=args.synergy_only,
     )
     m_parts = []
     if "synergy" in manifest.get("models", {}):

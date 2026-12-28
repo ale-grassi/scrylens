@@ -10,7 +10,6 @@ import {
   List,
   Loader2,
   Moon,
-  RefreshCw,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -39,11 +38,10 @@ import { CardDetailModal } from "@/components/CardDetailModal";
 import { CardGridSkeleton, CardResultsView } from "@/components/CardGrid";
 import { DeckGapsView } from "@/components/DeckGapsView";
 import { ManaSymbols } from "@/components/ManaText";
-import { ModelsPopover } from "@/components/ModelsPopover";
 import { TagsView } from "@/components/TagsView";
 import { TokenCombobox } from "@/components/TokenCombobox";
 import { TriageSheet } from "@/components/TriageSheet";
-import { type ModelReadyEvent, useScrylensWorker } from "@/hooks/useScrylensWorker";
+import { useScrylensWorker } from "@/hooks/useScrylensWorker";
 import { useTriageStore } from "@/hooks/useTriageStore";
 import {
   cardKey,
@@ -69,7 +67,6 @@ import type {
   EdhrecPageData,
   GapQuerySpec,
   GapReport,
-  ModelId,
   SearchResponse,
   SearchState,
   TabId,
@@ -139,66 +136,19 @@ function loadSavedTheme(): "dark" | "light" {
 
 function formatModelLabel(id: string): string {
   if (id === "synergy") return "Deck Synergy AI";
-  if (id === "svd") return "Similar Cards AI";
-  if (id === "potion") return "Natural Language AI";
   return id;
 }
 
 export function App() {
-  const [modelPrompt, setModelPrompt] = useState<{ text: string } | null>(null);
-  const rerunActiveTabRef = useRef<() => void>(() => {});
-  const modelAffectsViewRef = useRef<(id: ModelId) => boolean>(() => true);
-  const modelToastIdRef = useRef<string | number | null>(null);
+  const onSynergyReadyRef = useRef<() => void>(() => {});
   const hasSearchedOnceRef = useRef(false);
 
-  const dismissModelPrompt = useCallback(() => {
-    setModelPrompt(null);
-    if (modelToastIdRef.current !== null) {
-      toast.dismiss(modelToastIdRef.current);
-      modelToastIdRef.current = null;
-    }
-  }, []);
-
-  const handleModelReady = useCallback((ev: ModelReadyEvent) => {
-    const label = formatModelLabel(ev.model);
+  const handleSynergyReady = useCallback(() => {
     if (!hasSearchedOnceRef.current) return;
-    const affectsCurrent = modelAffectsViewRef.current(ev.model);
-    if (affectsCurrent) {
-      // Auto-apply default Deck Synergy AI silently when it finishes warming up in the background
-      if (ev.autoRestored && ev.model === "synergy") {
-        rerunActiveTabRef.current();
-        return;
-      }
-      setModelPrompt({ text: `${label} is ready.` });
-    }
-    if (!ev.autoRestored) {
-      if (modelToastIdRef.current !== null) {
-        toast.dismiss(modelToastIdRef.current);
-      }
-      const desc = affectsCurrent
-        ? ev.fromCache
-          ? "Loaded from browser cache."
-          : "Cached locally for future visits."
-        : ev.model === "synergy"
-        ? "Improves Deck Synergy upgrade suggestions."
-        : ev.model === "svd"
-        ? "Improves Similar Cards & Deck Synergy."
-        : "Improves plain-English effect searches.";
-      modelToastIdRef.current = toast.success(`${label} enabled`, {
-        description: desc,
-        ...(affectsCurrent
-          ? {
-              action: {
-                label: "Refresh results",
-                onClick: () => rerunActiveTabRef.current(),
-              },
-            }
-          : {}),
-      });
-    }
+    onSynergyReadyRef.current();
   }, []);
 
-  const engine = useScrylensWorker({ onModelReady: handleModelReady });
+  const engine = useScrylensWorker({ onSynergyReady: handleSynergyReady });
   const triage = useTriageStore();
 
   const [theme, setTheme] = useState<"dark" | "light">(loadSavedTheme);
@@ -377,7 +327,6 @@ export function App() {
       }
       if (clearError) engine.setEngineError("");
       setEdhrecWarning("");
-      dismissModelPrompt();
 
       const rxErr = validateRegex(st.rx);
       if (rxErr) {
@@ -561,7 +510,6 @@ export function App() {
       }
       engine.setEngineError("");
       setSimilarError("");
-      dismissModelPrompt();
       setSimilarSeeds(seeds);
       writeStateToUrl(searchRef.current, "similar", viewMode, seeds, push);
       if (!engine.isReady) {
@@ -724,53 +672,22 @@ export function App() {
         clearError: !(hashRes.attempted && !hashRes.ok),
         deckOverride: hashRes.deck,
       });
-      // Restore previously opt-in cached models AFTER first results render so cold boot stays instant
-      engine.restoreSavedModels();
+      // Silently load our custom built-in Synergy-128 v2 model in the background after initial paint
+      engine.loadSynergyBackground();
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine.readyCount]);
 
-  const rerunActiveTab = useCallback(() => {
-    dismissModelPrompt();
-    if (activeTab === "similar" && simCardsInputRef.current.trim()) {
-      executeSimilar(simCardsInputRef.current, similarLimit, false);
-    } else {
+  onSynergyReadyRef.current = () => {
+    if (activeTab === "discover" && searchRef.current.useDeck && committedDeckRef.current) {
       executeDiscover(searchRef.current, discoverLimit);
     }
-  }, [activeTab, discoverLimit, dismissModelPrompt, executeDiscover, executeSimilar, similarLimit]);
-  rerunActiveTabRef.current = rerunActiveTab;
-
-  modelAffectsViewRef.current = (id: ModelId) => {
-    if (id === "synergy") {
-      return activeTab === "discover" && Boolean(searchRef.current.useDeck && committedDeckRef.current);
-    }
-    if (activeTab === "similar") return Boolean(simCardsInputRef.current.trim());
-    if (activeTab !== "discover") return false;
-    const s = searchRef.current;
-    const hasSeedOrDeck = s.like.length > 0 || Boolean(s.useDeck && committedDeckRef.current);
-    if (id === "svd") return hasSeedOrDeck;
-    return Boolean(s.q) || hasSeedOrDeck;
   };
 
-  const handleDisableModel = useCallback(
-    (id: ModelId) => {
-      engine.disableModel(id);
-      if (hasSearchedOnceRef.current && modelAffectsViewRef.current(id)) {
-        setModelPrompt({ text: `${formatModelLabel(id)} disabled.` });
-      }
-    },
-    [engine]
-  );
-
-  const handleClearModels = useCallback(async () => {
-    dismissModelPrompt();
-    await engine.clearDownloadedModels();
-    toast.info("Cleared downloaded models and reset WASM memory.");
-  }, [dismissModelPrompt, engine]);
-
-  // Flush any search queued while the WASM worker was restarting
+  // Flush any search queued while the WASM worker was restarting (and reload Synergy-128 v2)
   useEffect(() => {
     if (engine.readyCount <= 1 || !initialBootDoneRef.current) return;
+    engine.loadSynergyBackground();
     const pending = pendingRunRef.current;
     if (!pending) return;
     pendingRunRef.current = null;
@@ -1384,18 +1301,6 @@ export function App() {
 
             {/* Right actions */}
             <div className="order-2 flex items-center gap-1.5 sm:order-3">
-              <ModelsPopover
-                manifest={engine.manifest}
-                isEngineReady={engine.isReady}
-                models={engine.models}
-                enabledModels={engine.enabledModels}
-                activeModels={engine.activeModels}
-                isDownloading={engine.isDownloadingModel}
-                cachedModelBytes={engine.cachedModelBytes}
-                onEnable={engine.enableModel}
-                onDisable={handleDisableModel}
-                onClearAll={handleClearModels}
-              />
               <Button
                 ref={triageTriggerRef}
                 id="triage-toggle"
@@ -2122,40 +2027,6 @@ export function App() {
                 </div>
               )}
 
-              {/* Non-disruptive model state change prompt */}
-              {modelPrompt && (
-                <div
-                  id="model-rerun-banner"
-                  role="status"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200"
-                >
-                  <span>
-                    <strong>{modelPrompt.text}</strong> Re-run to update rankings without losing your scroll position.
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <Button
-                      id="btn-rerun-models"
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      onClick={rerunActiveTab}
-                      className="h-6 gap-1 px-2 text-xs"
-                    >
-                      <RefreshCw className="size-3" />
-                      Re-run search
-                    </Button>
-                    <button
-                      type="button"
-                      aria-label="Dismiss model notification"
-                      onClick={dismissModelPrompt}
-                      className="rounded p-0.5 hover:bg-background/50"
-                    >
-                      <X className="size-3.5" />
-                    </button>
-                  </div>
-                </div>
-              )}
-
               {/* Clear plain-English banner whenever live EDHREC data is blended */}
               {discoverMeta && discoverMeta.edhrecPages.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-violet-500/35 bg-violet-500/10 px-3 py-2 text-xs text-violet-900 dark:text-violet-200">
@@ -2368,37 +2239,6 @@ export function App() {
                   </div>
                 </form>
               </Card>
-
-              {modelPrompt && (
-                <div
-                  role="status"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200"
-                >
-                  <span>
-                    <strong>{modelPrompt.text}</strong> Re-run to update similarity rankings.
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      onClick={rerunActiveTab}
-                      className="h-6 gap-1 px-2 text-xs"
-                    >
-                      <RefreshCw className="size-3" />
-                      Re-run
-                    </Button>
-                    <button
-                      type="button"
-                      aria-label="Dismiss model notification"
-                      onClick={dismissModelPrompt}
-                      className="rounded p-0.5 hover:bg-background/50"
-                    >
-                      <X className="size-3.5" />
-                    </button>
-                  </div>
-                </div>
-              )}
 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p id="similar-meta" aria-live="polite" className="text-xs text-muted-foreground">

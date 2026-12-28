@@ -38,14 +38,8 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install scrylens (with optional dense & v2 cold-start ONNX support)
-        run: uv sync --extra dense --extra cold
-
-      - name: Cache Hugging Face Potion-32M snapshot
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/huggingface/hub
-          key: hf-potion-retrieval-32m-v1
+      - name: Install scrylens (with Synergy-128 v2 cold-start ONNX support)
+        run: uv sync --extra cold
 
       - name: Cache daily Scryfall bulk snapshot (pushes only)
         id: scry
@@ -79,9 +73,6 @@ jobs:
           except Exception as exc:
               print(f"::warning::Commander Spellbook refresh failed ({exc}); continuing with cached copy if available.", file=sys.stderr)
           '
-
-      - name: Build aligned SVD-192 & Potion-32M embeddings (when stale or missing)
-        run: uv run python -c "from scrylens.refresh import rebuild_embeddings; print(rebuild_embeddings())"
 
       - name: Cache pinned Synergy-128 v1 warm & v2 cold-start assets
         uses: actions/cache@v4
@@ -132,22 +123,24 @@ jobs:
           npm ci
           npm run build
 
-      - name: Build static pack & GitHub Pages bundle
-        run: uv run python web/pack_builder.py --out web/dist
+      - name: Build static pack & GitHub Pages bundle (Synergy-128 v2 only)
+        run: uv run python web/pack_builder.py --out web/dist --synergy-only
 
-      - name: Verify Synergy-128, SVD-192, Potion-32M & Spellbook combos were exported
+      - name: Verify Synergy-128 v2 & Spellbook combos were exported
         run: |
           uv run python -c '
           import json, pathlib, sys
           m = json.loads(pathlib.Path("web/dist/manifest.json").read_text())
           models = m.get("models") or {}
-          missing = [k for k in ("synergy", "svd", "potion") if k not in models]
-          if missing:
-              sys.exit(f"Missing expected browser models in manifest.json: {missing}")
+          if "synergy" not in models:
+              sys.exit("Missing custom Synergy-128 model in manifest.json")
+          legacy = [k for k in ("svd", "potion") if k in models]
+          if legacy:
+              sys.exit(f"Unexpected legacy models exported to web bundle: {legacy}")
           syn_gz = int(models["synergy"].get("gzip_bytes") or 0)
           if syn_gz <= 0 or syn_gz > 3_150_000:
               sys.exit(f"Synergy-128 browser payload out of budget: {syn_gz} bytes (max 3,150,000)")
-          print("Verified models:", {k: v.get("gzip_bytes") or v.get("total_gzip_bytes") for k, v in models.items()})
+          print("Verified Synergy-128 v2:", models["synergy"])
           combos = m.get("combos")
           if combos and combos.get("n_variants", 0) >= 50000:
               print("Verified combos:", combos)
