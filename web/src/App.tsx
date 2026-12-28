@@ -1483,11 +1483,12 @@ export function App() {
                     variant={isDeckEdhrecActive ? "secondary" : "outline"}
                     size="sm"
                     aria-pressed={isDeckEdhrecActive}
+                    title="Fetch live community card picks from EDHREC.com for this commander and blend them into search results"
                     onClick={handleToggleDeckBarEdhrec}
                     className="h-7 gap-1 text-xs"
                   >
                     <Compass className="size-3" />
-                    {isDeckEdhrecActive ? "EDHREC On ✓" : "+ EDHREC"}
+                    {isDeckEdhrecActive ? "EDHREC Blended ✓" : "Include EDHREC"}
                   </Button>
                 )}
                 <Button type="button" variant="ghost" size="sm" onClick={() => handleTabChange("deck")} className="h-7 text-xs">
@@ -1764,14 +1765,17 @@ export function App() {
                         <div className="space-y-3">
                           <div className="space-y-1">
                             <Label htmlFor="q-edhrec" className="text-xs text-muted-foreground">
-                              EDHREC commander or theme
+                              Blend live EDHREC.com page
                             </Label>
                             <Input
                               id="q-edhrec"
                               value={draftEdhrec}
                               onChange={(e) => setDraftEdhrec(e.target.value)}
-                              placeholder="e.g. Kaalia of the Vast, tags/wheels"
+                              placeholder="e.g. Kaalia of the Vast or tags/wheels"
                             />
+                            <p className="text-[11px] text-muted-foreground">
+                              Mixes live community-played picks from EDHREC.com into your results.
+                            </p>
                           </div>
                           <div className="grid grid-cols-2 gap-2">
                             <div className="space-y-1">
@@ -2148,6 +2152,40 @@ export function App() {
                     >
                       <X className="size-3.5" />
                     </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Clear plain-English banner whenever live EDHREC data is blended */}
+              {discoverMeta && discoverMeta.edhrecPages.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-violet-500/35 bg-violet-500/10 px-3 py-2 text-xs text-violet-900 dark:text-violet-200">
+                  <div className="flex min-w-0 flex-1 items-start gap-2">
+                    <Compass className="mt-0.5 size-3.5 shrink-0 text-violet-500" />
+                    <span>
+                      <strong>Live EDHREC.com blended</strong> ({discoverMeta.edhrecPages.join(", ")}) — mixing popular community cards into your search. Badges like{" "}
+                      <strong>+35% EDHREC</strong> show how much more often players run that card here than in average decks of those colors.
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button type="button" variant="outline" size="sm" asChild className="h-6 gap-1 px-2 text-[11px]">
+                      <a
+                        href={`https://edhrec.com/${discoverMeta.edhrecPages[0]}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        Open on EDHREC
+                        <ExternalLink className="size-3" />
+                      </a>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => updateSearch({ edhrec: [] })}
+                      className="h-6 px-2 text-[11px]"
+                    >
+                      Turn off
+                    </Button>
                   </div>
                 </div>
               )}

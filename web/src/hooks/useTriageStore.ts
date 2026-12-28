@@ -95,7 +95,7 @@ export function useTriageStore() {
     for (const [k, v] of cur.cards.entries()) mergedCards.set(k, v);
     applyNext({ gaps: { ...snap.gaps, ...cur.gaps }, cards: mergedCards });
     dismissClearUndo();
-    toast.success("Restored triage ledger.");
+    toast.success("Restored saved cards.");
   }, [applyNext, dismissClearUndo]);
 
   const getRecord = useCallback(
@@ -141,7 +141,7 @@ export function useTriageStore() {
 
       if (removedSnapshot) {
         const snap = removedSnapshot;
-        toast(`Removed "${snap.name}" from triage.`, {
+        toast(`Removed "${snap.name}" from Saved.`, {
           duration: 7000,
           action: {
             label: "Undo",
@@ -176,7 +176,7 @@ export function useTriageStore() {
       setUndoClearCount(0);
     }, 10000);
 
-    clearToastIdRef.current = toast(`Cleared ${clearedCount} triaged card(s).`, {
+    clearToastIdRef.current = toast(`Cleared ${clearedCount} saved card(s).`, {
       duration: 10000,
       action: {
         label: "Undo",

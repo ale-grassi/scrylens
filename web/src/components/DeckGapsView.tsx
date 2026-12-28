@@ -989,10 +989,10 @@ export function DeckGapsView({
                   >
                     <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
                       <Compass className="size-3.5 text-violet-500" />
-                      EDHREC Picks ({commanderShortNames})
+                      EDHREC Community Picks
                     </span>
                     <span className="text-[11px] leading-snug text-muted-foreground">
-                      Popular high-synergy cards played with your commander.
+                      Blend live cards other {commanderShortNames} players run on EDHREC.com.
                     </span>
                   </button>
                 )}

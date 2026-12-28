@@ -1,5 +1,5 @@
 import { memo, useState } from "react";
-import { Bookmark, Clock, RotateCw, Sparkles, X } from "lucide-react";
+import { Bookmark, BookmarkCheck, RotateCw, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -10,103 +10,71 @@ import { formatEdhrecBadge } from "@/lib/edhrec";
 import type { CardHit, TriageDecision, TriageRecord, ViewMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-interface DecisionButtonsProps {
+interface SaveButtonProps {
   card: CardHit;
-  currentDecision?: TriageDecision;
-  compact?: boolean;
-  onDecide: (card: CardHit, decision: TriageDecision) => void;
+  isSaved: boolean;
+  onToggleSave: (card: CardHit) => void;
+  className?: string;
 }
 
-export function DecisionButtons({
-  card,
-  currentDecision,
-  compact = false,
-  responsiveCompact = false,
-  onDecide,
-}: DecisionButtonsProps & { responsiveCompact?: boolean }) {
-  const buttons: {
-    id: TriageDecision;
-    fullLabel: string;
-    title: string;
-    icon: typeof Bookmark;
-    activeCls: string;
-  }[] = [
-    {
-      id: "keep",
-      fullLabel: "Save",
-      title: "Save to shortlist (K)",
-      icon: Bookmark,
-      activeCls:
-        "border-emerald-500/70 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 hover:text-emerald-800 dark:text-emerald-400 dark:hover:text-emerald-300",
-    },
-    {
-      id: "spare",
-      fullLabel: "Maybe",
-      title: "Mark as maybe (S)",
-      icon: Clock,
-      activeCls:
-        "border-amber-500/70 bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-300",
-    },
-    {
-      id: "reject",
-      fullLabel: "Hide",
-      title: "Mark as not interested (R)",
-      icon: X,
-      activeCls:
-        "border-rose-500/70 bg-rose-500/15 text-rose-700 hover:bg-rose-500/25 hover:text-rose-800 dark:text-rose-400 dark:hover:text-rose-300",
-    },
-  ];
-
+export function SaveCardButton({ card, isSaved, onToggleSave, className }: SaveButtonProps) {
   return (
-    <>
-      {buttons.map((b) => {
-        const isOn = currentDecision === b.id;
-        const Icon = b.icon;
-        return (
-          <Button
-            key={b.id}
-            type="button"
-            variant="outline"
-            size="sm"
-            title={b.title}
-            aria-label={`${b.fullLabel} ${card.name}`}
-            aria-pressed={isOn}
-            data-dec={b.id}
-            onClick={(e) => {
-              e.stopPropagation();
-              onDecide(card, b.id);
-            }}
-            className={cn(
-              "h-7 gap-1 text-xs font-medium",
-              compact ? "w-7 shrink-0 px-0" : "min-w-0 px-2",
-              isOn ? b.activeCls : "text-muted-foreground hover:text-foreground"
-            )}
-          >
-            <Icon className="size-3 shrink-0" />
-            {!compact && (
-              <span className={cn(responsiveCompact && "hidden xl:inline")}>{b.fullLabel}</span>
-            )}
-          </Button>
-        );
-      })}
-    </>
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      title={isSaved ? `Remove ${card.name} from Saved` : `Save ${card.name} to your Saved list`}
+      aria-label={isSaved ? `Remove ${card.name} from Saved` : `Save ${card.name}`}
+      aria-pressed={isSaved}
+      data-dec="keep"
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggleSave(card);
+      }}
+      className={cn(
+        "h-7 gap-1 px-2 text-xs font-medium",
+        isSaved
+          ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 hover:text-emerald-800 dark:text-emerald-400 dark:hover:text-emerald-300"
+          : "text-muted-foreground hover:text-foreground",
+        className
+      )}
+    >
+      {isSaved ? <BookmarkCheck className="size-3.5 shrink-0" /> : <Bookmark className="size-3.5 shrink-0" />}
+      <span>{isSaved ? "Saved" : "Save"}</span>
+    </Button>
   );
+}
+
+function edhrecTooltip(card: CardHit): string {
+  const parts: string[] = [];
+  if (card.edhrec_synergy != null && Number.isFinite(card.edhrec_synergy) && Math.round(card.edhrec_synergy) !== 0) {
+    const r = Math.round(card.edhrec_synergy);
+    parts.push(
+      r > 0
+        ? `Played ${r}% more often on this EDHREC page than in average decks of the same colors`
+        : `Played ${Math.abs(r)}% less often on this EDHREC page than average`
+    );
+  }
+  if (card.edhrec_num_decks && card.edhrec_num_decks > 0) {
+    parts.push(`Seen in ${card.edhrec_num_decks.toLocaleString()} EDHREC decks`);
+  }
+  return parts.join(" · ") || "Live EDHREC.com community synergy";
 }
 
 function GridCardTile({
   card,
   index,
-  decision,
+  isSaved,
   onOpen,
   onSimilar,
-  onDecide,
+  onToggleSave,
 }: {
   card: CardHit;
   index: number;
-  decision?: TriageDecision;
+  isSaved: boolean;
   onOpen: (index: number, trigger: HTMLElement | null) => void;
   onSimilar: (cardName: string) => void;
-  onDecide: (card: CardHit, decision: TriageDecision) => void;
+  onToggleSave: (card: CardHit) => void;
 }) {
   const [back, setBack] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
@@ -120,10 +88,7 @@ function GridCardTile({
   return (
     <Card
       data-card-key={cardKey(card.name)}
-      className={cn(
-        "group flex flex-col gap-0 overflow-hidden border-border/80 bg-card p-0 transition-all duration-150 hover:-translate-y-0.5 hover:border-ring/60 hover:shadow-lg motion-reduce:hover:translate-y-0",
-        decision === "reject" && "opacity-55"
-      )}
+      className="group flex flex-col gap-0 overflow-hidden border-border/80 bg-card p-0 transition-all duration-150 hover:-translate-y-0.5 hover:border-ring/60 hover:shadow-lg motion-reduce:hover:translate-y-0"
     >
       <button
         type="button"
@@ -194,11 +159,7 @@ function GridCardTile({
           {edhBadge && (
             <Badge
               variant="outline"
-              title={
-                card.edhrec_num_decks
-                  ? `Seen in ${card.edhrec_num_decks.toLocaleString()} EDHREC decks`
-                  : "EDHREC synergy"
-              }
+              title={edhrecTooltip(card)}
               className="border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
             >
               {edhBadge}
@@ -245,7 +206,8 @@ function GridCardTile({
           )}
         </div>
 
-        <div className="mt-auto hidden items-center gap-1 pt-1.5 sm:flex">
+        {/* Clean 2-button action row: Similar + Save */}
+        <div className="mt-auto grid grid-cols-2 gap-1.5 pt-2">
           <Button
             type="button"
             variant="outline"
@@ -256,12 +218,12 @@ function GridCardTile({
               e.stopPropagation();
               onSimilar(card.name);
             }}
-            className="h-7 min-w-0 flex-1 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
           >
             <Sparkles className="size-3 shrink-0" />
-            <span className="truncate">Similar</span>
+            <span>Similar</span>
           </Button>
-          <DecisionButtons card={card} currentDecision={decision} compact onDecide={onDecide} />
+          <SaveCardButton card={card} isSaved={isSaved} onToggleSave={onToggleSave} />
         </div>
       </div>
     </Card>
@@ -271,18 +233,18 @@ function GridCardTile({
 function ListCardRow({
   card,
   index,
-  decision,
+  isSaved,
   onOpen,
   onSimilar,
-  onDecide,
+  onToggleSave,
   onAddTag,
 }: {
   card: CardHit;
   index: number;
-  decision?: TriageDecision;
+  isSaved: boolean;
   onOpen: (index: number, trigger: HTMLElement | null) => void;
   onSimilar: (cardName: string) => void;
-  onDecide: (card: CardHit, decision: TriageDecision) => void;
+  onToggleSave: (card: CardHit) => void;
   onAddTag: (slug: string) => void;
 }) {
   const thumb = smallImageUrl(card.image_url) || card.image_url || "";
@@ -295,10 +257,7 @@ function ListCardRow({
   return (
     <Card
       data-card-key={cardKey(card.name)}
-      className={cn(
-        "grid grid-cols-[52px_minmax(0,1fr)] gap-3 border-border/80 bg-card p-3 transition-colors hover:border-ring/60 sm:grid-cols-[56px_minmax(0,1fr)_auto]",
-        decision === "reject" && "opacity-55"
-      )}
+      className="grid grid-cols-[52px_minmax(0,1fr)] gap-3 border-border/80 bg-card p-3 transition-colors hover:border-ring/60 sm:grid-cols-[56px_minmax(0,1fr)_auto]"
     >
       <button
         type="button"
@@ -355,6 +314,7 @@ function ListCardRow({
           {edhBadge && (
             <Badge
               variant="outline"
+              title={edhrecTooltip(card)}
               className="border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
             >
               {edhBadge}
@@ -390,7 +350,8 @@ function ListCardRow({
         )}
       </div>
 
-      <div className="col-span-2 flex flex-row items-center gap-1.5 sm:col-span-1 sm:w-32 sm:flex-col sm:items-stretch">
+      <div className="col-span-2 flex flex-row items-center gap-1.5 sm:col-span-1 sm:w-28 sm:flex-col sm:items-stretch">
+        <SaveCardButton card={card} isSaved={isSaved} onToggleSave={onToggleSave} />
         <Button
           type="button"
           variant="outline"
@@ -401,9 +362,6 @@ function ListCardRow({
           <Sparkles className="size-3" />
           Similar
         </Button>
-        <div className="grid grid-cols-3 gap-1">
-          <DecisionButtons card={card} currentDecision={decision} compact onDecide={onDecide} />
-        </div>
       </div>
     </Card>
   );
@@ -456,6 +414,8 @@ export const CardResultsView = memo(function CardResultsView({
     );
   }
 
+  const handleToggleSave = (card: CardHit) => onDecide(card, "keep");
+
   if (viewMode === "list") {
     return (
       <div className="flex flex-col gap-2">
@@ -464,10 +424,10 @@ export const CardResultsView = memo(function CardResultsView({
             key={`${card.idx}-${card.name}`}
             card={card}
             index={idx}
-            decision={getRecord(card.name)?.decision}
+            isSaved={Boolean(getRecord(card.name))}
             onOpen={onOpen}
             onSimilar={onSimilar}
-            onDecide={onDecide}
+            onToggleSave={handleToggleSave}
             onAddTag={onAddTag}
           />
         ))}
@@ -482,10 +442,10 @@ export const CardResultsView = memo(function CardResultsView({
           key={`${card.idx}-${card.name}`}
           card={card}
           index={idx}
-          decision={getRecord(card.name)?.decision}
+          isSaved={Boolean(getRecord(card.name))}
           onOpen={onOpen}
           onSimilar={onSimilar}
-          onDecide={onDecide}
+          onToggleSave={handleToggleSave}
         />
       ))}
     </div>

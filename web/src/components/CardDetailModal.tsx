@@ -11,7 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { DecisionButtons } from "@/components/CardGrid";
+import { SaveCardButton } from "@/components/CardGrid";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
 import { copyToClipboard, formatChannelSummary } from "@/lib/deckCodec";
 import { formatEdhrecBadge } from "@/lib/edhrec";
@@ -81,15 +81,9 @@ export function CardDetailModal({
       } else if (e.key === "ArrowRight" && index < cards.length - 1) {
         e.preventDefault();
         onIndexChange(index + 1);
-      } else if (e.key.toLowerCase() === "k") {
+      } else if (e.key.toLowerCase() === "s" || e.key.toLowerCase() === "k") {
         e.preventDefault();
-        onDecide(card, "keep", { toggleOff: false });
-      } else if (e.key.toLowerCase() === "s") {
-        e.preventDefault();
-        onDecide(card, "spare", { toggleOff: false });
-      } else if (e.key.toLowerCase() === "r") {
-        e.preventDefault();
-        onDecide(card, "reject", { toggleOff: false });
+        onDecide(card, "keep", { toggleOff: true });
       }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -207,33 +201,31 @@ export function CardDetailModal({
               </DialogDescription>
             </DialogHeader>
 
-            {/* Inline Shortlist */}
-            <div className="space-y-2 rounded-lg border bg-muted/35 p-2.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-xs font-medium text-muted-foreground">Shortlist:</span>
-                <DecisionButtons
-                  card={card}
-                  currentDecision={rec?.decision}
-                  onDecide={(c, dec) => onDecide(c, dec, { toggleOff: true })}
-                />
-              </div>
+            {/* Simple Save + Note */}
+            <div className="flex flex-col gap-2 rounded-lg border bg-muted/35 p-2.5 sm:flex-row sm:items-center">
+              <SaveCardButton
+                card={card}
+                isSaved={Boolean(rec)}
+                onToggleSave={(c) => onDecide(c, "keep", { toggleOff: true })}
+                className="h-8 shrink-0 px-3"
+              />
               <Input
                 type="text"
                 value={note}
-                placeholder="Add a personal note about this card…"
+                placeholder="Optional personal note about this card…"
                 onChange={(e) => setNote(e.target.value)}
                 onBlur={() => {
                   if (note !== (rec?.reason || "")) {
-                    onDecide(card, rec?.decision || "pending", { reason: note, toggleOff: false });
+                    onDecide(card, rec?.decision || "keep", { reason: note, toggleOff: false });
                   }
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
-                    onDecide(card, rec?.decision || "pending", { reason: note, toggleOff: false });
+                    onDecide(card, rec?.decision || "keep", { reason: note, toggleOff: false });
                     toast.success("Saved note.");
                   }
                 }}
-                className="h-8 text-xs"
+                className="h-8 flex-1 text-xs"
               />
             </div>
 
