@@ -16,10 +16,15 @@ from .cards import base_name, card_oracle_text
 
 _SECTION_BRACKET_RE = re.compile(r"^\[([^\]]+)\]$")
 _SECTION_HEADER_RE = re.compile(
-    r"^(?://\s*)?(about|commander|commanders|deck|main|mainboard|maindeck|sideboard|maybeboard|companion|metadata)"
+    r"^(?://\s*)?(about|commander|commanders|deck|main|mainboard|maindeck|sideboard|maybeboard|considering|tokens|companion|metadata)"
     r"(?:\s*\(\d+\))?\s*:?\s*$",
     re.IGNORECASE,
 )
+_MAIN_BRACKET_SECTIONS = frozenset({
+    "main", "mainboard", "deck", "creatures", "creature", "artifacts", "artifact",
+    "enchantments", "enchantment", "instants", "instant", "sorceries", "sorcery",
+    "planeswalkers", "planeswalker", "lands", "land", "battles", "battle", "spells",
+})
 _ARCHIDEKT_LINE_RE = re.compile(r"^(\d+)[xX]?\s+(.+?)\s+\[([^\]]+)\](?:\s+\^[^^]+\^)?(?:\s+#.*)?\s*$")
 _PLAIN_CARD_LINE_RE = re.compile(r"^(\d+)[xX]?\s+(.+)$")
 _SB_PREFIX_RE = re.compile(r"^(?:sb|sideboard)\s*:\s*", re.IGNORECASE)
@@ -38,9 +43,12 @@ _PARTNER_DASH_RE = re.compile(r"^partner\s*[—–-]\s*([^\n(]+)", re.IGNORECASE
 
 
 def _clean_card_name(raw: str) -> tuple[str, bool]:
-    """Strip MTGA set/collector suffixes, Forge `+|SET`/`|SET`, foil flags, `#tags`, and detect `*CMDR*`."""
-    s = _TRAILING_HASH_RE.sub("", raw.strip()).strip()
-    is_cmdr = bool(_CMDR_INLINE_RE.search(s))
+    """Strip MTGA set/collector suffixes, Forge `+|SET`/`|SET`, foil flags, `#tags`, and detect `*CMDR*` / `#!Commander`."""
+    raw_stripped = raw.strip()
+    is_cmdr = bool(re.search(r"#!\s*commander\b", raw_stripped, re.IGNORECASE))
+    s = _TRAILING_HASH_RE.sub("", raw_stripped).strip()
+    if _CMDR_INLINE_RE.search(s):
+        is_cmdr = True
     s = _CMDR_INLINE_RE.sub("", s).strip()
     if "|" in s:
         s = s.split("|", 1)[0].strip()
@@ -54,8 +62,9 @@ def _clean_card_name(raw: str) -> tuple[str, bool]:
 def parse_decklist_text(text: str, *, source_label: str = "<string>") -> tuple[list[str], list[tuple[str, str]]]:
     """Parse Commander decklist text into `(commanders, [(card_name, category), ...])`.
 
-    Automatically skips `About`, `Maybeboard`, `Sideboard`, and `SB:` entries and handles
-    UTF-8 BOM, blank-line separation after `Commander`, and multi-tag Archidekt brackets.
+    Automatically skips `About`, `Maybeboard`, `Sideboard`, `Considering`, and `SB:` entries and handles
+    UTF-8 BOM, blank-line separation after `Commander`, Moxfield trailing commander blocks,
+    ManaBox `[COMMANDER]`/`[CREATURES]` headers, Deckstats `#!Commander`, and multi-tag Archidekt brackets.
     """
     cleaned_text = text.lstrip("\ufeff")
     commanders: list[str] = []
@@ -63,6 +72,10 @@ def parse_decklist_text(text: str, *, source_label: str = "<string>") -> tuple[l
     section = "main"
     saw_forge_sections = False
     cmdr_in_current_section = False
+    skipped_in_current_section = False
+    post_skip_cards: list[str] = []
+    saw_blank_in_main = False
+    main_block_start = 0
 
     for raw_line in cleaned_text.splitlines():
         line = raw_line.strip()
@@ -71,19 +84,31 @@ def parse_decklist_text(text: str, *, source_label: str = "<string>") -> tuple[l
             if section == "commander" and cmdr_in_current_section and not saw_forge_sections:
                 section = "main"
                 cmdr_in_current_section = False
+            elif section == "skip" and skipped_in_current_section and not saw_forge_sections:
+                # Moxfield MTGO export puts Commander(s) in a 1-2 line block AFTER `SIDEBOARD:` + blank line
+                section = "post_skip"
+                skipped_in_current_section = False
+                post_skip_cards = []
+            elif section == "post_skip" and post_skip_cards:
+                post_skip_cards = []
+            elif section == "main" and mainboard and not saw_forge_sections:
+                saw_blank_in_main = True
+                main_block_start = len(mainboard)
             continue
         if line.startswith("#"):
             continue
 
-        # Forge `[Commander]` / `[Main]` / `[Metadata]` sections
+        # Forge / ManaBox `[Commander]` / `[Main]` / `[Creatures]` / `[Metadata]` sections
         m_br = _SECTION_BRACKET_RE.match(line)
         if m_br:
             sec = m_br.group(1).strip().lower()
             saw_forge_sections = True
             cmdr_in_current_section = False
+            skipped_in_current_section = False
+            post_skip_cards = []
             if sec in ("commander", "commanders"):
                 section = "commander"
-            elif sec in ("main", "mainboard", "deck"):
+            elif sec in _MAIN_BRACKET_SECTIONS:
                 section = "main"
             else:
                 section = "skip"
@@ -94,6 +119,8 @@ def parse_decklist_text(text: str, *, source_label: str = "<string>") -> tuple[l
         if m_hd:
             sec = m_hd.group(1).strip().lower()
             cmdr_in_current_section = False
+            skipped_in_current_section = False
+            post_skip_cards = []
             if sec in ("commander", "commanders"):
                 section = "commander"
             elif sec in ("deck", "main", "mainboard", "maindeck"):
@@ -106,12 +133,24 @@ def parse_decklist_text(text: str, *, source_label: str = "<string>") -> tuple[l
             continue
 
         if section == "skip":
+            skipped_in_current_section = True
             continue
 
         if _SB_PREFIX_RE.match(line):
             continue
 
         if saw_forge_sections and "=" in line and not re.match(r"^\d+\s+", line):
+            continue
+
+        # Moxfield post-sideboard trailing commander candidate block (1-2 cards after blank line following SIDEBOARD:)
+        if section == "post_skip":
+            m_ps = _PLAIN_CARD_LINE_RE.match(line)
+            if m_ps:
+                qty = int(m_ps.group(1))
+                if 1 <= qty <= 100:
+                    name, _ = _clean_card_name(m_ps.group(2))
+                    for _ in range(qty):
+                        post_skip_cards.append(name)
             continue
 
         # Archidekt `1x Card Name [Category,Commander{top}] ^Dont Have,#f47373^`
@@ -153,6 +192,17 @@ def parse_decklist_text(text: str, *, source_label: str = "<string>") -> tuple[l
             continue
 
         raise ValueError(f"Unparseable decklist line in {source_label}: {line!r}")
+
+    # Moxfield fallback: promote trailing 1-2 card commander block if no explicit Commander header was present
+    if not commanders and mainboard:
+        if 1 <= len(post_skip_cards) <= 2 and len(set(post_skip_cards)) == len(post_skip_cards):
+            commanders.extend(post_skip_cards)
+        elif saw_blank_in_main and len(mainboard) >= 50:
+            tail = mainboard[main_block_start:]
+            tail_names = [nm for nm, _ in tail]
+            if 1 <= len(tail_names) <= 2 and len(set(tail_names)) == len(tail_names):
+                commanders.extend(tail_names)
+                del mainboard[main_block_start:]
 
     return commanders, mainboard
 

@@ -320,6 +320,19 @@ def test_decklist_security_and_category_edge_cases(sample_cache: Path):
     assert d.commanders == ["Tymna the Weaver"]
     assert [nm for nm, _ in d.mainboard] == ["Teferi's Protection", "Sol Ring"]
 
+    # Moxfield MTGO export (`SIDEBOARD:` + blank line + trailing commander), ManaBox `[CREATURES]`, Deckstats `#!Commander`
+    dm = resolve_deck("1 Sol Ring\n1 Arcane Signet\n\nSIDEBOARD:\n1 The One Ring\n\n1 Kaalia of the Vast\n")
+    assert dm.commanders == ["Kaalia of the Vast"]
+    assert [nm for nm, _ in dm.mainboard] == ["Sol Ring", "Arcane Signet"]
+
+    dmb = resolve_deck("[COMMANDER]\n1 Kaalia of the Vast (2X2) 235\n[CREATURES]\n1 Avacyn, Angel of Hope\n[ARTIFACTS]\n1 Sol Ring\n[SIDEBOARD]\n1 The One Ring\n")
+    assert dmb.commanders == ["Kaalia of the Vast"]
+    assert [nm for nm, _ in dmb.mainboard] == ["Avacyn, Angel of Hope", "Sol Ring"]
+
+    dds = resolve_deck("1 Kaalia of the Vast #!Commander\n1 Sol Ring\n")
+    assert dds.commanders == ["Kaalia of the Vast"]
+    assert [nm for nm, _ in dds.mainboard] == ["Sol Ring"]
+
     # Archidekt JSON also does not treat "Commander Protection" as a commander
     arch = {
         "name": "Cat Test",
@@ -1051,6 +1064,7 @@ def test_tag_phrases_and_slcb_combos_python_wasm_parity(sample_cache: Path, samp
                 "legalities": {"commander": True},
                 "bracketTag": "E",
                 "popularity": 420,
+                "salt": 1.8,
                 "notablePrerequisites": "",
                 "requires": [],
                 "produces": [{"feature": {"name": "Infinite colored mana"}}],
@@ -1119,8 +1133,10 @@ def test_tag_phrases_and_slcb_combos_python_wasm_parity(sample_cache: Path, samp
     assert py_rep["conditional_count"] == 1
     assert py_rep["one_card_away_count"] == 1
     assert py_rep["present"][0]["id"] == "101-102"
+    assert py_rep["present"][0]["salt"] == 1.8
     assert py_rep["present"][0]["url"] == "https://commanderspellbook.com/combo/101-102/"
     assert py_rep["conditional"][0]["id"] == "101-102--55"
+    assert py_rep["conditional"][0]["salt"] is None
     assert py_rep["one_card_away"][0]["missing_card"] == "Gixian Puppeteer"
 
     # check(local_combos=True) succeeds cleanly with zero network calls
@@ -1227,7 +1243,9 @@ const fs = require("fs");
     assert wrep["conditional_count"] == py_rep["conditional_count"] == 1
     assert wrep["one_card_away_count"] == py_rep["one_card_away_count"] == 1
     assert wrep["present"][0]["id"] == "101-102"
+    assert wrep["present"][0]["salt"] == 1.8
     assert wrep["conditional"][0]["id"] == "101-102--55"
+    assert "salt" not in wrep["conditional"][0]
     assert wrep["one_card_away"][0]["missing_card"] == "Gixian Puppeteer"
     assert all(r["name"] != "Gixian Puppeteer" for r in out["discExcl"]["data"]["top"])
     gix_w = next(r for r in out["discBadge"]["data"]["top"] if r["name"] == "Gixian Puppeteer")

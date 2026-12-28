@@ -14,7 +14,7 @@ import { Input } from "@/components/ui/input";
 import { SaveCardButton } from "@/components/CardGrid";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
 import { copyToClipboard, formatChannelSummary } from "@/lib/deckCodec";
-import { formatEdhrecBadge } from "@/lib/edhrec";
+import { formatEdhrecBadge, slugifyCardName } from "@/lib/edhrec";
 import type { CardHit, TriageDecision, TriageRecord } from "@/lib/types";
 
 interface CardDetailModalProps {
@@ -95,6 +95,22 @@ export function CardDetailModal({
   const sfUrl = card.id
     ? `https://scryfall.com/card/${card.id}`
     : `https://scryfall.com/search?q=${encodeURIComponent(`!"${card.name}"`)}`;
+  const edhrecSlug = slugifyCardName(card.name);
+  const edhrecUrl = edhrecSlug
+    ? `https://edhrec.com/cards/${edhrecSlug}`
+    : `https://edhrec.com/search?q=${encodeURIComponent(card.name)}`;
+  const spellbookUrl = `https://commanderspellbook.com/search/?q=${encodeURIComponent(`"${card.name}"`)}`;
+  const frontName = card.name.split(" // ")[0];
+  const cardmarketUrl = `https://www.cardmarket.com/en/Magic/Products/Search?searchString=${encodeURIComponent(frontName)}`;
+  const tcgplayerUrl = `https://www.tcgplayer.com/search/magic/product?productLineName=magic&q=${encodeURIComponent(frontName)}&view=grid`;
+
+  const externalLinks = [
+    { label: "Scryfall", href: sfUrl },
+    { label: "EDHREC", href: edhrecUrl },
+    { label: "Spellbook", href: spellbookUrl },
+    { label: "Cardmarket", href: cardmarketUrl },
+    { label: "TCGplayer", href: tcgplayerUrl },
+  ];
 
   const metaBits = [
     card.type_line,
@@ -262,51 +278,56 @@ export function CardDetailModal({
               <p className="text-xs text-muted-foreground">{scoreBits.join(" · ")}</p>
             )}
 
-            {/* Footer actions */}
-            <div className="mt-auto flex flex-wrap gap-2 pt-1">
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  onClose();
-                  onSimilar(card.name);
-                }}
-                className="gap-1.5"
-              >
-                <Sparkles className="size-3.5" />
-                Find Similar
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={async () => {
-                  if (await copyToClipboard(card.name)) toast.success(`Copied "${card.name}"`);
-                }}
-                className="gap-1.5"
-              >
-                <Copy className="size-3.5" />
-                Copy Name
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={async () => {
-                  if (await copyToClipboard(sfUrl)) toast.success("Copied Scryfall link");
-                }}
-                className="gap-1.5"
-              >
-                <Copy className="size-3.5" />
-                Copy URL
-              </Button>
-              <Button type="button" variant="outline" size="sm" asChild className="gap-1.5">
-                <a href={sfUrl} target="_blank" rel="noopener noreferrer">
-                  Scryfall
-                  <ExternalLink className="size-3.5" />
-                </a>
-              </Button>
+            {/* Footer actions & external links */}
+            <div className="mt-auto space-y-2.5 pt-2">
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    onClose();
+                    onSimilar(card.name);
+                  }}
+                  className="gap-1.5"
+                >
+                  <Sparkles className="size-3.5" />
+                  Find Similar
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={async () => {
+                    if (await copyToClipboard(card.name)) toast.success(`Copied "${card.name}"`);
+                  }}
+                  className="gap-1.5"
+                >
+                  <Copy className="size-3.5" />
+                  Copy Name
+                </Button>
+              </div>
+
+              <div className="space-y-1.5 border-t border-border/60 pt-2.5">
+                <div className="text-[11px] font-medium text-muted-foreground">Open card on</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {externalLinks.map((link) => (
+                    <Button
+                      key={link.label}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      asChild
+                      className="h-7 gap-1 px-2 text-xs"
+                    >
+                      <a href={link.href} target="_blank" rel="noopener noreferrer">
+                        {link.label}
+                        <ExternalLink className="size-3 text-muted-foreground" />
+                      </a>
+                    </Button>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
         </div>

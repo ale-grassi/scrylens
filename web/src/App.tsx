@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   Bookmark,
   ChevronDown,
   ChevronUp,
@@ -36,6 +37,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { CardDetailModal } from "@/components/CardDetailModal";
 import { CardGridSkeleton, CardResultsView } from "@/components/CardGrid";
+import { CardPreviewProvider } from "@/components/CardHoverPreview";
 import { DeckGapsView } from "@/components/DeckGapsView";
 import { ManaSymbols } from "@/components/ManaText";
 import { TagsView } from "@/components/TagsView";
@@ -59,6 +61,7 @@ import {
   writeStateToUrl,
 } from "@/lib/deckCodec";
 import { buildCommanderEdhrecSpec, edhrecSpecsMatch, fetchEdhrecInput, MAX_EDHREC_PAGES } from "@/lib/edhrec";
+import { detectDeckUrl, normalizeImportedDeckText } from "@/lib/deckImport";
 import type {
   CardHit,
   CommittedDeck,
@@ -572,7 +575,7 @@ export function App() {
       try {
         await engine.ensureCombos();
         if (seq !== combosSeqRef.current) return;
-        const rep = await engine.call<DeckCombosReport>("check_combos", { deck: textToScan, limit: 30 });
+        const rep = await engine.call<DeckCombosReport>("check_combos", { deck: textToScan, limit: 200 });
         if (seq !== combosSeqRef.current) return;
         setDeckCombos(rep);
       } catch (err) {
@@ -590,27 +593,40 @@ export function App() {
 
   // Analyze deck text
   const analyzeDeckText = useCallback(
-    async (textToAnalyze: string, { fromHash = false }: { fromHash?: boolean } = {}): Promise<{ ok: boolean; err: string | null; deck: CommittedDeck | null }> => {
+    async (
+      textToAnalyze: string,
+      { fromHash = false, filename }: { fromHash?: boolean; filename?: string } = {}
+    ): Promise<{ ok: boolean; err: string | null; deck: CommittedDeck | null }> => {
       const trimmed = textToAnalyze.trim();
       if (!trimmed) {
         const msg = "Paste a decklist, try the sample deck, or load a file first.";
         engine.setEngineError(msg);
         return { ok: false, err: msg, deck: null };
       }
+      if (detectDeckUrl(trimmed)) {
+        engine.setEngineError("");
+        return { ok: false, err: null, deck: null };
+      }
+      const normalized = normalizeImportedDeckText(trimmed, filename);
+      const finalText = normalized.text.trim();
+      if (normalized.detectedFormat) {
+        setDeckText(finalText);
+        toast.success(`Imported ${normalized.detectedFormat} decklist.`);
+      }
       engine.setEngineError("");
       try {
         const [rep, cards] = await Promise.all([
-          engine.call<GapReport>("gaps", { deck: trimmed }),
-          engine.call<DeckCardsResponse>("deck_cards", { deck: trimmed }).catch(() => null),
+          engine.call<GapReport>("gaps", { deck: finalText }),
+          engine.call<DeckCardsResponse>("deck_cards", { deck: finalText }).catch(() => null),
         ]);
-        const committed: CommittedDeck = { text: trimmed, report: rep, cards };
+        const committed: CommittedDeck = { text: finalText, report: rep, cards };
         setCommittedDeck(committed);
         committedDeckRef.current = committed;
-        if (!fromHash && lastHashDeckRef.current !== null && trimmed !== lastHashDeckRef.current) {
+        if (!fromHash && lastHashDeckRef.current !== null && finalText !== lastHashDeckRef.current) {
           clearDeckHashFromUrl();
           lastHashDeckRef.current = null;
         }
-        runDeckCombos(trimmed);
+        runDeckCombos(finalText);
         if (!fromHash && (searchRef.current.useDeck || searchRef.current.no2c)) {
           executeDiscover(searchRef.current, discoverLimit, { deckOverride: committed });
         }
@@ -874,11 +890,11 @@ export function App() {
     updateSearch({ ci: nextCi }, { push: false });
   };
 
-  const handleLoadDeckFile = async (text: string): Promise<string | null> => {
+  const handleLoadDeckFile = async (text: string, filename?: string): Promise<string | null> => {
     setDeckText(text);
     clearDeckHashFromUrl();
     lastHashDeckRef.current = null;
-    const res = await analyzeDeckText(text);
+    const res = await analyzeDeckText(text, { filename });
     return res.err;
   };
 
@@ -1248,7 +1264,20 @@ export function App() {
     );
   }, [discoverError, executeDiscover, rxError, search, updateSearch]);
 
+  const resolveHoverCard = useCallback(
+    async (name: string): Promise<CardHit | null> => {
+      if (!engine.isReady) return null;
+      try {
+        return await engine.call<CardHit>("card_detail", { card: name });
+      } catch {
+        return null;
+      }
+    },
+    [engine]
+  );
+
   return (
+    <CardPreviewProvider resolveCardDetail={resolveHoverCard}>
       <Tabs
         value={activeTab}
         onValueChange={handleTabChange}
@@ -1350,62 +1379,99 @@ export function App() {
           </div>
         )}
 
-        {/* Active Deck Context Bar (only shown on non-Deck tabs to avoid duplicating the Deck header!) */}
-        {committedDeck && activeTab !== "deck" && (
-          <div id="active-deck-bar" className="border-b bg-secondary/40 px-4 py-2 text-xs">
-            <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <strong className="text-foreground">
-                  {committedDeck.report.commanders.join(" + ") || "Loaded Deck"}
-                </strong>
-                <ManaSymbols
-                  text={committedDeck.report.color_identity.split("").map((c) => `{${c}}`).join("")}
-                />
-                <span className="text-muted-foreground">
-                  · {committedDeck.report.composition.total} cards
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant={search.useDeck ? "secondary" : "outline"}
-                  size="sm"
-                  onClick={() =>
-                    updateSearch({
-                      useDeck: !search.useDeck,
-                      ...(!search.useDeck && committedDeck.report.color_identity
-                        ? { ci: committedDeck.report.color_identity }
-                        : {}),
-                    })
-                  }
-                  className="h-7 text-xs"
-                >
-                  {search.useDeck ? "Matching This Deck ✓" : "Match This Deck"}
-                </Button>
-                {deckCommanderEdhSpec && (
+        {/* Deck Context Bar (on non-Deck tabs): active Match My Deck toggle, or disabled prompt when no deck is loaded */}
+        {activeTab !== "deck" &&
+          (committedDeck ? (
+            <div id="active-deck-bar" className="border-b bg-secondary/40 px-4 py-2 text-xs">
+              <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <strong className="text-foreground">
+                    {committedDeck.report.commanders.join(" + ") || "Loaded Deck"}
+                  </strong>
+                  <ManaSymbols
+                    text={committedDeck.report.color_identity.split("").map((c) => `{${c}}`).join("")}
+                  />
+                  <span className="text-muted-foreground">
+                    · {committedDeck.report.composition.total} cards
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
                   <Button
                     type="button"
-                    variant={isDeckEdhrecActive ? "secondary" : "outline"}
+                    variant={search.useDeck ? "secondary" : "outline"}
                     size="sm"
-                    aria-pressed={isDeckEdhrecActive}
-                    title="Fetch live community card picks from EDHREC.com for this commander and blend them into search results"
-                    onClick={handleToggleDeckBarEdhrec}
-                    className="h-7 gap-1 text-xs"
+                    onClick={() =>
+                      updateSearch({
+                        useDeck: !search.useDeck,
+                        ...(!search.useDeck && committedDeck.report.color_identity
+                          ? { ci: committedDeck.report.color_identity }
+                          : {}),
+                      })
+                    }
+                    className="h-7 text-xs"
                   >
-                    <Compass className="size-3" />
-                    {isDeckEdhrecActive ? "EDHREC Blended ✓" : "Include EDHREC"}
+                    {search.useDeck ? "Matching My Deck ✓" : "Match My Deck"}
                   </Button>
-                )}
-                <Button type="button" variant="ghost" size="sm" onClick={() => handleTabChange("deck")} className="h-7 text-xs">
-                  Back to Deck
-                </Button>
-                <Button type="button" variant="ghost" size="sm" onClick={handleClearDeck} className="h-7 text-xs text-muted-foreground">
-                  Clear
-                </Button>
+                  {deckCommanderEdhSpec && (
+                    <Button
+                      type="button"
+                      variant={isDeckEdhrecActive ? "secondary" : "outline"}
+                      size="sm"
+                      aria-pressed={isDeckEdhrecActive}
+                      title="Fetch live community card picks from EDHREC.com for this commander and blend them into search results"
+                      onClick={handleToggleDeckBarEdhrec}
+                      className="h-7 gap-1 text-xs"
+                    >
+                      <Compass className="size-3" />
+                      {isDeckEdhrecActive ? "EDHREC Blended ✓" : "Include EDHREC"}
+                    </Button>
+                  )}
+                  <Button type="button" variant="ghost" size="sm" onClick={() => handleTabChange("deck")} className="h-7 text-xs">
+                    Back to Deck
+                  </Button>
+                  <Button type="button" variant="ghost" size="sm" onClick={handleClearDeck} className="h-7 text-xs text-muted-foreground">
+                    Clear
+                  </Button>
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          ) : (
+            <div
+              id="no-deck-bar"
+              className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs"
+            >
+              <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300">
+                  <AlertTriangle className="size-3.5 shrink-0" />
+                  <span>
+                    <strong>No deck loaded</strong> — load your deck to enable{" "}
+                    <strong>Match My Deck</strong> for fine-grained synergy suggestions and combo checks.
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled
+                    title="Load your deck first to enable Match My Deck for fine-grained suggestions"
+                    className="h-7 text-xs"
+                  >
+                    Match My Deck
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => handleTabChange("deck")}
+                    className="h-7 text-xs"
+                  >
+                    Load My Deck
+                  </Button>
+                </div>
+              </div>
+            </div>
+          ))}
 
         {/* Main Content */}
         <main className="mx-auto w-full max-w-7xl flex-1 px-3 py-4 sm:px-5 sm:py-5">
@@ -1753,15 +1819,36 @@ export function App() {
                               />
                               First printings only (skip reprints)
                             </label>
-                            {committedDeck && (
-                              <label className="flex cursor-pointer items-center gap-2 text-xs">
+                            <div className="space-y-1">
+                              <label
+                                className={cn(
+                                  "flex items-center gap-2 text-xs",
+                                  committedDeck ? "cursor-pointer" : "cursor-not-allowed text-muted-foreground opacity-75"
+                                )}
+                              >
                                 <Checkbox
-                                  checked={search.useDeck}
-                                  onCheckedChange={(v) => updateSearch({ useDeck: v === true })}
+                                  checked={Boolean(committedDeck && search.useDeck)}
+                                  disabled={!committedDeck}
+                                  onCheckedChange={(v) => {
+                                    if (!committedDeck) return;
+                                    updateSearch({ useDeck: v === true });
+                                  }}
                                 />
-                                Exclude &amp; rank for active deck
+                                Match My Deck (skip current cards &amp; rank by synergy)
                               </label>
-                            )}
+                              {!committedDeck && (
+                                <p className="pl-6 text-[11px] text-amber-700 dark:text-amber-400">
+                                  Load your deck first for fine-grained suggestions.{" "}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleTabChange("deck")}
+                                    className="underline underline-offset-2 hover:text-foreground"
+                                  >
+                                    Load My Deck
+                                  </button>
+                                </p>
+                              )}
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -2423,6 +2510,7 @@ export function App() {
 
         <Toaster theme={theme} position="bottom-center" />
       </Tabs>
+    </CardPreviewProvider>
   );
 }
 

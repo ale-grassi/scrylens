@@ -597,6 +597,24 @@ mod tests {
 
         assert!(gaps::parse_decklist_text("999999999 Sol Ring\n").is_err());
         assert!(gaps::parse_decklist_text("0 Sol Ring\n").is_err());
+
+        // Moxfield MTGO export: mainboard -> SIDEBOARD: -> blank -> trailing Commander
+        let mox_sb = "1 Sol Ring\n1 Arcane Signet\n\nSIDEBOARD:\n1 The One Ring\n\n1 Kaalia of the Vast\n";
+        let dm = gaps::parse_decklist_text(mox_sb).unwrap();
+        assert_eq!(dm.commanders, vec!["Kaalia of the Vast"]);
+        assert_eq!(dm.mainboard.len(), 2);
+
+        // ManaBox [COMMANDER] + [CREATURES] + [ARTIFACTS]
+        let mb = "[COMMANDER]\n1 Kaalia of the Vast (2X2) 235\n[CREATURES]\n1 Avacyn, Angel of Hope\n[ARTIFACTS]\n1 Sol Ring\n[SIDEBOARD]\n1 The One Ring\n";
+        let dmb = gaps::parse_decklist_text(mb).unwrap();
+        assert_eq!(dmb.commanders, vec!["Kaalia of the Vast"]);
+        assert_eq!(dmb.mainboard.len(), 2);
+
+        // Deckstats inline #!Commander
+        let ds = "1 Kaalia of the Vast #!Commander\n1 Sol Ring\n";
+        let dds = gaps::parse_decklist_text(ds).unwrap();
+        assert_eq!(dds.commanders, vec!["Kaalia of the Vast"]);
+        assert_eq!(dds.mainboard.len(), 1);
     }
 
     fn write_str_col(vals: &[&str]) -> Vec<u8> {
@@ -849,8 +867,8 @@ mod tests {
         assert!(rep.missing_from_oracle.is_empty());
         assert!(rep.legality_issues.iter().any(|s| s.contains("not Commander-legal")));
 
-        // Build a synthetic SLCB v1 buffer for the 3-card test pack:
-        // Variant 0: 2-card exact combo [0: Tymna, 1: Gixian Puppeteer], bracket E (3), pop=500, res="Infinite lifeloss"
+        // Build a synthetic SLCB v2 buffer for the 3-card test pack:
+        // Variant 0: 2-card exact combo [0: Tymna, 1: Gixian Puppeteer], bracket E (3), pop=500, salt=1.8, res="Infinite lifeloss"
         // Variant 1: 2-card template combo [0: Tymna, 2: Ominous Seas], tid0=42 (conditional)
         // Variant 2: 2-card exact combo [0: Tymna, 2: Ominous Seas] (off-color U for Tymna WB!)
         let mut slcb = Vec::new();
@@ -874,6 +892,9 @@ mod tests {
         slcb.extend_from_slice(&[0u8, 0u8, 0u8]); // cmdr_bits
         for pop in [500u16, 100u16, 50u16] {
             slcb.extend_from_slice(&pop.to_le_bytes());
+        }
+        for salt_x100 in [180u16, 0u16, 0u16] {
+            slcb.extend_from_slice(&salt_x100.to_le_bytes());
         }
         for rid in [0u16, 0u16, 0u16] {
             slcb.extend_from_slice(&rid.to_le_bytes());
@@ -911,6 +932,7 @@ mod tests {
         assert_eq!(crep2.present_count, 1);
         assert_eq!(crep2.two_card_present_count, 1);
         assert_eq!(crep2.present[0].bracket_tag, "E");
+        assert_eq!(crep2.present[0].salt, Some(1.8));
 
         // Discover & Find with exclude_two_card_combos=true excludes Gixian Puppeteer BEFORE top-K
         let no2c_req = QueryRequest {

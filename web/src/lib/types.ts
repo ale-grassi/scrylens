@@ -162,6 +162,7 @@ export interface ComboHit {
   result: string;
   bracket_tag: string;
   popularity: number;
+  salt?: number | null;
   has_template: boolean;
   has_notable_prereq: boolean;
   state: "present" | "conditional" | "one_card_away";

@@ -1,4 +1,4 @@
-//! Local Commander Spellbook binary combo engine (`SLCB` v1) — ~1 ms deck & 2-card completion scans in WASM.
+//! Local Commander Spellbook binary combo engine (`SLCB` v2) — ~1 ms deck & 2-card completion scans in WASM.
 
 use crate::gaps::parse_decklist_text;
 use crate::pack::Pack;
@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
 pub const SLCB_MAGIC: &[u8; 4] = b"SLCB";
-pub const SLCB_VERSION: u32 = 1;
+pub const SLCB_VERSION: u32 = 2;
 const SLCB_HEADER_LEN: usize = 44;
 
 pub const FLAG_HAS_TEMPLATE: u8 = 1 << 0;
@@ -38,6 +38,7 @@ pub struct ComboIndex {
     pub flags: Vec<u8>,
     pub cmdr_bits: Vec<u8>,
     pub pops: Vec<u16>,
+    pub salts_x100: Vec<u16>,
     pub rids: Vec<u16>,
     pub t0s: Vec<u16>,
     pub t1s: Vec<u16>,
@@ -53,6 +54,8 @@ pub struct ComboHitOut {
     pub result: String,
     pub bracket_tag: String,
     pub popularity: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub salt: Option<f64>,
     pub has_template: bool,
     pub has_notable_prereq: bool,
     pub state: &'static str,
@@ -186,6 +189,7 @@ impl ComboIndex {
         let flags = c.take(n_variants)?.to_vec();
         let cmdr_bits = c.take(n_variants)?.to_vec();
         let pops = c.read_u16_vec(n_variants)?;
+        let salts_x100 = c.read_u16_vec(n_variants)?;
         let rids = c.read_u16_vec(n_variants)?;
         let t0s = c.read_u16_vec(n_variants)?;
         let t1s = c.read_u16_vec(n_variants)?;
@@ -220,6 +224,7 @@ impl ComboIndex {
             flags,
             cmdr_bits,
             pops,
+            salts_x100,
             rids,
             t0s,
             t1s,
@@ -405,6 +410,7 @@ impl ComboIndex {
                 } else {
                     format!("https://commanderspellbook.com/combo/{vid}/")
                 };
+                let sx = self.salts_x100[i];
                 ComboHitOut {
                     id: vid,
                     url,
@@ -413,6 +419,7 @@ impl ComboIndex {
                     result: self.results[self.rids[i] as usize].clone(),
                     bracket_tag: bracket_str((fl >> 4) & 0x0F).to_string(),
                     popularity: self.pops[i],
+                    salt: if sx > 0 { Some((sx as f64) / 100.0) } else { None },
                     has_template: has_tpl,
                     has_notable_prereq: (fl & FLAG_HAS_NOTABLE_PREREQ) != 0,
                     state,

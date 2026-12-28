@@ -11,6 +11,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { useCardPreview } from "@/components/CardHoverPreview";
 import { ManaSymbols } from "@/components/ManaText";
 import { copyToClipboard } from "@/lib/deckCodec";
 import type { TriageDecision, TriageRecord } from "@/lib/types";
@@ -44,6 +45,7 @@ function SavedCardRow({
   onDecide: TriageSheetProps["onDecide"];
   onInspectCard: (name: string, trigger: HTMLElement | null) => void;
 }) {
+  const preview = useCardPreview();
   const [reason, setReason] = useState(item.reason || "");
   const draftRef = useRef(reason);
   const savedRef = useRef(item.reason || "");
@@ -75,7 +77,16 @@ function SavedCardRow({
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <button
             type="button"
-            onClick={(e) => onInspectCard(item.name, e.currentTarget)}
+            onClick={(e) => {
+              preview?.hidePreview();
+              onInspectCard(item.name, e.currentTarget);
+            }}
+            onPointerEnter={(e) => {
+              if (e.pointerType !== "touch") {
+                preview?.showPreview(item.name, e.currentTarget.getBoundingClientRect());
+              }
+            }}
+            onPointerLeave={() => preview?.hidePreview()}
             className="text-left text-sm font-semibold text-foreground hover:underline"
           >
             {item.name}

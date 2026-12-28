@@ -19,10 +19,14 @@ pub struct ParsedDeck {
 
 fn clean_card_name(raw: &str) -> (String, bool) {
     let mut s = raw.trim();
+    let mut is_cmdr = false;
     if let Some(pos) = s.find(" #") {
+        let tail = s[pos + 2..].trim();
+        if tail.to_ascii_lowercase().starts_with("!commander") {
+            is_cmdr = true;
+        }
         s = s[..pos].trim();
     }
-    let mut is_cmdr = false;
     if let Some(tail) = s.get(s.len().saturating_sub(6)..) {
         if tail.eq_ignore_ascii_case("*cmdr*") {
             is_cmdr = true;
@@ -98,7 +102,7 @@ fn is_section_header(line: &str) -> Option<&'static str> {
     match base.to_ascii_lowercase().as_str() {
         "commander" | "commanders" => Some("commander"),
         "deck" | "main" | "mainboard" | "maindeck" => Some("main"),
-        "about" | "sideboard" | "maybeboard" | "companion" | "metadata" => Some("skip"),
+        "about" | "sideboard" | "maybeboard" | "considering" | "tokens" | "companion" | "metadata" => Some("skip"),
         _ => None,
     }
 }
@@ -110,6 +114,10 @@ pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
     let mut section = "main";
     let mut saw_forge = false;
     let mut cmdr_in_sec = false;
+    let mut skipped_in_sec = false;
+    let mut post_skip_cards: Vec<String> = Vec::new();
+    let mut saw_blank_in_main = false;
+    let mut main_block_start = 0usize;
 
     for raw_line in cleaned.lines() {
         let line = raw_line.trim();
@@ -117,6 +125,15 @@ pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
             if section == "commander" && cmdr_in_sec && !saw_forge {
                 section = "main";
                 cmdr_in_sec = false;
+            } else if section == "skip" && skipped_in_sec && !saw_forge {
+                section = "post_skip";
+                skipped_in_sec = false;
+                post_skip_cards.clear();
+            } else if section == "post_skip" && !post_skip_cards.is_empty() {
+                post_skip_cards.clear();
+            } else if section == "main" && !mainboard.is_empty() && !saw_forge {
+                saw_blank_in_main = true;
+                main_block_start = mainboard.len();
             }
             continue;
         }
@@ -127,9 +144,13 @@ pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
             let sec = line[1..line.len() - 1].trim().to_ascii_lowercase();
             saw_forge = true;
             cmdr_in_sec = false;
+            skipped_in_sec = false;
+            post_skip_cards.clear();
             section = match sec.as_str() {
                 "commander" | "commanders" => "commander",
-                "main" | "mainboard" | "deck" => "main",
+                "main" | "mainboard" | "deck" | "creatures" | "creature" | "artifacts" | "artifact"
+                | "enchantments" | "enchantment" | "instants" | "instant" | "sorceries" | "sorcery"
+                | "planeswalkers" | "planeswalker" | "lands" | "land" | "battles" | "battle" | "spells" => "main",
                 _ => "skip",
             };
             continue;
@@ -137,9 +158,15 @@ pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
         if let Some(sec) = is_section_header(line) {
             section = sec;
             cmdr_in_sec = false;
+            skipped_in_sec = false;
+            post_skip_cards.clear();
             continue;
         }
-        if line.starts_with("//") || section == "skip" {
+        if line.starts_with("//") {
+            continue;
+        }
+        if section == "skip" {
+            skipped_in_sec = true;
             continue;
         }
         let low_start = line.to_ascii_lowercase();
@@ -147,6 +174,17 @@ pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
             continue;
         }
         if saw_forge && line.contains('=') && parse_qty_prefix(line).is_none() {
+            continue;
+        }
+        if section == "post_skip" {
+            if let Some((qty, rest)) = parse_qty_prefix(line) {
+                if (1..=MAX_CARD_QTY).contains(&qty) {
+                    let (name, _) = clean_card_name(rest);
+                    for _ in 0..qty {
+                        post_skip_cards.push(name.clone());
+                    }
+                }
+            }
             continue;
         }
 
@@ -214,6 +252,22 @@ pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
             continue;
         }
         return Err(format!("Unparseable decklist line: '{line}'"));
+    }
+
+    // Moxfield fallback: promote trailing 1-2 unique card block as Commander(s) when no explicit Commander header was present
+    if commanders.is_empty() && !mainboard.is_empty() {
+        let uniq_ps: HashSet<&str> = post_skip_cards.iter().map(String::as_str).collect();
+        if (1..=2).contains(&post_skip_cards.len()) && uniq_ps.len() == post_skip_cards.len() {
+            commanders.extend(post_skip_cards);
+        } else if saw_blank_in_main && mainboard.len() >= 50 {
+            let tail = &mainboard[main_block_start..];
+            let uniq_tail: HashSet<&str> = tail.iter().map(|(nm, _)| nm.as_str()).collect();
+            if (1..=2).contains(&tail.len()) && uniq_tail.len() == tail.len() {
+                for (nm, _) in mainboard.drain(main_block_start..) {
+                    commanders.push(nm);
+                }
+            }
+        }
     }
 
     Ok(ParsedDeck { commanders, mainboard })

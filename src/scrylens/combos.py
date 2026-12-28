@@ -14,8 +14,8 @@ from .cards import base_name, card_cache_key, filter_commander_paper_cards
 from .config import USER_AGENT, CachePaths, atomic_write_bytes
 
 SLCB_MAGIC = b"SLCB"
-SLCB_VERSION = 1
-SLCB_BUILDER_VERSION = 1
+SLCB_VERSION = 2
+SLCB_BUILDER_VERSION = 2
 SPELLBOOK_VARIANTS_URL = "https://json.commanderspellbook.com/variants.json.gz"
 
 FLAG_HAS_TEMPLATE = 1 << 0
@@ -135,7 +135,7 @@ def build_slcb_bytes(
     sb_card_ids = [0] * n_cards
     res_to_id: dict[str, int] = {}
     res_list: list[str] = []
-    rows: list[tuple[int, int, list[int], int, int, int, int, int]] = []
+    rows: list[tuple[int, int, list[int], int, int, int, int, int, int]] = []
     skipped_unmapped = 0
 
     for v in variants:
@@ -199,7 +199,9 @@ def build_slcb_bytes(
             res_list.append(rname)
 
         pop = max(0, min(65535, int(v.get("popularity") or 0)))
-        rows.append((len(cidxs), -pop, cidxs, fl, cmask, rid, tid0, tid1))
+        raw_salt = v.get("salt")
+        salt_x100 = max(0, min(65535, int(round(float(raw_salt) * 100)))) if raw_salt is not None else 0
+        rows.append((len(cidxs), -pop, cidxs, fl, cmask, rid, tid0, tid1, salt_x100))
 
     # Sort by piece count ascending (2-card combos first!), then popularity descending
     rows.sort(key=lambda r: (r[0], r[1], r[2]))
@@ -209,16 +211,18 @@ def build_slcb_bytes(
     flags = bytearray(n_variants)
     cmdr_bits = bytearray(n_variants)
     pops: list[int] = []
+    salts_x100: list[int] = []
     rids: list[int] = []
     t0s: list[int] = []
     t1s: list[int] = []
     piece_cards: list[int] = []
     n_two_card = 0
-    for i, (np_i, neg_pop, cidxs, fl, cmask, rid, tid0, tid1) in enumerate(rows):
+    for i, (np_i, neg_pop, cidxs, fl, cmask, rid, tid0, tid1, sx100) in enumerate(rows):
         n_pieces[i] = np_i
         flags[i] = fl
         cmdr_bits[i] = cmask
         pops.append(-neg_pop)
+        salts_x100.append(sx100)
         rids.append(rid)
         t0s.append(tid0)
         t1s.append(tid1)
@@ -246,6 +250,7 @@ def build_slcb_bytes(
         + bytes(flags)
         + bytes(cmdr_bits)
         + struct.pack(f"<{n_variants}H", *pops)
+        + struct.pack(f"<{n_variants}H", *salts_x100)
         + struct.pack(f"<{n_variants}H", *rids)
         + struct.pack(f"<{n_variants}H", *t0s)
         + struct.pack(f"<{n_variants}H", *t1s)
@@ -298,6 +303,8 @@ class LocalComboIndex:
         self.cmdr_bits = raw_bytes[pos : pos + n_variants]
         pos += n_variants
         self.pops = struct.unpack_from(f"<{n_variants}H", raw_bytes, pos)
+        pos += n_variants * 2
+        self.salts_x100 = struct.unpack_from(f"<{n_variants}H", raw_bytes, pos)
         pos += n_variants * 2
         self.rids = struct.unpack_from(f"<{n_variants}H", raw_bytes, pos)
         pos += n_variants * 2
@@ -411,6 +418,7 @@ class LocalComboIndex:
             has_tpl = bool(fl & FLAG_HAS_TEMPLATE)
             btag = _CODE_TO_BRACKET.get((fl >> 4) & 0x0F, "")
             vid = self.variant_id(pieces, self.t0s[i], self.t1s[i])
+            sx100 = self.salts_x100[i]
             item = {
                 "id": vid,
                 "url": f"https://commanderspellbook.com/combo/{vid}/" if vid else "",
@@ -419,6 +427,7 @@ class LocalComboIndex:
                 "result": self.results[self.rids[i]],
                 "bracket_tag": btag,
                 "popularity": self.pops[i],
+                "salt": round(sx100 / 100.0, 2) if sx100 > 0 else None,
                 "has_template": has_tpl,
                 "has_notable_prereq": bool(fl & FLAG_HAS_NOTABLE_PREREQ),
                 "state": "conditional" if has_tpl else ("present" if missing == 0 else "one_card_away"),
