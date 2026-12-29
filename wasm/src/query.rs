@@ -456,8 +456,12 @@ fn score_bm25_light(
         let mut tf = [0.0f32; MAX_TERMS];
         let mut bg_hits = 0u8;
         let mut wc = 0u32;
-        scan_str(pack.names.get(i), 2.8, &mut tf, &mut bg_hits, &mut wc);
-        scan_str(pack.type_lines.get(i), 1.6, &mut tf, &mut bg_hits, &mut wc);
+        // Match SearchIndex (`build_rich_text`): index base card type + oracle text only
+        // (never card names or flavor subtypes, so slang queries like "mana rock" or "board wipe"
+        // cannot be hijacked by unrelated flavor words like "Rock Soldiers" or "Wipe Clean").
+        let type_line = pack.type_lines.get(i);
+        let base_type = type_line.split('—').next().unwrap_or(type_line);
+        scan_str(base_type, 1.0, &mut tf, &mut bg_hits, &mut wc);
         scan_str(pack.oracles.get(i), 1.0, &mut tf, &mut bg_hits, &mut wc);
         total_words += wc as u64;
         counted_docs += 1;
@@ -1167,20 +1171,22 @@ pub fn run_discover(
             .filter(|&(i, _)| vmask[i])
             .map(|(_, &v)| v)
             .fold(0.0f32, f32::max);
+        let lex_rel_w = if sidx_opt.is_some() { 0.15f32 } else { 0.35f32 };
+        let lex_ch_w = if sidx_opt.is_some() { 0.95f32 } else { 1.45f32 };
         for i in 0..pack.n_cards {
             if bm_max > 0.0 {
                 rel_score[i] += 0.50 * s_bm[i].max(0.0) / bm_max;
             }
             rel_score[i] += 0.25 * s_tf[i].max(0.0)
                 + s_pot.as_ref().map_or(0.0, |vp| 0.15 * vp[i].max(0.0))
-                + 0.15 * s_lex_tags[i].max(0.0)
+                + lex_rel_w * s_lex_tags[i].max(0.0)
                 + 0.10 * s_prf[i].max(0.0);
         }
         has_rel = true;
 
         for (cname, arr, w) in [
             ("concept_bm25", &s_bm, 1.5f32),
-            ("concept_tag_lex", &s_lex_tags, 0.95f32),
+            ("concept_tag_lex", &s_lex_tags, lex_ch_w),
             ("concept_tfidf", &s_tf, 0.90f32),
             ("concept_tag_prf", &s_prf, 0.40f32),
         ] {

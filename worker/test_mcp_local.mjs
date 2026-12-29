@@ -196,13 +196,24 @@ assert.ok(
   `Top hits for +1/+1 did not contain +1/+1: ${p1Search.top.map((c) => c.name)}`
 );
 
-// 10d. Parent-hierarchy queries (`mana rock`, `removal`) MUST return actual mana rocks / removal (P1 #4)
+// 10d. Parent-hierarchy & slang queries (`mana rock`, `board wipe`) MUST return actual mana rocks / wipes (P1 #4)
 const rockSearch = await (await callApi("GET", "/api/search?q=mana+rock&top=10")).json();
-assert.ok(
-  rockSearch.top.slice(0, 5).some((c) => (c.functional_tags || []).includes("mana-rock") || (c.type_line || "").includes("Artifact")),
-  `Expected mana rocks for 'mana rock', got: ${rockSearch.top.slice(0, 5).map((c) => c.name)}`
+const rockTop5 = rockSearch.top.slice(0, 5);
+const rockMatches = rockTop5.filter(
+  (c) => (c.functional_tags || []).some((t) => t.includes("mana-rock") || t.includes("mana-producer")) || (c.type_line || "").includes("Artifact")
 );
-assert.notEqual(rockSearch.top[0]?.name, "Boiling Rock Rioter", "Must not rank Boiling Rock Rioter #1 for mana rock");
+assert.ok(
+  rockMatches.length >= 4,
+  `Expected >=4/5 top hits for 'mana rock' to be mana rocks/artifacts, got: ${rockTop5.map((c) => c.name)}`
+);
+for (const bad of ["Boiling Rock Rioter", "Rock Soldiers", "Boiling Rock Prison"]) {
+  assert.ok(!rockTop5.some((c) => c.name === bad), `Must not rank ${bad} in top-5 for mana rock`);
+}
+const wipeSearch = await (await callApi("GET", "/api/search?q=board+wipe&top=5")).json();
+assert.ok(
+  !wipeSearch.top.some((c) => c.name === "Wipe Clean"),
+  `Must not rank single-target 'Wipe Clean' in top-5 for board wipe: ${wipeSearch.top.map((c) => c.name)}`
+);
 
 // 10e. `similar` in light mode MUST stay mechanical (no Synergy staple leak like Sol Ring on Swords to Plowshares! P2 #9)
 const simSwords = await (await callApi("GET", "/api/similar?cards=Swords+to+Plowshares&top=8")).json();
