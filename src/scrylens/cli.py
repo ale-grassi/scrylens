@@ -26,7 +26,7 @@ from .deck_sources import encode_deck_fragment, resolve_deck
 from .index import DEFAULT_POP_TIEBREAK_WEIGHT, CardSearchIndex
 from .tags import load_oracle_tags
 
-DEFAULT_PAGES_URL = "https://ale-grassi.github.io/scrylens/"
+DEFAULT_PAGES_URL = "https://scrylens.agras.si/"
 
 
 def _non_negative_int(value: str) -> int:

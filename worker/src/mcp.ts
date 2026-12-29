@@ -10,7 +10,7 @@ import { EngineError, type ScrylensWasmEngine } from "./engine.ts";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const SERVER_INFO = {
-  name: "scrylens-mcp",
+  name: "scrylens",
   title: "ScryLens — MTG Commander Search, Synergy & Combos",
   version: "0.3.0",
 };
@@ -28,6 +28,7 @@ export const MAX_SIMILAR_SEEDS = 12;
 const MAX_MCP_BATCH = 8;
 
 const DEFAULT_ALLOWED_MCP_ORIGINS = new Set([
+  "https://scrylens.agras.si",
   "https://ale-grassi.github.io",
   "https://claude.ai",
   "https://chatgpt.com",

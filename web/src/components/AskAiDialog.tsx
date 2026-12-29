@@ -90,7 +90,11 @@ function loadSavedWorkerBase(): string {
   } catch {
     // ignore storage errors
   }
-  return ENV_MCP_URL ? normalizeWorkerBase(ENV_MCP_URL) : "";
+  if (ENV_MCP_URL) return normalizeWorkerBase(ENV_MCP_URL);
+  if (typeof window !== "undefined" && window.location.hostname === "scrylens.agras.si") {
+    return window.location.origin;
+  }
+  return "";
 }
 
 export interface EffectiveBracketInfo {
@@ -536,7 +540,7 @@ export function AskAiDialog({
                         id="scrylens-worker-url"
                         value={workerInput}
                         onChange={(e) => handleWorkerInputChange(e.target.value)}
-                        placeholder="https://scrylens-mcp.<your-subdomain>.workers.dev"
+                        placeholder="https://scrylens.agras.si"
                         className="h-8 min-w-0 font-mono text-xs"
                       />
                       {cleanBase && (

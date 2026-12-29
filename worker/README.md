@@ -1,14 +1,15 @@
-# ScryLens Remote AI Gateway (Cloudflare Worker)
+# ScryLens Unified Edge Gateway (`https://scrylens.agras.si`)
 
-Stateless **Streamable HTTP MCP (`2025-03-26`)** + **zero-auth public HTTP REST API** (`/llms.txt`, `/openapi.json`, `/api/*`) powered by the compiled `scrylens_wasm.wasm` Rust engine.
+Serves the **ScryLens Rust/WASM Web UI** (`/`), stateless **Streamable HTTP MCP (`2025-03-26`)** (`/mcp`), and **zero-auth public HTTP REST API** (`/llms.txt`, `/openapi.json`, `/api/*`) on a single clean domain powered by the compiled `scrylens_wasm.wasm` Rust engine.
 
 - **Measured WASM linear memory:** **30.75 MiB** constant across every endpoint (`card`, `search`, `similar`, `gaps`, `combos`, `discover`, `deck`, and all 8 MCP tools) — uses a zero-build Pack-direct lexical + Tag-IDF + `Synergy-192 v3` (`B2_attn4`) fast path so even **Cloudflare Workers Free ($0/mo)** runs every route cleanly without building the multi-second browser TF-IDF index.
-- **Daily fresh data:** Fetches the daily static pack (`manifest.json`, `pack-*.bin.gz`, `synergy-*.bin.gz`, `combos-*.bin.gz`) directly from your GitHub Pages deployment with automatic stale fallback and per-artifact retry.
+- **Daily fresh data:** Edge-caches the daily static Web UI & packs (`manifest.json`, `pack-*.bin.gz`, `synergy-*.bin.gz`, `combos-*.bin.gz`) directly from GitHub Pages with automatic stale fallback and per-artifact retry.
 
 ## Endpoints
 
 | Endpoint | Purpose |
 |---|---|
+| `GET /` | ScryLens interactive Web UI (or JSON discovery doc when `Accept: application/json`) |
 | `POST /mcp` | Streamable HTTP MCP (`2025-03-26`) for Antigravity (AGY), Claude, ChatGPT, Cursor |
 | `GET /llms.txt` | Plain-text agent guide so any web-capable AI chat can query ScryLens with one link |
 | `GET /openapi.json` | OpenAPI 3.1 schema (with full `requestBody` schemas) for ChatGPT Custom GPT Actions |
@@ -18,6 +19,7 @@ Stateless **Streamable HTTP MCP (`2025-03-26`)** + **zero-auth public HTTP REST 
 | `GET /api/deck?d=<#deck fragment>` | Decode & audit any ScryLens share link (`Cache-Control: private, no-store`) |
 | `POST /api/gaps` / `/api/combos` / `/api/discover` | Full deck audit (December 2026 Brackets), Spellbook combos, and Synergy whole-deck discovery |
 | `GET /health` (`?warm=1`) | Isolate health, loaded model dim/version, and measured WASM memory |
+| `GET /gateway` | Compact HTML/JSON AI gateway setup card |
 
 ## Deploy
 

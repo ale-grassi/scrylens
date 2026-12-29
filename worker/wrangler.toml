@@ -1,10 +1,14 @@
-name = "scrylens-mcp"
+name = "scrylens"
 main = "src/index.ts"
 compatibility_date = "2025-04-01"
-workers_dev = true
+workers_dev = false
+
+[[routes]]
+pattern = "scrylens.agras.si"
+custom_domain = true
 
 [vars]
-# Base URL of your ScryLens static GitHub Pages bundle containing manifest.json + daily packs
+# Upstream static GitHub Pages bundle containing the Web UI + daily manifest/packs
 PAGES_BASE_URL = "https://ale-grassi.github.io/scrylens"
 # How long an isolate caches the loaded WASM pack/synergy/combos before re-checking manifest.json (seconds)
 CACHE_TTL_SECONDS = "21600"
