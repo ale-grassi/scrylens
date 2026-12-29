@@ -69,9 +69,6 @@ export function useScrylensWorker(options: { onSynergyReady?: () => void } = {})
       if (!w || !packReadyRef.current) {
         return Promise.reject(new Error("Card pack is still loading — please wait a second."));
       }
-      if (!indexReadyRef.current) {
-        return Promise.reject(new Error("Search index is still building (~1–2s) — please wait."));
-      }
       const id = ++seqRef.current;
       return new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -93,8 +90,8 @@ export function useScrylensWorker(options: { onSynergyReady?: () => void } = {})
   /** Download & mount the local Spellbook combo pack with its own network timeout (never restarts WASM on slow network). */
   const ensureCombos = useCallback((): Promise<void> => {
     const w = workerRef.current;
-    if (!w || !indexReadyRef.current) {
-      return Promise.reject(new Error("Search index is still building — please wait."));
+    if (!w || !packReadyRef.current) {
+      return Promise.reject(new Error("Card pack is still loading — please wait a second."));
     }
     const id = ++seqRef.current;
     return new Promise<void>((resolve, reject) => {
@@ -113,7 +110,7 @@ export function useScrylensWorker(options: { onSynergyReady?: () => void } = {})
 
   /** Silently load our built-in Synergy model in the background (cached permanently in browser Cache API). */
   const loadSynergyBackground = useCallback(() => {
-    if (!indexReadyRef.current || !workerRef.current) return;
+    if (!packReadyRef.current || !workerRef.current) return;
     if (!manifestRef.current?.models?.synergy) return;
     workerRef.current.postMessage({ type: "load_synergy" });
   }, []);
@@ -154,7 +151,17 @@ export function useScrylensWorker(options: { onSynergyReady?: () => void } = {})
         setManifest(msg.manifest);
         manifestRef.current = msg.manifest;
         setStatusText(`${msg.meta.n_cards.toLocaleString()} cards`);
-        setStatusDetail("indexing…");
+        setStatusDetail("warming full index…");
+        if (restartCountRef.current === 0) {
+          setEngineError("");
+        } else {
+          stableTimerRef.current = setTimeout(() => {
+            restartCountRef.current = 0;
+            stableTimerRef.current = null;
+          }, 15000);
+        }
+        // Unlock the app immediately on pack_ready (~250ms) using zero-build WASM fast path!
+        setReadyCount((c) => c + 1);
       } else if (msg.type === "ready") {
         indexReadyRef.current = true;
         const dt = (msg.meta.oracle_updated_at || msg.meta.built_at || "").slice(0, 10);
@@ -164,16 +171,10 @@ export function useScrylensWorker(options: { onSynergyReady?: () => void } = {})
         manifestRef.current = msg.manifest;
         setStatusText(`${msg.meta.n_cards.toLocaleString()} cards`);
         setStatusDetail(`updated ${dt}`);
-
-        if (restartCountRef.current === 0) {
-          setEngineError("");
-        } else {
-          stableTimerRef.current = setTimeout(() => {
-            restartCountRef.current = 0;
-            stableTimerRef.current = null;
-          }, 15000);
+        if (!packReadyRef.current) {
+          packReadyRef.current = true;
+          setReadyCount((c) => c + 1);
         }
-        setReadyCount((c) => c + 1);
       } else if (msg.type === "synergy_ready") {
         setSynergyReady(true);
         onSynergyReadyRef.current?.();
@@ -263,7 +264,8 @@ export function useScrylensWorker(options: { onSynergyReady?: () => void } = {})
       engineError,
       setEngineError,
       allTags,
-      isReady: status === "ready",
+      isReady: status === "ready" || status === "indexing",
+      isFullyIndexed: status === "ready",
       readyCount,
       synergyReady,
       call,

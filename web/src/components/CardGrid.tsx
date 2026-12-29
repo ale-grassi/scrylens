@@ -70,6 +70,7 @@ function GridCardTile({
   card,
   index,
   isSaved,
+  inDeck,
   onOpen,
   onSimilar,
   onToggleSave,
@@ -77,6 +78,7 @@ function GridCardTile({
   card: CardHit;
   index: number;
   isSaved: boolean;
+  inDeck: boolean;
   onOpen: (index: number, trigger: HTMLElement | null) => void;
   onSimilar: (cardName: string) => void;
   onToggleSave: (card: CardHit) => void;
@@ -89,7 +91,8 @@ function GridCardTile({
 
   // Only render metadata that is NOT already printed on the card image itself
   const hasOverlayBadges = Boolean(
-    card.sim != null ||
+    inDeck ||
+      card.sim != null ||
       edhBadge ||
       card.game_changer ||
       card.is_new_release ||
@@ -149,6 +152,15 @@ function GridCardTile({
       <div className="flex flex-col gap-1.5 p-2">
         {hasOverlayBadges && (
           <div className="flex flex-wrap gap-1">
+            {inDeck && (
+              <Badge
+                variant="outline"
+                title="Already in your loaded Commander deck"
+                className="border-emerald-500/50 bg-emerald-500/15 px-1.5 py-0 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+              >
+                In Deck
+              </Badge>
+            )}
             {card.sim != null && (
               <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
                 {Math.round(card.sim * 100)}% similar
@@ -232,6 +244,7 @@ function ListCardRow({
   card,
   index,
   isSaved,
+  inDeck,
   onOpen,
   onSimilar,
   onToggleSave,
@@ -240,6 +253,7 @@ function ListCardRow({
   card: CardHit;
   index: number;
   isSaved: boolean;
+  inDeck: boolean;
   onOpen: (index: number, trigger: HTMLElement | null) => void;
   onSimilar: (cardName: string) => void;
   onToggleSave: (card: CardHit) => void;
@@ -304,6 +318,15 @@ function ListCardRow({
           </button>
           <ManaSymbols text={card.mana_cost} className="text-sm" />
           <span className="text-xs text-muted-foreground">{metaBits.join(" · ")}</span>
+          {inDeck && (
+            <Badge
+              variant="outline"
+              title="Already in your loaded Commander deck"
+              className="border-emerald-500/50 bg-emerald-500/15 px-1.5 py-0 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+            >
+              In Deck
+            </Badge>
+          )}
           {card.game_changer && (
             <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
               Game Changer
@@ -404,6 +427,7 @@ export const CardResultsView = memo(function CardResultsView({
   cards,
   viewMode,
   getRecord,
+  deckCardKeys,
   onOpen,
   onSimilar,
   onDecide,
@@ -413,6 +437,7 @@ export const CardResultsView = memo(function CardResultsView({
   cards: CardHit[];
   viewMode: ViewMode;
   getRecord: (name: string) => TriageRecord | undefined;
+  deckCardKeys?: Set<string>;
   onOpen: (index: number, trigger: HTMLElement | null) => void;
   onSimilar: (cardName: string) => void;
   onDecide: (card: CardHit, decision: TriageDecision) => void;
@@ -447,6 +472,7 @@ export const CardResultsView = memo(function CardResultsView({
             card={card}
             index={idx}
             isSaved={isCardSaved(card.name)}
+            inDeck={Boolean(deckCardKeys?.has(cardKey(card.name)))}
             onOpen={onOpen}
             onSimilar={onSimilar}
             onToggleSave={handleToggleSave}
@@ -465,6 +491,7 @@ export const CardResultsView = memo(function CardResultsView({
           card={card}
           index={idx}
           isSaved={isCardSaved(card.name)}
+          inDeck={Boolean(deckCardKeys?.has(cardKey(card.name)))}
           onOpen={onOpen}
           onSimilar={onSimilar}
           onToggleSave={handleToggleSave}

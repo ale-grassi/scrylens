@@ -15,6 +15,28 @@ export interface DetectedDeckUrl {
   url: string;
   steps: string;
   reason: string;
+  canDirectImport?: boolean;
+}
+
+const DEFAULT_IMPORT_GATEWAY = "https://scrylens.agras.si";
+
+export async function fetchDecklistFromUrl(deckUrl: string): Promise<{ name: string; decklist: string; url: string }> {
+  const base =
+    typeof window !== "undefined" && window.location.hostname === "scrylens.agras.si"
+      ? window.location.origin
+      : DEFAULT_IMPORT_GATEWAY;
+  const endpoint = `${base}/api/import-deck?url=${encodeURIComponent(deckUrl.trim())}`;
+  const resp = await fetch(endpoint);
+  const data = (await resp.json().catch(() => ({}))) as {
+    name?: string;
+    decklist?: string;
+    url?: string;
+    error?: string;
+  };
+  if (!resp.ok || !data.decklist) {
+    throw new Error(data.error || `Failed to import deck from URL (HTTP ${resp.status}).`);
+  }
+  return { name: data.name || "", decklist: data.decklist, url: data.url || deckUrl };
 }
 
 export interface NormalizedDeckImport {
@@ -45,12 +67,18 @@ export function detectDeckUrl(raw: string): DetectedDeckUrl | null {
       };
     }
     if (host === "archidekt.com" || host === "www.archidekt.com") {
+      const hasDeckId = /^\/decks\/\d+(?:[/?#]|$)/i.test(u.pathname);
       return {
         provider: "archidekt",
         providerLabel: "Archidekt",
         url: candidate,
-        steps: 'Open the deck → click "Extras" / "Export" → "Copy" (Text or CSV), then click Paste & Analyze below.',
-        reason: "Archidekt blocks cross-origin browser fetches from static sites (CORS restricted).",
+        steps: hasDeckId
+          ? 'Click "Import & Analyze" below to pull this public Archidekt deck directly, or export text/CSV.'
+          : 'Open the deck → click "Extras" / "Export" → "Copy" (Text or CSV), then click Paste & Analyze below.',
+        reason: hasDeckId
+          ? "Public Archidekt decks can be imported in 1 click via ScryLens."
+          : "Archidekt blocks cross-origin browser fetches from static sites (CORS restricted).",
+        canDirectImport: hasDeckId,
       };
     }
     if (host === "mtggoldfish.com" || host === "www.mtggoldfish.com") {

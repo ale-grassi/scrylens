@@ -30,7 +30,7 @@ import type { CommittedDeck, DeckCombosReport, SiteManifest, TriageRecord } from
 import { cn } from "@/lib/utils";
 
 type PromptPresetId = "upgrade" | "cuts" | "bracket" | "gameplan";
-type WorkerHealthState = "idle" | "checking" | "verified" | "unreachable";
+type WorkerHealthState = "idle" | "checking" | "warming" | "verified" | "unreachable";
 
 const PROMPT_PRESETS: Array<{
   id: PromptPresetId;
@@ -118,11 +118,12 @@ export interface EffectiveBracketInfo {
 interface AskAiDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  committedDeck: CommittedDeck;
+  committedDeck: CommittedDeck | null;
   deckCombos: DeckCombosReport | null;
-  effectiveBracket: EffectiveBracketInfo;
+  effectiveBracket: EffectiveBracketInfo | null;
   savedCards: TriageRecord[];
   manifest?: SiteManifest | null;
+  onGoToDeck?: () => void;
 }
 
 export function AskAiDialog({
@@ -133,6 +134,7 @@ export function AskAiDialog({
   effectiveBracket,
   savedCards,
   manifest,
+  onGoToDeck,
 }: AskAiDialogProps) {
   const [preset, setPreset] = useState<PromptPresetId>("upgrade");
   const [customGoal, setCustomGoal] = useState("");
@@ -164,11 +166,12 @@ export function AskAiDialog({
   const cardCountLabel = manifest?.n_cards ? manifest.n_cards.toLocaleString() : "32,650+";
 
   // Clear stale fragment immediately when deck text changes; re-encode cleanly
+  const deckTextVal = committedDeck?.text || "";
   useEffect(() => {
     setDeckFrag("");
-    if (!open) return;
+    if (!open || !deckTextVal) return;
     let cancelled = false;
-    encodeDeckFragment(committedDeck.text)
+    encodeDeckFragment(deckTextVal)
       .then((frag) => {
         if (!cancelled) setDeckFrag(frag);
       })
@@ -178,9 +181,9 @@ export function AskAiDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, committedDeck.text]);
+  }, [open, deckTextVal]);
 
-  // Verify Worker /health cleanly when dialog opens or Worker URL changes (honest Connected badge! U1)
+  // Verify Worker /health cleanly when dialog opens or Worker URL changes (checks ok && ready honestly! Opus P3)
   useEffect(() => {
     if (!open || !cleanBase) {
       setWorkerHealth("idle");
@@ -189,10 +192,27 @@ export function AskAiDialog({
     let cancelled = false;
     setWorkerHealth("checking");
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const timer = setTimeout(() => ctrl.abort(), 8000);
     fetch(`${cleanBase}/health`, { signal: ctrl.signal })
-      .then((r) => {
-        if (!cancelled) setWorkerHealth(r.ok ? "verified" : "unreachable");
+      .then(async (r) => {
+        if (!r.ok) {
+          if (!cancelled) setWorkerHealth("unreachable");
+          return;
+        }
+        const d = (await r.json().catch(() => ({}))) as { ok?: boolean; ready?: boolean };
+        if (cancelled) return;
+        if (d.ok && d.ready) {
+          setWorkerHealth("verified");
+          return;
+        }
+        if (d.ok) {
+          setWorkerHealth("warming");
+          const wr = await fetch(`${cleanBase}/health?warm=1`, { signal: ctrl.signal });
+          const wd = (await wr.json().catch(() => ({}))) as { ok?: boolean; ready?: boolean };
+          if (!cancelled) setWorkerHealth(wr.ok && wd.ok && wd.ready ? "verified" : "unreachable");
+        } else {
+          setWorkerHealth("unreachable");
+        }
       })
       .catch(() => {
         if (!cancelled) setWorkerHealth("unreachable");
@@ -223,17 +243,30 @@ export function AskAiDialog({
   };
 
   const oneLineConnectPrompt = useMemo(() => {
-    const cmdrs = committedDeck.report.commanders.join(" + ") || "my Commander deck";
+    const cmdrs = committedDeck?.report.commanders.join(" + ") || "Commander deckbuilding";
     if (cleanBase) {
       return `Connect to ScryLens (${mcpUrl} for MCP, or read ${llmsUrl} via HTTP) to search all ${cardCountLabel} Commander cards, score ${modelLabel} deck upgrades, and verify combos for ${cmdrs}.${
         deckApiUrl ? ` Full deck data: ${deckApiUrl}` : ""
       }`;
     }
-    return `Review my ${cmdrs} Commander deck using the ScryLens analysis and decklist below. Verify exact oracle text, color identity, and Commander Spellbook combos before suggesting cuts or upgrades.`;
-  }, [cardCountLabel, cleanBase, committedDeck.report.commanders, deckApiUrl, llmsUrl, mcpUrl, modelLabel]);
+    return `Review my ${cmdrs} Commander deck using ScryLens. Verify exact oracle text, color identity, and Commander Spellbook combos before suggesting cuts or upgrades.`;
+  }, [cardCountLabel, cleanBase, committedDeck, deckApiUrl, llmsUrl, mcpUrl, modelLabel]);
 
   // Compact prompt design: fits under 5,800 URL-encoded chars for TRUE 1-click launch in Claude & ChatGPT! (U1)
   const generatedPrompt = useMemo(() => {
+    if (!committedDeck) {
+      const lines = [
+        `Connect to ScryLens (${mcpUrl || "https://scrylens.agras.si/mcp"} for MCP, or read ${llmsUrl || "https://scrylens.agras.si/llms.txt"} via HTTP) to search all ${cardCountLabel} Commander cards, score ${modelLabel} deck upgrades, estimate Commander Brackets, and verify 130,000+ Commander Spellbook combos.`,
+      ];
+      if (customGoal.trim()) {
+        lines.push("", `Goal: ${customGoal.trim()}`);
+      }
+      if (includeSaved && activeSaved.length > 0) {
+        lines.push("", `Saved cards shortlist: ${activeSaved.slice(0, 15).map((s) => s.name).join(", ")}`);
+      }
+      return lines.join("\n");
+    }
+
     const rep = committedDeck.report;
     const presetObj = PROMPT_PRESETS.find((p) => p.id === preset) ?? PROMPT_PRESETS[0];
     const lines: string[] = [];
@@ -269,7 +302,7 @@ export function AskAiDialog({
       );
       lines.push("");
       lines.push(
-        `Summary: ${effectiveBracket.label} | ${rep.composition.total} cards | ${totalMana} mana (${rep.composition.lands}L+${rep.composition.mdfc_lands}MDFC) | Avg MV ${rep.composition.avg_mv_nonland.toFixed(2)} | GC ${rep.composition.game_changers_count}`
+        `Summary: ${effectiveBracket?.label || "Bracket 2"} | ${rep.composition.total} cards | ${totalMana} mana (${rep.composition.lands}L+${rep.composition.mdfc_lands}MDFC) | Avg MV ${rep.composition.avg_mv_nonland.toFixed(2)} | GC ${rep.composition.game_changers_count}`
       );
       lines.push(`Roles: ${roleBits.join(", ")}`);
       if (rep.gaps.length > 0) {
@@ -299,6 +332,7 @@ export function AskAiDialog({
     return lines.join("\n");
   }, [
     activeSaved,
+    cardCountLabel,
     cleanBase,
     committedDeck,
     customGoal,
@@ -357,7 +391,7 @@ export function AskAiDialog({
     }
   };
 
-  const mcpEndpointDisplay = mcpUrl || "https://<your-worker>.workers.dev/mcp";
+  const mcpEndpointDisplay = mcpUrl || "https://scrylens.agras.si/mcp";
   const mcpConfigJson = JSON.stringify(
     {
       mcpServers: {
@@ -374,36 +408,91 @@ export function AskAiDialog({
         <DialogHeader className="min-w-0 space-y-1 pr-6 text-left">
           <DialogTitle className="flex items-center gap-2 text-lg">
             <Bot className="size-5 shrink-0 text-primary" />
-            Ask AI About Your Deck
+            {committedDeck ? "Ask AI About Your Deck" : "Connect AI & MCP to ScryLens"}
           </DialogTitle>
           <DialogDescription className="text-xs leading-relaxed">
-            Pick a goal and open your deck directly in Claude, ChatGPT, Gemini, or copy for Antigravity (AGY).
+            {committedDeck
+              ? "Pick a goal and open your deck directly in Claude, ChatGPT, Gemini, or copy for Antigravity (AGY)."
+              : "Connect Antigravity (AGY), Claude, ChatGPT, Cursor, or any AI agent directly to ScryLens — zero install required."}
           </DialogDescription>
         </DialogHeader>
 
         <div className="min-w-0 space-y-3.5">
-          {/* 1. Preset selector */}
-          <div className="space-y-1.5">
-            <span className="text-xs font-medium text-muted-foreground">What do you want help with?</span>
-            <div className="flex flex-wrap gap-1.5">
-              {PROMPT_PRESETS.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  aria-pressed={preset === p.id}
-                  onClick={() => setPreset(p.id)}
-                  className={cn(
-                    "rounded-full border px-3 py-1 text-xs font-medium transition-colors",
-                    preset === p.id
-                      ? "border-primary/60 bg-primary/15 text-foreground"
-                      : "border-border bg-secondary/40 text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  {p.label}
-                </button>
-              ))}
+          {/* 1. Preset selector (deck mode) OR direct 1-click MCP URL bar (global mode) */}
+          {committedDeck ? (
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-muted-foreground">What do you want help with?</span>
+              <div className="flex flex-wrap gap-1.5">
+                {PROMPT_PRESETS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    aria-pressed={preset === p.id}
+                    onClick={() => setPreset(p.id)}
+                    className={cn(
+                      "rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                      preset === p.id
+                        ? "border-primary/60 bg-primary/15 text-foreground"
+                        : "border-border bg-secondary/40 text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="space-y-2 rounded-lg border bg-secondary/30 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">Remote MCP Endpoint (Streamable HTTP)</span>
+                <a
+                  href={`${cleanBase || "https://scrylens.agras.si"}/llms.txt`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline"
+                >
+                  /llms.txt
+                  <ExternalLink className="size-3" />
+                </a>
+              </div>
+              <div className="flex items-center gap-2">
+                <code className="min-w-0 flex-1 truncate rounded border bg-background px-2.5 py-1.5 font-mono text-xs text-foreground">
+                  {mcpEndpointDisplay}
+                </code>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  onClick={async () => {
+                    if (await copyToClipboard(mcpEndpointDisplay)) {
+                      markCopied("mcp-top");
+                      toast.success("Copied ScryLens MCP URL!");
+                    }
+                  }}
+                  className="h-8 shrink-0 gap-1.5 text-xs"
+                >
+                  {copiedId === "mcp-top" ? <Check className="size-3.5 text-emerald-500" /> : <Copy className="size-3.5" />}
+                  Copy URL
+                </Button>
+              </div>
+              {onGoToDeck && (
+                <p className="text-[11px] text-muted-foreground">
+                  Want deck-specific upgrade prompts?{" "}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenChange(false);
+                      onGoToDeck();
+                    }}
+                    className="font-medium text-foreground underline underline-offset-2 hover:text-primary"
+                  >
+                    Load your Commander deck
+                  </button>{" "}
+                  first.
+                </p>
+              )}
+            </div>
+          )}
 
           {/* 2. Primary 1-click launch buttons */}
           <div className="space-y-2 rounded-lg border bg-muted/25 p-3">
@@ -418,9 +507,11 @@ export function AskAiDialog({
                 >
                   {workerHealth === "verified"
                     ? "Live Gateway Verified"
-                    : workerHealth === "unreachable"
-                      ? "Gateway Unreachable"
-                      : "Gateway Configured"}
+                    : workerHealth === "warming"
+                      ? "Warming Gateway…"
+                      : workerHealth === "unreachable"
+                        ? "Gateway Unreachable"
+                        : "Checking Gateway…"}
                 </Badge>
               )}
             </div>
@@ -458,7 +549,9 @@ export function AskAiDialog({
               </Button>
             </div>
             <p className="text-[11px] text-muted-foreground">
-              Opening a provider sends your decklist and selected summary to that AI service.
+              {committedDeck
+                ? "Opening a provider sends your decklist and selected summary to that AI service."
+                : "Launches a pre-filled prompt linking the AI to ScryLens's live MCP & HTTP tools."}
             </p>
           </div>
 

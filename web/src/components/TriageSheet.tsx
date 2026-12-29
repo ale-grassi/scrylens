@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Copy, Download, RotateCcw, Trash2, Upload, X } from "lucide-react";
+import { Copy, Download, PlusCircle, RotateCcw, Trash2, Upload, X } from "lucide-react";
 import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -13,7 +14,7 @@ import {
 } from "@/components/ui/sheet";
 import { useCardPreview } from "@/components/CardHoverPreview";
 import { ManaSymbols } from "@/components/ManaText";
-import { copyToClipboard } from "@/lib/deckCodec";
+import { cardKey, copyToClipboard } from "@/lib/deckCodec";
 import type { TriageDecision, TriageRecord } from "@/lib/types";
 
 interface TriageSheetProps {
@@ -23,6 +24,9 @@ interface TriageSheetProps {
   counts: { all: number; pending: number; keep: number; spare: number; reject: number };
   undoClearCount: number;
   onUndoClear: () => void;
+  hasActiveDeck?: boolean;
+  deckCardKeys?: Set<string>;
+  onAddSavedToDeck?: (names: string[]) => Promise<void>;
   onDecide: (
     card: { name: string; mana_cost?: string; edhrec_rank?: number | null },
     decision: TriageDecision | null,
@@ -38,10 +42,12 @@ interface TriageSheetProps {
 
 function SavedCardRow({
   item,
+  inDeck,
   onDecide,
   onInspectCard,
 }: {
   item: TriageRecord;
+  inDeck: boolean;
   onDecide: TriageSheetProps["onDecide"];
   onInspectCard: (name: string, trigger: HTMLElement | null) => void;
 }) {
@@ -92,6 +98,14 @@ function SavedCardRow({
             {item.name}
           </button>
           {item.mana_cost && <ManaSymbols text={item.mana_cost} className="text-xs" />}
+          {inDeck && (
+            <Badge
+              variant="outline"
+              className="border-emerald-500/50 bg-emerald-500/15 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-300"
+            >
+              In Deck
+            </Badge>
+          )}
         </div>
         <Button
           type="button"
@@ -140,6 +154,9 @@ export function TriageSheet({
   items,
   undoClearCount,
   onUndoClear,
+  hasActiveDeck,
+  deckCardKeys,
+  onAddSavedToDeck,
   onDecide,
   onClearAll,
   onImportJson,
@@ -150,8 +167,12 @@ export function TriageSheet({
 }: TriageSheetProps) {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const undoBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [testingInDeck, setTestingInDeck] = useState(false);
 
   const sorted = items.slice().sort((a, b) => a.name.localeCompare(b.name));
+  const newToDeck = hasActiveDeck
+    ? sorted.filter((it) => !deckCardKeys?.has(cardKey(it.name)))
+    : [];
 
   useEffect(() => {
     if (open && undoClearCount > 0) {
@@ -191,6 +212,30 @@ export function TriageSheet({
             Cards you bookmarked while browsing — saved locally in your browser.
           </SheetDescription>
         </SheetHeader>
+
+        {/* Test Saved Cards directly inside active deck (re-checks Bracket, Curve, Roles & Combos!) */}
+        {hasActiveDeck && onAddSavedToDeck && newToDeck.length > 0 && (
+          <Button
+            type="button"
+            size="sm"
+            disabled={testingInDeck}
+            onClick={async () => {
+              setTestingInDeck(true);
+              try {
+                await onAddSavedToDeck(newToDeck.map((c) => c.name));
+                onOpenChange(false);
+              } finally {
+                setTestingInDeck(false);
+              }
+            }}
+            className="h-8 w-full gap-1.5 text-xs"
+          >
+            <PlusCircle className="size-3.5" />
+            {testingInDeck
+              ? "Testing in My Deck…"
+              : `Test +${newToDeck.length} Card${newToDeck.length === 1 ? "" : "s"} in My Deck`}
+          </Button>
+        )}
 
         {/* Simple actions: Copy List + Export + Import + Clear */}
         <div className="flex flex-wrap gap-1.5">
@@ -301,6 +346,7 @@ export function TriageSheet({
                 <SavedCardRow
                   key={item.name}
                   item={item}
+                  inDeck={Boolean(deckCardKeys?.has(cardKey(item.name)))}
                   onDecide={onDecide}
                   onInspectCard={onInspectCard}
                 />

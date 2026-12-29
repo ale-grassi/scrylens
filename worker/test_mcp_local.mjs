@@ -255,4 +255,10 @@ assert.equal(refreshEngine.getStatus().ready, true, "Healthy warm engine must su
 const keptCard = await refreshEngine.cardDetail("Sol Ring");
 assert.equal(keptCard.name, "Sol Ring");
 
+// 10h. /api/import-deck rejects SSRF / non-Archidekt URLs cleanly with 400
+const badImport1 = await callApi("GET", "/api/import-deck?url=http%3A%2F%2F169.254.169.254%2Flatest");
+assert.equal(badImport1.status, 400, "SSRF URL on /api/import-deck must return 400");
+const badImport2 = await callApi("GET", "/api/import-deck?url=https%3A%2F%2Fmoxfield.com%2Fdecks%2Fabc123");
+assert.equal(badImport2.status, 400, "Unsupported Moxfield URL on /api/import-deck must return 400");
+
 console.log("ALL WORKER MCP + HTTP + MEMORY + BRACKET + STRICT-FILTER + OPUS-AUDIT TESTS PASSED!");

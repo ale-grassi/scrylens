@@ -4,7 +4,7 @@
  * with a single link and zero MCP configuration!
  */
 
-import { DeckInputError, MAX_DECK_TEXT_BYTES, resolveDeckInput } from "./deckUrl.ts";
+import { DeckInputError, fetchDeckFromUrl, MAX_DECK_TEXT_BYTES, resolveDeckInput } from "./deckUrl.ts";
 import { EngineError, type ScrylensWasmEngine } from "./engine.ts";
 import {
   asStringArray,
@@ -497,6 +497,12 @@ export async function handleHttpApiRequest(
         200,
         "public, max-age=300"
       );
+    }
+
+    if (path === "/api/import-deck" && request.method === "GET") {
+      const targetUrl = url.searchParams.get("url") || "";
+      const imported = await fetchDeckFromUrl(targetUrl);
+      return jsonResp(imported, 200, "private, no-store");
     }
 
     if (path === "/api/deck" && request.method === "GET") {

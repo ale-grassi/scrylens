@@ -15,6 +15,9 @@ let synergyLoaded = false;
 let synergyLoadPromise = null;
 let combosLoaded = false;
 let combosLoadPromise = null;
+let indexBuilt = false;
+let indexTimer = null;
+let currentMeta = null;
 
 function writeBytes(bytes) {
   const ptr = wasm.alloc(bytes.length);
@@ -273,6 +276,11 @@ async function initEngine() {
   synergyLoadPromise = null;
   combosLoaded = false;
   combosLoadPromise = null;
+  indexBuilt = false;
+  if (indexTimer) {
+    clearTimeout(indexTimer);
+    indexTimer = null;
+  }
 
   const pPtr = writeBytes(packBytes);
   let rc = 1;
@@ -283,6 +291,7 @@ async function initEngine() {
   }
   const meta = JSON.parse(decoder.decode(readOutputBytes()));
   if (rc !== 0) throw new Error(meta.error || "Failed to parse card pack");
+  currentMeta = meta;
   nCards = meta.n_cards;
 
   if (wasm.get_oracles() === 0) {
@@ -290,23 +299,43 @@ async function initEngine() {
     oracles = raw.split("\x1e");
   }
 
+  // Unlock interactive light-mode search immediately (~250ms), then build full TF-IDF/BM25 index
+  // quietly right after initial paint so users see real cards in <0.5s instead of waiting 3-4s.
   self.postMessage({ type: "pack_ready", manifest, meta });
+  indexTimer = setTimeout(() => {
+    indexTimer = null;
+    buildFullIndexBackground();
+  }, 450);
+}
 
-  const t0 = performance.now();
-  const brc = wasm.build_index();
-  const stats = JSON.parse(decoder.decode(readOutputBytes()));
-  if (brc !== 0) throw new Error(stats.error || "Failed to build search index");
-  stats.build_ms = Math.round(performance.now() - t0);
+async function buildFullIndexBackground() {
+  if (!wasm || indexBuilt || !currentManifest || !currentMeta) return;
+  try {
+    const t0 = performance.now();
+    const brc = wasm.build_index();
+    const stats = JSON.parse(decoder.decode(readOutputBytes()));
+    if (brc !== 0) throw new Error(stats.error || "Failed to build search index");
+    stats.build_ms = Math.round(performance.now() - t0);
+    indexBuilt = true;
 
-  // Prune any orphaned SVD/Potion/old Synergy or Combo files from previous deploys
-  const synFile = manifest.models && manifest.models.synergy ? manifest.models.synergy.file : "";
-  const comboFile = manifest.combos ? manifest.combos.file : "";
-  await Promise.all([
-    pruneOldCache(MODEL_CACHE_NAME, synFile),
-    pruneOldCache(COMBO_CACHE_NAME, comboFile),
-  ]);
+    // Prune any orphaned SVD/Potion/old Synergy or Combo files from previous deploys
+    const synFile = currentManifest.models && currentManifest.models.synergy ? currentManifest.models.synergy.file : "";
+    const comboFile = currentManifest.combos ? currentManifest.combos.file : "";
+    await Promise.all([
+      pruneOldCache(MODEL_CACHE_NAME, synFile),
+      pruneOldCache(COMBO_CACHE_NAME, comboFile),
+    ]);
 
-  self.postMessage({ type: "ready", manifest, meta, stats });
+    self.postMessage({ type: "ready", manifest: currentManifest, meta: currentMeta, stats });
+  } catch (err) {
+    // Non-fatal: zero-build light mode keeps serving all queries cleanly
+    self.postMessage({
+      type: "ready",
+      manifest: currentManifest,
+      meta: currentMeta,
+      stats: { light_only: true, error: String(err && err.message ? err.message : err) },
+    });
+  }
 }
 
 self.onmessage = async (ev) => {

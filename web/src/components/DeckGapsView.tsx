@@ -38,7 +38,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { AskAiDialog, type EffectiveBracketInfo } from "@/components/AskAiDialog";
+import type { EffectiveBracketInfo } from "@/components/AskAiDialog";
 import { UNIFIED_CARD_GRID_CLS } from "@/components/CardGrid";
 import { CardName, useCardPreview } from "@/components/CardHoverPreview";
 import { ManaSymbols } from "@/components/ManaText";
@@ -50,7 +50,8 @@ import {
   ROLE_TARGETS,
   smallImageUrl,
 } from "@/lib/deckCodec";
-import { detectDeckUrl } from "@/lib/deckImport";
+import { detectDeckUrl, fetchDecklistFromUrl } from "@/lib/deckImport";
+import type { SavedDeckEntry } from "@/lib/deckLibrary";
 import type {
   CardHit,
   ComboHit,
@@ -69,15 +70,21 @@ interface DeckGapsViewProps {
   committedDeck: CommittedDeck | null;
   deckCombos: DeckCombosReport | null;
   savedCards: TriageRecord[];
+  savedDecks: SavedDeckEntry[];
+  activeDeckId: string | null;
+  engineReady: boolean;
   manifest?: SiteManifest | null;
   combosLoading: boolean;
   combosError: string;
   hasCombosManifest: boolean;
   onRetryCombos: () => void;
   onAnalyze: () => Promise<string | null>;
-  onLoadFile: (text: string, filename?: string) => Promise<string | null>;
+  onLoadFile: (text: string, filename?: string, preferredTitle?: string) => Promise<string | null>;
   onLoadSample: () => Promise<void>;
+  onSelectSavedDeck: (entry: SavedDeckEntry) => Promise<void>;
+  onDeleteSavedDeck: (id: string) => void;
   onClearDeck: () => void;
+  onOpenAskAi: () => void;
   onApplyGapQuery: (q: GapQuerySpec) => void;
   onDeckDiscoveryShortcut: (sortMode: string, newOnly: boolean) => void;
   onDeckEdhrecShortcut: () => void;
@@ -201,7 +208,7 @@ const IMPORT_GUIDES = [
   {
     id: "archidekt",
     label: "Archidekt",
-    tip: 'On Archidekt: Extras → Export → Copy Text (or Download CSV), then click Paste & Analyze or drop the file.',
+    tip: 'Paste any public archidekt.com/decks/… URL directly below and click Import & Analyze — or export Text / CSV.',
   },
   {
     id: "manabox",
@@ -217,13 +224,92 @@ const IMPORT_GUIDES = [
 
 type ImportGuideId = (typeof IMPORT_GUIDES)[number]["id"];
 
+export function computeEffectiveBracket(
+  rep: CommittedDeck["report"] | null,
+  deckCombos: DeckCombosReport | null,
+  combosLoading: boolean,
+  combosError: string
+): EffectiveBracketInfo {
+  if (!rep) return { level: 2, label: "Bracket 2 — Battlecruiser", reasons: [], combosChecked: false };
+  const labels: Record<number, string> = {
+    1: "Bracket 1 — Exhibition",
+    2: "Bracket 2 — Battlecruiser",
+    3: "Bracket 3 — Clash",
+    4: "Bracket 4 — High-Power",
+    5: "Bracket 5 — Unlimited",
+  };
+  const wasmBr = rep.bracket;
+  let level =
+    wasmBr?.level ??
+    (rep.composition.game_changers_count >= 7
+      ? 5
+      : rep.composition.game_changers_count >= 4
+      ? 4
+      : rep.composition.game_changers_count > 0
+      ? 3
+      : 2);
+  const baseReasons = wasmBr?.reasons ? [...wasmBr.reasons] : [];
+  const wasmCheckedCombos = Boolean(wasmBr?.combos_checked);
+
+  if (!wasmCheckedCombos) {
+    const cleaned = baseReasons.filter(
+      (r) => !r.includes("combo check unavailable") && !r.includes("Fits estimated minimum Bracket 2")
+    );
+    if (deckCombos) {
+      const nTwo = deckCombos.two_card_present_count;
+      if (nTwo > 0) {
+        level = Math.max(level, 4);
+        const examples = deckCombos.present
+          .filter((c) => c.n_cards === 2)
+          .slice(0, 2)
+          .map((c) => `${c.cards.join(" + ")} (${c.result})`)
+          .join("; ");
+        const extra = nTwo > 2 ? ` (+${nTwo - 2} more)` : "";
+        cleaned.push(
+          `${nTwo} two-card Spellbook combo${nTwo === 1 ? "" : "s"} detected${examples ? ` (${examples}${extra})` : ""} — intentional two-card combos are Bracket 4+.`
+        );
+      } else {
+        cleaned.push("0 two-card combos detected in Commander Spellbook.");
+      }
+      if (level === 2) {
+        cleaned.push(
+          "Fits estimated minimum Bracket 2 (Battlecruiser) based on detected cards; Bracket 1 (Exhibition) depends on theme and table intent."
+        );
+      }
+      return { level, label: labels[level] || `Bracket ${level}`, reasons: cleaned, combosChecked: true };
+    }
+
+    if (combosLoading) {
+      cleaned.push("Checking Commander Spellbook two-card combos…");
+    } else if (combosError) {
+      cleaned.push("Commander Spellbook combo check failed — two-card combos were not verified.");
+    } else {
+      cleaned.push("Commander Spellbook combo check unavailable — two-card combos were not verified.");
+    }
+    if (level === 2) {
+      cleaned.push(
+        "Fits estimated minimum Bracket 2 (Battlecruiser) pending combo verification; Bracket 1 (Exhibition) depends on theme and table intent."
+      );
+    }
+    return { level, label: labels[level] || `Bracket ${level}`, reasons: cleaned, combosChecked: false };
+  }
+
+  return {
+    level,
+    label: wasmBr?.label || labels[level] || `Bracket ${level}`,
+    reasons: baseReasons,
+    combosChecked: true,
+  };
+}
+
 export function DeckGapsView({
   deckText,
   onDeckTextChange,
   committedDeck,
   deckCombos,
-  savedCards,
-  manifest,
+  savedDecks,
+  activeDeckId,
+  engineReady,
   combosLoading,
   combosError,
   hasCombosManifest,
@@ -231,7 +317,10 @@ export function DeckGapsView({
   onAnalyze,
   onLoadFile,
   onLoadSample,
+  onSelectSavedDeck,
+  onDeleteSavedDeck,
   onClearDeck,
+  onOpenAskAi,
   onApplyGapQuery,
   onDeckDiscoveryShortcut,
   onDeckEdhrecShortcut,
@@ -243,15 +332,16 @@ export function DeckGapsView({
   const preview = useCardPreview();
 
   const [editorOpen, setEditorOpen] = useState(false);
-  const [askAiOpen, setAskAiOpen] = useState(false);
   const [subTab, setSubTab] = useState<DeckSubTab>("overview");
   const [expandedRole, setExpandedRole] = useState<string | null>(null);
   const [showExtraRoles, setShowExtraRoles] = useState(false);
   const [shareFallbackUrl, setShareFallbackUrl] = useState<string>("");
   const [comboTab, setComboTab] = useState<"present" | "conditional" | "one_card_away">("present");
   const [comboSort, setComboSort] = useState<ComboSortMode>("popularity");
+  const [comboFilter, setComboFilter] = useState("");
   const [importGuide, setImportGuide] = useState<ImportGuideId>("moxfield");
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [importingUrl, setImportingUrl] = useState(false);
 
   const detectedUrl = useMemo(() => detectDeckUrl(deckText), [deckText]);
 
@@ -278,7 +368,30 @@ export function DeckGapsView({
 
   const isDirty = Boolean(committedDeck && deckText.trim() !== committedDeck.text);
 
+  const handleImportUrl = async (targetUrl?: string) => {
+    const raw = (targetUrl || detectedUrl?.url || deckText).trim();
+    if (!raw) return;
+    setImportingUrl(true);
+    try {
+      const imported = await fetchDecklistFromUrl(raw);
+      setExpandedRole(null);
+      const errMsg = await onLoadFile(imported.decklist, undefined, imported.name || undefined);
+      if (!errMsg) {
+        setEditorOpen(false);
+        toast.success(imported.name ? `Imported "${imported.name}" from Archidekt!` : "Imported deck from Archidekt!");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not import deck URL.");
+    } finally {
+      setImportingUrl(false);
+    }
+  };
+
   const handleAnalyze = async () => {
+    if (detectedUrl?.canDirectImport) {
+      await handleImportUrl(detectedUrl.url);
+      return;
+    }
     setExpandedRole(null);
     const errMsg = await onAnalyze();
     if (errMsg && textareaRef.current) {
@@ -319,72 +432,10 @@ export function DeckGapsView({
   const rep = committedDeck?.report ?? null;
   const deckCards = committedDeck?.cards ?? null;
 
-  // Unified December 14, 2026 Commander Bracket computed in Rust WASM (reconciles async combo load cleanly without contradictory reasons!)
-  const effectiveBracket: EffectiveBracketInfo = useMemo(() => {
-    if (!rep) return { level: 2, label: "Bracket 2 — Battlecruiser", reasons: [], combosChecked: false };
-    const labels: Record<number, string> = {
-      1: "Bracket 1 — Exhibition",
-      2: "Bracket 2 — Battlecruiser",
-      3: "Bracket 3 — Clash",
-      4: "Bracket 4 — High-Power",
-      5: "Bracket 5 — Unlimited",
-    };
-    const wasmBr = rep.bracket;
-    let level = wasmBr?.level ?? (rep.composition.game_changers_count >= 7 ? 5 : rep.composition.game_changers_count >= 4 ? 4 : rep.composition.game_changers_count > 0 ? 3 : 2);
-    const baseReasons = wasmBr?.reasons ? [...wasmBr.reasons] : [];
-    const wasmCheckedCombos = Boolean(wasmBr?.combos_checked);
-
-    // If Rust ran before Spellbook combos finished downloading in the browser, reconcile using untruncated two_card_present_count
-    if (!wasmCheckedCombos) {
-      const cleaned = baseReasons.filter(
-        (r) => !r.includes("combo check unavailable") && !r.includes("Fits estimated minimum Bracket 2")
-      );
-      if (deckCombos) {
-        const nTwo = deckCombos.two_card_present_count;
-        if (nTwo > 0) {
-          level = Math.max(level, 4);
-          const examples = deckCombos.present
-            .filter((c) => c.n_cards === 2)
-            .slice(0, 2)
-            .map((c) => `${c.cards.join(" + ")} (${c.result})`)
-            .join("; ");
-          const extra = nTwo > 2 ? ` (+${nTwo - 2} more)` : "";
-          cleaned.push(
-            `${nTwo} two-card Spellbook combo${nTwo === 1 ? "" : "s"} detected${examples ? ` (${examples}${extra})` : ""} — intentional two-card combos are Bracket 4+.`
-          );
-        } else {
-          cleaned.push("0 two-card combos detected in Commander Spellbook.");
-        }
-        if (level === 2) {
-          cleaned.push(
-            "Fits estimated minimum Bracket 2 (Battlecruiser) based on detected cards; Bracket 1 (Exhibition) depends on theme and table intent."
-          );
-        }
-        return { level, label: labels[level] || `Bracket ${level}`, reasons: cleaned, combosChecked: true };
-      }
-
-      if (combosLoading) {
-        cleaned.push("Checking Commander Spellbook two-card combos…");
-      } else if (combosError) {
-        cleaned.push("Commander Spellbook combo check failed — two-card combos were not verified.");
-      } else {
-        cleaned.push("Commander Spellbook combo check unavailable — two-card combos were not verified.");
-      }
-      if (level === 2) {
-        cleaned.push(
-          "Fits estimated minimum Bracket 2 (Battlecruiser) pending combo verification; Bracket 1 (Exhibition) depends on theme and table intent."
-        );
-      }
-      return { level, label: labels[level] || `Bracket ${level}`, reasons: cleaned, combosChecked: false };
-    }
-
-    return {
-      level,
-      label: wasmBr?.label || labels[level] || `Bracket ${level}`,
-      reasons: baseReasons,
-      combosChecked: true,
-    };
-  }, [rep, deckCombos, combosLoading, combosError]);
+  const effectiveBracket: EffectiveBracketInfo = useMemo(
+    () => computeEffectiveBracket(rep, deckCombos, combosLoading, combosError),
+    [rep, deckCombos, combosLoading, combosError]
+  );
 
   // Build grouped decklist for the "Decklist" sub-tab
   const groupedDeckSections = useMemo(() => {
@@ -486,8 +537,13 @@ export function DeckGapsView({
         toast.error("Your clipboard is empty. Copy a decklist from Moxfield or Archidekt first.");
         return;
       }
-      if (detectDeckUrl(clip)) {
+      const urlMatch = detectDeckUrl(clip);
+      if (urlMatch) {
         onDeckTextChange(clip);
+        if (urlMatch.canDirectImport) {
+          await handleImportUrl(urlMatch.url);
+          return;
+        }
         toast.info("That's a deck URL — copy the exported card list text instead, then click Paste & Analyze.");
         return;
       }
@@ -536,31 +592,132 @@ export function DeckGapsView({
   );
 
   const urlHelperBanner = detectedUrl ? (
-    <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
-      <div className="flex items-start gap-2 text-amber-800 dark:text-amber-300">
-        <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-        <div className="space-y-1">
-          <div className="font-semibold">
-            Detected {detectedUrl.providerLabel} link — export &amp; paste the card list instead
+    detectedUrl.canDirectImport ? (
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs">
+        <div className="space-y-0.5">
+          <div className="font-semibold text-emerald-700 dark:text-emerald-300">
+            Public {detectedUrl.providerLabel} deck detected — ready to import directly
           </div>
-          <p className="text-muted-foreground">{detectedUrl.reason}</p>
-          <p className="text-foreground">{detectedUrl.steps}</p>
+          <p className="text-muted-foreground">{detectedUrl.steps}</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            disabled={!engineReady || importingUrl}
+            onClick={() => handleImportUrl(detectedUrl.url)}
+            className="h-8 gap-1.5 text-xs"
+          >
+            {importingUrl ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
+            {importingUrl ? "Importing…" : "Import & Analyze"}
+          </Button>
+          <Button type="button" variant="outline" size="sm" asChild className="h-8 gap-1 text-xs">
+            <a href={detectedUrl.url} target="_blank" rel="noopener noreferrer">
+              Open
+              <ExternalLink className="size-3" />
+            </a>
+          </Button>
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-2 pl-6">
-        <Button type="button" variant="outline" size="sm" asChild className="h-7 gap-1 text-xs">
-          <a href={detectedUrl.url} target="_blank" rel="noopener noreferrer">
-            Open on {detectedUrl.providerLabel}
-            <ExternalLink className="size-3" />
-          </a>
-        </Button>
-        <Button type="button" variant="secondary" size="sm" onClick={handlePasteAndAnalyze} className="h-7 gap-1 text-xs">
-          <ClipboardPaste className="size-3" />
-          Paste &amp; Analyze
-        </Button>
+    ) : (
+      <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+        <div className="flex items-start gap-2 text-amber-800 dark:text-amber-300">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+          <div className="space-y-1">
+            <div className="font-semibold">
+              Detected {detectedUrl.providerLabel} link — export &amp; paste the card list instead
+            </div>
+            <p className="text-muted-foreground">{detectedUrl.reason}</p>
+            <p className="text-foreground">{detectedUrl.steps}</p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 pl-6">
+          <Button type="button" variant="outline" size="sm" asChild className="h-7 gap-1 text-xs">
+            <a href={detectedUrl.url} target="_blank" rel="noopener noreferrer">
+              Open on {detectedUrl.providerLabel}
+              <ExternalLink className="size-3" />
+            </a>
+          </Button>
+          <Button type="button" variant="secondary" size="sm" onClick={handlePasteAndAnalyze} className="h-7 gap-1 text-xs">
+            <ClipboardPaste className="size-3" />
+            Paste &amp; Analyze
+          </Button>
+        </div>
       </div>
-    </div>
+    )
   ) : null;
+
+  const savedDecksStrip =
+    savedDecks.length > 0 ? (
+      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border bg-card/60 px-3 py-2 text-xs">
+        <span className="mr-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+          My Decks ({savedDecks.length})
+        </span>
+        {savedDecks.map((d) => {
+          const isCurrent = Boolean(rep && activeDeckId === d.id);
+          const shortTitle =
+            d.commanders.length > 0
+              ? d.commanders.map((c) => c.split(",")[0].split(" // ")[0]).join(" + ")
+              : d.title;
+          return (
+            <div
+              key={d.id}
+              className={cn(
+                "inline-flex items-center rounded-full border text-xs transition-colors",
+                isCurrent
+                  ? "border-primary/60 bg-primary/15 text-foreground"
+                  : "border-border bg-secondary/40 text-muted-foreground hover:border-ring/60 hover:text-foreground"
+              )}
+            >
+              <button
+                type="button"
+                disabled={!engineReady}
+                onClick={() => onSelectSavedDeck(d)}
+                title={`${d.title} · ${d.cardCount} cards`}
+                className="inline-flex items-center gap-1.5 py-1 pl-2.5 pr-1.5 font-medium disabled:opacity-60"
+              >
+                <span className="max-w-[180px] truncate">{shortTitle}</span>
+                {d.colorIdentity && (
+                  <ManaSymbols
+                    text={d.colorIdentity
+                      .split("")
+                      .map((c) => `{${c}}`)
+                      .join("")}
+                    className="text-[11px]"
+                  />
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label={`Delete saved deck ${d.title}`}
+                title={`Remove ${d.title} from saved decks`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDeleteSavedDeck(d.id);
+                }}
+                className="rounded-r-full py-1 pl-0.5 pr-2 text-muted-foreground/70 hover:text-destructive"
+              >
+                <X className="size-3" />
+              </button>
+            </div>
+          );
+        })}
+        {rep && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              onDeckTextChange("");
+              setEditorOpen(true);
+            }}
+            className="ml-auto h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+          >
+            + Import Another
+          </Button>
+        )}
+      </div>
+    ) : null;
 
   const activeGuide = IMPORT_GUIDES.find((g) => g.id === importGuide) ?? IMPORT_GUIDES[0];
 
@@ -569,6 +726,7 @@ export function DeckGapsView({
     return (
       <div className="w-full space-y-4">
         {hiddenFileInput}
+        {savedDecksStrip}
         <Card
           onDragOver={(e) => {
             e.preventDefault();
@@ -622,9 +780,16 @@ export function DeckGapsView({
                   <FileUp className="size-3.5" />
                   Load File / CSV
                 </Button>
-                <Button type="button" variant="secondary" size="sm" onClick={onLoadSample} className="gap-1.5">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={!engineReady}
+                  onClick={onLoadSample}
+                  className="gap-1.5"
+                >
                   <Layers className="size-3.5" />
-                  Sample
+                  {engineReady ? "Sample" : "Loading…"}
                 </Button>
               </div>
             </div>
@@ -666,8 +831,20 @@ export function DeckGapsView({
               className="h-56 max-h-80 resize-y overflow-y-auto font-mono text-xs leading-relaxed [field-sizing:fixed]"
             />
             <div className="flex flex-wrap items-center gap-2">
-              <Button type="button" onClick={handleAnalyze} disabled={Boolean(detectedUrl)} size="sm" className="px-5">
-                Analyze Deck
+              <Button
+                type="button"
+                onClick={handleAnalyze}
+                disabled={!engineReady || importingUrl || Boolean(detectedUrl && !detectedUrl.canDirectImport)}
+                size="sm"
+                className="px-5"
+              >
+                {importingUrl
+                  ? "Importing…"
+                  : detectedUrl?.canDirectImport
+                  ? "Import & Analyze"
+                  : engineReady
+                  ? "Analyze Deck"
+                  : "Loading cards…"}
               </Button>
               <span className="text-[11px] text-muted-foreground">
                 Tip: Drag &amp; drop any <code>.txt</code>, <code>.csv</code>, or <code>.json</code> export directly onto this box.
@@ -704,6 +881,7 @@ export function DeckGapsView({
   return (
     <div className="space-y-4">
       {hiddenFileInput}
+      {savedDecksStrip}
 
       {/* Collapsible Edit Deck Drawer Card (hidden by default once loaded!) */}
       {editorOpen && (
@@ -774,8 +952,13 @@ export function DeckGapsView({
               className="h-52 max-h-80 resize-y overflow-y-auto font-mono text-xs leading-relaxed [field-sizing:fixed]"
             />
             <div className="flex flex-wrap items-center gap-2">
-              <Button type="button" onClick={handleAnalyze} disabled={Boolean(detectedUrl)} size="sm">
-                Update Deck
+              <Button
+                type="button"
+                onClick={handleAnalyze}
+                disabled={!engineReady || importingUrl || Boolean(detectedUrl && !detectedUrl.canDirectImport)}
+                size="sm"
+              >
+                {importingUrl ? "Importing…" : detectedUrl?.canDirectImport ? "Import & Update" : "Update Deck"}
               </Button>
               <Button type="button" variant="ghost" size="sm" onClick={() => setEditorOpen(false)}>
                 Cancel
@@ -919,7 +1102,7 @@ export function DeckGapsView({
                 type="button"
                 variant="secondary"
                 size="sm"
-                onClick={() => setAskAiOpen(true)}
+                onClick={onOpenAskAi}
                 className="gap-1.5"
               >
                 <Bot className="size-3.5" />
@@ -941,18 +1124,6 @@ export function DeckGapsView({
               </Button>
             </div>
           </div>
-
-          {committedDeck && (
-            <AskAiDialog
-              open={askAiOpen}
-              onOpenChange={setAskAiOpen}
-              committedDeck={committedDeck}
-              deckCombos={deckCombos}
-              effectiveBracket={effectiveBracket}
-              savedCards={savedCards}
-              manifest={manifest}
-            />
-          )}
 
           {shareFallbackUrl && (
             <div className="flex items-center gap-2">
@@ -1723,7 +1894,16 @@ export function DeckGapsView({
                     ? deckCombos.conditional
                     : deckCombos.one_card_away;
 
-                const activeList = rawList.slice().sort((a, b) => {
+                const comboQ = comboFilter.trim().toLowerCase();
+                const filteredList = comboQ
+                  ? rawList.filter(
+                      (c) =>
+                        c.result.toLowerCase().includes(comboQ) ||
+                        c.cards.some((nm) => nm.toLowerCase().includes(comboQ))
+                    )
+                  : rawList;
+
+                const activeList = filteredList.slice().sort((a, b) => {
                   const ba = BRACKET_POWER_RANK[a.bracket_tag] ?? -1;
                   const bb = BRACKET_POWER_RANK[b.bracket_tag] ?? -1;
                   const sa = a.salt ?? -1;
@@ -1757,11 +1937,36 @@ export function DeckGapsView({
                           ? "You already own the gray cards. Adding the highlighted amber card (+ Card) completes the combo."
                           : "Requires an additional generic permanent on board (such as any sacrifice outlet or extra creature)."}
                       </span>
-                      {totalSectionCount > activeList.length && (
-                        <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
-                          Showing {activeList.length} of {totalSectionCount}
-                        </Badge>
-                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {rawList.length > 5 && (
+                          <div className="relative w-52">
+                            <Search className="pointer-events-none absolute left-2 top-1/2 size-3 -translate-y-1/2 text-muted-foreground" />
+                            <Input
+                              type="search"
+                              value={comboFilter}
+                              onChange={(e) => setComboFilter(e.target.value)}
+                              placeholder="Filter card or result…"
+                              aria-label="Filter combos"
+                              className="h-7 bg-background pl-7 pr-6 text-xs [&::-webkit-search-cancel-button]:hidden"
+                            />
+                            {comboFilter && (
+                              <button
+                                type="button"
+                                aria-label="Clear combo filter"
+                                onClick={() => setComboFilter("")}
+                                className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                              >
+                                <X className="size-3" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        {totalSectionCount > activeList.length && (
+                          <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
+                            Showing {activeList.length} of {totalSectionCount}
+                          </Badge>
+                        )}
+                      </div>
                     </div>
 
                     {activeList.length === 0 ? (

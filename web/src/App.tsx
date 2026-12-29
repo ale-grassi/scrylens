@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Bookmark,
+  Bot,
   ChevronDown,
   ChevronUp,
   Compass,
@@ -42,10 +43,11 @@ import { Separator } from "@/components/ui/separator";
 import { Toaster } from "@/components/ui/sonner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { AskAiDialog } from "@/components/AskAiDialog";
 import { CardDetailModal } from "@/components/CardDetailModal";
 import { CardGridSkeleton, CardResultsView } from "@/components/CardGrid";
 import { CardName, CardPreviewProvider } from "@/components/CardHoverPreview";
-import { DeckGapsView } from "@/components/DeckGapsView";
+import { computeEffectiveBracket, DeckGapsView } from "@/components/DeckGapsView";
 import { ManaSymbols } from "@/components/ManaText";
 import { TagsView } from "@/components/TagsView";
 import { TokenCombobox } from "@/components/TokenCombobox";
@@ -69,6 +71,13 @@ import {
 } from "@/lib/deckCodec";
 import { buildCommanderEdhrecSpec, edhrecSpecsMatch, fetchEdhrecInput, MAX_EDHREC_PAGES } from "@/lib/edhrec";
 import { detectDeckUrl, normalizeImportedDeckText } from "@/lib/deckImport";
+import {
+  deckIdentityKey,
+  loadDeckLibrary,
+  removeSavedDeck,
+  type SavedDeckEntry,
+  upsertSavedDeck,
+} from "@/lib/deckLibrary";
 import type {
   CardHit,
   CommittedDeck,
@@ -98,7 +107,7 @@ const STARTER_EXAMPLES: { label: string; patch: Partial<SearchState> }[] = [
   { label: "Asymmetric wipes ≤5", patch: { tags: ["sweeper"], mv: "5", noGc: true } },
   { label: "Draw-punishers", patch: { tags: ["draw-hate"], noGc: true } },
   { label: "Draw-token sleepers", patch: { q: "create a creature token whenever you draw a card", sort: "sleeper" } },
-  { label: "Fast ramp ≤2", patch: { tags: ["ramp"], mv: "2", noLands: true, noGc: true } },
+  { label: "Fast ramp ≤2", patch: { tags: ["ramp"], notTags: ["spot-removal"], mv: "2", noLands: true, noGc: true } },
 ];
 
 const DECK_UPGRADE_CHIPS: { label: string; patch: Partial<SearchState> }[] = [
@@ -165,6 +174,8 @@ export function App() {
   const [activeTab, setActiveTab] = useState<TabId>("discover");
   const [viewMode, setViewMode] = useState<ViewMode>(loadSavedView);
   const [triageOpen, setTriageOpen] = useState(false);
+  const [askAiOpen, setAskAiOpen] = useState(false);
+  const [mobileQuickFiltersOpen, setMobileQuickFiltersOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [powerFiltersOpen, setPowerFiltersOpen] = useState(false);
   const [similarBarOpen, setSimilarBarOpen] = useState(false);
@@ -206,9 +217,11 @@ export function App() {
   const [hasSearchedOnce, setHasSearchedOnce] = useState(false);
   hasSearchedOnceRef.current = hasSearchedOnce;
 
-  // Deck state
+  // Deck state + local multi-deck library
   const [deckText, setDeckText] = useState("");
   const [committedDeck, setCommittedDeck] = useState<CommittedDeck | null>(null);
+  const [savedDecks, setSavedDecks] = useState<SavedDeckEntry[]>(loadDeckLibrary);
+  const [activeDeckId, setActiveDeckId] = useState<string | null>(null);
   const [deckCombos, setDeckCombos] = useState<DeckCombosReport | null>(null);
   const [combosLoading, setCombosLoading] = useState(false);
   const [combosError, setCombosError] = useState("");
@@ -549,7 +562,7 @@ export function App() {
   const analyzeDeckText = useCallback(
     async (
       textToAnalyze: string,
-      { fromHash = false, filename }: { fromHash?: boolean; filename?: string } = {}
+      { fromHash = false, filename, preferredTitle }: { fromHash?: boolean; filename?: string; preferredTitle?: string } = {}
     ): Promise<{ ok: boolean; err: string | null; deck: CommittedDeck | null }> => {
       const trimmed = textToAnalyze.trim();
       if (!trimmed) {
@@ -581,6 +594,19 @@ export function App() {
         const committed: CommittedDeck = { text: finalText, report: rep, cards };
         setCommittedDeck(committed);
         committedDeckRef.current = committed;
+        const deckId = deckIdentityKey(rep.commanders, preferredTitle || "");
+        setActiveDeckId(deckId);
+        setSavedDecks((prev) => {
+          const { list } = upsertSavedDeck(prev, {
+            commanders: rep.commanders,
+            colorIdentity: rep.color_identity,
+            cardCount: rep.composition.total,
+            bracketLevel: rep.bracket?.level,
+            text: finalText,
+            preferredTitle,
+          });
+          return list;
+        });
         try {
           localStorage.setItem(LAST_DECK_KEY, finalText);
         } catch {
@@ -896,12 +922,49 @@ export function App() {
     updateSearch({ ci: nextCi }, { push: false });
   };
 
-  const handleLoadDeckFile = async (text: string, filename?: string): Promise<string | null> => {
+  const handleLoadDeckFile = async (text: string, filename?: string, preferredTitle?: string): Promise<string | null> => {
     setDeckText(text);
     clearDeckHashFromUrl();
     lastHashDeckRef.current = null;
-    const res = await analyzeDeckText(text, { filename });
+    const res = await analyzeDeckText(text, { filename, preferredTitle });
     return res.err;
+  };
+
+  const handleSelectSavedDeck = async (entry: SavedDeckEntry) => {
+    setDeckText(entry.text);
+    clearDeckHashFromUrl();
+    lastHashDeckRef.current = null;
+    await analyzeDeckText(entry.text, { preferredTitle: entry.title });
+  };
+
+  const handleDeleteSavedDeck = (id: string) => {
+    setSavedDecks((prev) => removeSavedDeck(prev, id));
+    if (activeDeckId === id) {
+      setActiveDeckId(null);
+    }
+    toast.success("Removed deck from saved library.");
+  };
+
+  const handleAddSavedToDeck = async (names: string[]) => {
+    const cur = committedDeckRef.current;
+    if (!cur || names.length === 0) return;
+    const prevText = cur.text;
+    const appended = names.map((nm) => `1 ${nm}`).join("\n");
+    const nextText = `${prevText.trimEnd()}\n${appended}`;
+    setDeckText(nextText);
+    setActiveTab("deck");
+    const res = await analyzeDeckText(nextText);
+    if (res.ok) {
+      toast.success(`Added ${names.length} saved card${names.length === 1 ? "" : "s"} to My Deck for testing.`, {
+        action: {
+          label: "Undo",
+          onClick: () => {
+            setDeckText(prevText);
+            analyzeDeckText(prevText);
+          },
+        },
+      });
+    }
   };
 
   const handleLoadSampleDeck = async () => {
@@ -924,6 +987,7 @@ export function App() {
     const prevCi = committedDeckRef.current?.report.color_identity || "";
     setDeckText("");
     setCommittedDeck(null);
+    setActiveDeckId(null);
     setDeckCombos(null);
     setCombosLoading(false);
     setCombosError("");
@@ -1196,6 +1260,30 @@ export function App() {
     (search.noPop ? 1 : 0) +
     (search.boost ? 1 : 0);
 
+  const deckCardKeys = useMemo(() => {
+    const set = new Set<string>();
+    if (!committedDeck) return set;
+    for (const nm of committedDeck.report.commanders) set.add(cardKey(nm));
+    if (committedDeck.cards) {
+      for (const c of committedDeck.cards.commanders) set.add(cardKey(c.name));
+      for (const e of committedDeck.cards.mainboard) set.add(cardKey(e.card.name));
+    }
+    return set;
+  }, [committedDeck]);
+
+  const effectiveBracket = useMemo(
+    () => computeEffectiveBracket(committedDeck?.report ?? null, deckCombos, combosLoading, combosError),
+    [committedDeck, deckCombos, combosLoading, combosError]
+  );
+
+  const basicQuickFilterCount =
+    (search.ci ? 1 : 0) +
+    (search.type ? 1 : 0) +
+    (search.mv ? 1 : 0) +
+    (search.noGc ? 1 : 0) +
+    (search.noLands ? 1 : 0) +
+    (search.no2c && committedDeck ? 1 : 0);
+
   const hasActiveRankingChannel = Boolean(
     draftQ.trim() ||
       splitList(draftLike, ";").length > 0 ||
@@ -1332,13 +1420,15 @@ export function App() {
                     "size-2 shrink-0 rounded-full",
                     engine.status === "ready"
                       ? "bg-emerald-500"
+                      : engine.status === "indexing"
+                      ? "animate-pulse bg-emerald-400"
                       : engine.status === "error"
                       ? "bg-destructive"
                       : "bg-amber-400"
                   )}
                 />
                 <span id="status-text" className="truncate">
-                  {engine.status === "ready" ? "Ready" : engine.statusText}
+                  {engine.status === "ready" || engine.status === "indexing" ? "Ready" : engine.statusText}
                 </span>
               </span>
             </div>
@@ -1352,6 +1442,19 @@ export function App() {
             {/* Right actions */}
             <div className="order-2 flex items-center gap-1.5 sm:order-3">
               <Button
+                id="ai-mcp-toggle"
+                type="button"
+                variant="outline"
+                size="sm"
+                title="Connect Antigravity (AGY), Claude, ChatGPT, or Gemini via live ScryLens MCP"
+                onClick={() => setAskAiOpen(true)}
+                className="h-8 gap-1.5 px-2.5"
+              >
+                <Bot className="size-3.5 text-primary" />
+                <span className="hidden sm:inline">{committedDeck ? "Ask AI" : "AI / MCP"}</span>
+                <span className="sm:hidden">AI</span>
+              </Button>
+              <Button
                 ref={triageTriggerRef}
                 id="triage-toggle"
                 type="button"
@@ -1361,7 +1464,7 @@ export function App() {
                 className="h-8 gap-1.5"
               >
                 <Bookmark className="size-3.5" />
-                <span>Saved</span>
+                <span className="hidden sm:inline">Saved</span>
                 <Badge id="triage-count" variant="secondary" className="h-4 px-1.5 text-[10px]">
                   {triage.counts.all}
                 </Badge>
@@ -1469,11 +1572,21 @@ export function App() {
                       {isDeckEdhrecActive ? "EDHREC Blended ✓" : "Include EDHREC"}
                     </Button>
                   )}
-                  <Button type="button" variant="ghost" size="sm" onClick={() => handleTabChange("deck")} className="h-7 text-xs">
-                    Back to Deck
+                  <Button type="button" variant="ghost" size="sm" onClick={() => handleTabChange("deck")} className="h-7 px-2 text-xs">
+                    <span className="hidden sm:inline">Back to Deck</span>
+                    <span className="sm:hidden">Deck</span>
                   </Button>
-                  <Button type="button" variant="ghost" size="sm" onClick={handleClearDeck} className="h-7 text-xs text-muted-foreground">
-                    Clear
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    aria-label="Clear active deck"
+                    title="Clear active deck"
+                    onClick={handleClearDeck}
+                    className="h-7 px-2 text-xs text-muted-foreground"
+                  >
+                    <span className="hidden sm:inline">Clear</span>
+                    <X className="size-3.5 sm:hidden" />
                   </Button>
                 </div>
               </div>
@@ -1540,15 +1653,15 @@ export function App() {
                         </kbd>
                       )}
                     </div>
-                    <div className="flex flex-wrap gap-2">
+                    <div className="flex items-center gap-1.5 sm:gap-2">
                       <Button
                         type="button"
                         variant={similarBarOpen || search.like.length > 0 ? "secondary" : "outline"}
                         onClick={() => setSimilarBarOpen((o) => !o)}
-                        className="h-10 gap-1.5 px-3 text-xs"
+                        className="h-9 flex-1 gap-1.5 px-2.5 text-xs sm:h-10 sm:flex-initial sm:px-3"
                       >
-                        <Sparkles className="size-3.5" />
-                        Similar to…
+                        <Sparkles className="size-3.5 shrink-0" />
+                        <span className="truncate">Similar to…</span>
                         {search.like.length > 0 && (
                           <Badge variant="default" className="h-4 px-1.5 text-[10px]">
                             {search.like.length}
@@ -1559,17 +1672,18 @@ export function App() {
                         type="button"
                         variant={search.tags.length > 0 ? "secondary" : "outline"}
                         onClick={() => setTagsDialogOpen(true)}
-                        className="h-10 gap-1.5 px-3 text-xs"
+                        className="h-9 flex-1 gap-1.5 px-2.5 text-xs sm:h-10 sm:flex-initial sm:px-3"
                       >
-                        <Tag className="size-3.5" />
-                        Browse Tags
+                        <Tag className="size-3.5 shrink-0" />
+                        <span className="hidden sm:inline">Browse</span>
+                        <span className="truncate">Tags</span>
                         {search.tags.length > 0 && (
                           <Badge variant="default" className="h-4 px-1.5 text-[10px]">
                             {search.tags.length}
                           </Badge>
                         )}
                       </Button>
-                      <Button type="submit" id="btn-discover" className="h-10 px-5">
+                      <Button type="submit" id="btn-discover" className="h-9 shrink-0 px-4 sm:h-10 sm:px-5">
                         Search
                       </Button>
                     </div>
@@ -1613,11 +1727,14 @@ export function App() {
                     </div>
                   )}
 
-                  {/* Starter example chips (or deck-aware quick filters when browsing upgrades!) */}
-                  <div id="example-chips" className="flex flex-wrap items-center gap-1.5">
+                  {/* Starter example chips (1-row horizontal strip on mobile so cards appear above the fold!) */}
+                  <div
+                    id="example-chips"
+                    className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 sm:flex-wrap sm:overflow-visible sm:pb-0"
+                  >
                     {search.useDeck && committedDeck ? (
                       <>
-                        <span className="text-xs font-medium text-muted-foreground">Narrow upgrades:</span>
+                        <span className="shrink-0 text-xs font-medium text-muted-foreground">Narrow upgrades:</span>
                         {DECK_UPGRADE_CHIPS.map((ex) => (
                           <Button
                             key={ex.label}
@@ -1625,7 +1742,7 @@ export function App() {
                             variant="outline"
                             size="sm"
                             onClick={() => updateSearch({ ...ex.patch, useDeck: true }, { push: true })}
-                            className="chip-example h-6 rounded-full px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+                            className="chip-example h-6 shrink-0 rounded-full px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
                           >
                             {ex.label}
                           </Button>
@@ -1633,7 +1750,7 @@ export function App() {
                       </>
                     ) : (
                       <>
-                        <span className="text-xs font-medium text-muted-foreground">Try:</span>
+                        <span className="shrink-0 text-xs font-medium text-muted-foreground">Try:</span>
                         {STARTER_EXAMPLES.map((ex) => (
                           <Button
                             key={ex.label}
@@ -1641,7 +1758,7 @@ export function App() {
                             variant="outline"
                             size="sm"
                             onClick={() => updateSearch(ex.patch, { reset: true, push: true })}
-                            className="chip-example h-6 rounded-full px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+                            className="chip-example h-6 shrink-0 rounded-full px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
                           >
                             {ex.label}
                           </Button>
@@ -1650,8 +1767,45 @@ export function App() {
                     )}
                   </div>
 
-                  {/* Quick filter row */}
-                  <div className="flex flex-wrap items-center gap-3">
+                  {/* Mobile compact Filters + Sort bar (keeps cards visible above the fold on phones!) */}
+                  <div className="flex items-center justify-between gap-2 sm:hidden">
+                    <Button
+                      type="button"
+                      variant={mobileQuickFiltersOpen || basicQuickFilterCount + advancedCount > 0 ? "secondary" : "outline"}
+                      size="sm"
+                      aria-expanded={mobileQuickFiltersOpen}
+                      onClick={() => setMobileQuickFiltersOpen((o) => !o)}
+                      className="h-8 gap-1.5 text-xs"
+                    >
+                      <SlidersHorizontal className="size-3.5" />
+                      Filters
+                      {basicQuickFilterCount + advancedCount > 0 && (
+                        <Badge variant="default" className="h-4 px-1.5 text-[10px]">
+                          {basicQuickFilterCount + advancedCount}
+                        </Badge>
+                      )}
+                      {mobileQuickFiltersOpen ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+                    </Button>
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">Sort</span>
+                      <Select value={search.sort} onValueChange={(v) => updateSearch({ sort: v })}>
+                        <SelectTrigger className="h-8 w-[142px] text-xs" aria-label="Sort order mobile">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="rrf">Best Match</SelectItem>
+                          <SelectItem value="sleeper">Underplayed Gems (#3,500+)</SelectItem>
+                          <SelectItem value="newest">Newest Releases</SelectItem>
+                          <SelectItem value="mv">Lowest Mana Cost</SelectItem>
+                          <SelectItem value="agreement">Multi-Signal Match</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+
+                  {/* Quick filter row (always visible on sm+ desktop; toggled cleanly on mobile) */}
+                  <div className={cn("flex-wrap items-center gap-3", mobileQuickFiltersOpen ? "flex" : "hidden sm:flex")}>
                     <fieldset className="m-0 flex items-center gap-2 border-0 p-0">
                       <legend className="float-left mr-1 text-xs font-medium text-muted-foreground">
                         Fits within
@@ -2284,12 +2438,23 @@ export function App() {
                 className={cn(discoverLoading && hasSearchedOnce && "opacity-60 transition-opacity")}
               >
                 {!hasSearchedOnce ? (
-                  <CardGridSkeleton count={10} />
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <Loader2 className="size-3.5 animate-spin text-primary" />
+                      <span>
+                        {engine.status === "loading"
+                          ? "Loading 32,650+ Commander cards…"
+                          : "Preparing your card results…"}
+                      </span>
+                    </div>
+                    <CardGridSkeleton count={10} />
+                  </div>
                 ) : (
                   <CardResultsView
                     cards={discoverItems}
                     viewMode={viewMode}
                     getRecord={triage.getRecord}
+                    deckCardKeys={deckCardKeys}
                     onOpen={handleOpenDiscoverCard}
                     onSimilar={jumpToSimilar}
                     onDecide={handleCardDecide}
@@ -2325,6 +2490,9 @@ export function App() {
                 committedDeck={committedDeck}
                 deckCombos={deckCombos}
                 savedCards={triage.items}
+                savedDecks={savedDecks}
+                activeDeckId={activeDeckId}
+                engineReady={engine.isReady}
                 manifest={engine.manifest}
                 combosLoading={combosLoading}
                 combosError={combosError}
@@ -2338,7 +2506,10 @@ export function App() {
                 }}
                 onLoadFile={handleLoadDeckFile}
                 onLoadSample={handleLoadSampleDeck}
+                onSelectSavedDeck={handleSelectSavedDeck}
+                onDeleteSavedDeck={handleDeleteSavedDeck}
                 onClearDeck={handleClearDeck}
+                onOpenAskAi={() => setAskAiOpen(true)}
                 onApplyGapQuery={handleApplyGapQuery}
                 onDeckDiscoveryShortcut={handleDeckDiscoveryShortcut}
                 onDeckEdhrecShortcut={handleDeckEdhrecShortcut}
@@ -2392,12 +2563,25 @@ export function App() {
           open={modalOpen}
           cards={activeModalCards}
           index={modalIndex}
+          deckCardKeys={deckCardKeys}
           onIndexChange={setModalIndex}
           onClose={closeModalAndRestoreFocus}
           getRecord={triage.getRecord}
           onDecide={(card, dec, opts) => triage.setDecision(card, dec, opts)}
           onAddTag={addTagToSearch}
           onSimilar={jumpToSimilar}
+        />
+
+        {/* Unified AI / MCP Connect Dialog (accessible from topbar AND My Deck!) */}
+        <AskAiDialog
+          open={askAiOpen}
+          onOpenChange={setAskAiOpen}
+          committedDeck={committedDeck}
+          deckCombos={deckCombos}
+          effectiveBracket={committedDeck ? effectiveBracket : null}
+          savedCards={triage.items}
+          manifest={engine.manifest}
+          onGoToDeck={() => handleTabChange("deck")}
         />
 
         {/* Triage Sheet Drawer */}
@@ -2408,6 +2592,9 @@ export function App() {
           counts={triage.counts}
           undoClearCount={triage.undoClearCount}
           onUndoClear={triage.undoClear}
+          hasActiveDeck={Boolean(committedDeck)}
+          deckCardKeys={deckCardKeys}
+          onAddSavedToDeck={handleAddSavedToDeck}
           onDecide={(card, dec, opts) => triage.setDecision(card, dec, opts)}
           onClearAll={triage.clearAll}
           onImportJson={triage.importJsonText}

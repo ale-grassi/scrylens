@@ -13,7 +13,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { SaveCardButton } from "@/components/CardGrid";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
-import { copyToClipboard, formatChannelSummary, largeImageUrl } from "@/lib/deckCodec";
+import { cardKey, copyToClipboard, formatChannelSummary, largeImageUrl } from "@/lib/deckCodec";
 import { formatEdhrecBadge, slugifyCardName } from "@/lib/edhrec";
 import type { CardHit, TriageDecision, TriageRecord } from "@/lib/types";
 
@@ -21,6 +21,7 @@ interface CardDetailModalProps {
   open: boolean;
   cards: CardHit[];
   index: number;
+  deckCardKeys?: Set<string>;
   onIndexChange: (next: number) => void;
   onClose: () => void;
   getRecord: (name: string) => TriageRecord | undefined;
@@ -33,6 +34,7 @@ export function CardDetailModal({
   open,
   cards,
   index,
+  deckCardKeys,
   onIndexChange,
   onClose,
   getRecord,
@@ -126,11 +128,16 @@ export function CardDetailModal({
     { label: "TCGplayer", href: tcgplayerUrl },
   ];
 
+  const inActiveDeck = Boolean(deckCardKeys?.has(cardKey(card.name)));
   const metaBits = [
     card.type_line,
     card.stats,
     card.edhrec_rank ? `EDHREC #${card.edhrec_rank.toLocaleString()}` : "",
-    card.released_at ? `Released ${card.released_at.slice(0, 4)}` : "",
+    card.released_at
+      ? card.is_new_release
+        ? `New in ${card.released_at.slice(0, 4)}`
+        : `Printed ${card.released_at.slice(0, 4)}`
+      : "",
   ].filter(Boolean);
 
   const scoreBits: string[] = [];
@@ -237,6 +244,14 @@ export function CardDetailModal({
                 <DialogTitle className="flex flex-wrap items-center gap-2 pr-8 text-xl leading-tight">
                   <span>{card.name}</span>
                   <ManaSymbols text={card.mana_cost} className="text-base" />
+                  {inActiveDeck && (
+                    <Badge
+                      variant="outline"
+                      className="border-emerald-500/50 bg-emerald-500/15 px-2 py-0 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+                    >
+                      In your deck
+                    </Badge>
+                  )}
                 </DialogTitle>
                 <DialogDescription className="text-xs text-muted-foreground">
                   {metaBits.join(" · ")}
@@ -294,6 +309,7 @@ export function CardDetailModal({
                     >
                       <button
                         type="button"
+                        title={`Filter Discover by tag "${slug}"`}
                         onClick={() => {
                           onClose();
                           onAddTag(slug);
@@ -382,7 +398,7 @@ export function CardDetailModal({
               </div>
               <span className="whitespace-nowrap px-2 text-center text-xs font-medium text-muted-foreground tabular-nums">
                 {index + 1} / {cards.length}
-                <span className="hidden sm:inline"> · ← / →</span>
+                <span className="hidden sm:inline"> · ← / → · S Save · Z Zoom</span>
               </span>
               <div className="flex justify-end">
                 <Button

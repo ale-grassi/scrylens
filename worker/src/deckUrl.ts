@@ -67,6 +67,68 @@ async function readBoundedText(resp: Response, maxBytes: number): Promise<string
   return new TextDecoder().decode(merged);
 }
 
+export interface ImportedDeckResult {
+  source: "archidekt";
+  name: string;
+  decklist: string;
+  url: string;
+}
+
+export async function fetchDeckFromUrl(rawUrl: string): Promise<ImportedDeckResult> {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) {
+    throw new DeckInputError("Missing `url` parameter; pass a public Archidekt deck URL.", 400);
+  }
+  const archMatch = ARCHIDEKT_URL_RE.exec(trimmed);
+  if (!archMatch) {
+    if (MOXFIELD_URL_RE.test(trimmed)) {
+      throw new DeckInputError(
+        "Moxfield blocks automated fetches from serverless workers. Export the deck as plain text (Moxfield → Export → Copy for Moxfield) and paste it directly.",
+        400
+      );
+    }
+    throw new DeckInputError(
+      "Unsupported deck URL. Pass a public Archidekt URL (https://archidekt.com/decks/<id>).",
+      400
+    );
+  }
+  const deckId = archMatch[1];
+  const apiUrl = `https://archidekt.com/api/decks/${deckId}/`;
+  let resp: Response;
+  try {
+    resp = await fetch(apiUrl, {
+      headers: { Accept: "application/json", "User-Agent": USER_AGENT },
+      redirect: "error",
+      signal: AbortSignal.timeout(ARCHIDEKT_TIMEOUT_MS),
+    });
+  } catch (err) {
+    throw new DeckInputError(
+      `Timed out or failed fetching Archidekt deck #${deckId}: ${String((err as Error)?.message || err)}`,
+      502
+    );
+  }
+  if (!resp.ok) {
+    const status = resp.status === 404 || resp.status === 403 ? 400 : 502;
+    throw new DeckInputError(
+      `Failed to fetch Archidekt deck #${deckId} (HTTP ${resp.status}). Make sure the deck is public or paste the exported text directly.`,
+      status
+    );
+  }
+  const text = await readBoundedText(resp, MAX_ARCHIDEKT_RESPONSE_BYTES);
+  let data: ArchidektDeckJson;
+  try {
+    data = JSON.parse(text) as ArchidektDeckJson;
+  } catch {
+    throw new DeckInputError(`Invalid JSON returned by Archidekt for deck #${deckId}.`, 502);
+  }
+  return {
+    source: "archidekt",
+    name: String(data.name || "").trim(),
+    decklist: formatArchidektAsText(data),
+    url: `https://archidekt.com/decks/${deckId}`,
+  };
+}
+
 export async function resolveDeckInput(raw: string, paramName = "deck"): Promise<string> {
   const trimmed = (raw || "").trim();
   if (!trimmed) {
@@ -79,38 +141,9 @@ export async function resolveDeckInput(raw: string, paramName = "deck"): Promise
     throw new DeckInputError(`\`${paramName}\` exceeds the 32 KiB safety limit.`, 413);
   }
 
-  const archMatch = ARCHIDEKT_URL_RE.exec(trimmed);
-  if (archMatch) {
-    const deckId = archMatch[1];
-    const apiUrl = `https://archidekt.com/api/decks/${deckId}/`;
-    let resp: Response;
-    try {
-      resp = await fetch(apiUrl, {
-        headers: { Accept: "application/json", "User-Agent": USER_AGENT },
-        redirect: "error",
-        signal: AbortSignal.timeout(ARCHIDEKT_TIMEOUT_MS),
-      });
-    } catch (err) {
-      throw new DeckInputError(
-        `Timed out or failed fetching Archidekt deck #${deckId}: ${String((err as Error)?.message || err)}`,
-        502
-      );
-    }
-    if (!resp.ok) {
-      const status = resp.status === 404 || resp.status === 403 ? 400 : 502;
-      throw new DeckInputError(
-        `Failed to fetch Archidekt deck #${deckId} (HTTP ${resp.status}). Make sure the deck is public or paste the exported text directly.`,
-        status
-      );
-    }
-    const text = await readBoundedText(resp, MAX_ARCHIDEKT_RESPONSE_BYTES);
-    let data: ArchidektDeckJson;
-    try {
-      data = JSON.parse(text) as ArchidektDeckJson;
-    } catch {
-      throw new DeckInputError(`Invalid JSON returned by Archidekt for deck #${deckId}.`, 502);
-    }
-    return formatArchidektAsText(data);
+  if (ARCHIDEKT_URL_RE.test(trimmed)) {
+    const imported = await fetchDeckFromUrl(trimmed);
+    return imported.decklist;
   }
 
   if (MOXFIELD_URL_RE.test(trimmed)) {
