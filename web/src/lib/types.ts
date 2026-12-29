@@ -1,4 +1,4 @@
-export type TabId = "discover" | "similar" | "deck" | "tags";
+export type TabId = "discover" | "deck";
 export type ViewMode = "grid" | "list";
 export type TriageDecision = "keep" | "spare" | "reject" | "pending";
 
@@ -10,6 +10,8 @@ export interface MatrixModelManifest {
   gzip_bytes: number;
   sha256_12: string;
   dim: number;
+  version?: number;
+  b2_attn4?: boolean;
   card_keys_sha12: string;
   beta_k?: number;
 }
@@ -129,11 +131,26 @@ export interface GapFinding {
   query: GapQuerySpec | null;
 }
 
+export interface BracketEstimate {
+  level: number;
+  label: string;
+  game_changers: string[];
+  fast_mana_game_changers?: string[];
+  mass_land_denial: string[];
+  extra_turns: string[];
+  nonland_tutors: string[];
+  two_card_combos_count?: number;
+  two_card_combos?: string[];
+  combos_checked?: boolean;
+  reasons: string[];
+}
+
 export interface GapReport {
   commanders: string[];
   color_identity: string;
   missing_from_oracle: string[];
   legality_issues: string[];
+  bracket?: BracketEstimate;
   composition: {
     total: number;
     resolved: number;

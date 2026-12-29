@@ -130,12 +130,34 @@ def card_trigger_bitmask(card: dict[str, Any]) -> int:
     return bits
 
 
+PERMANENT_FAST_MANA_GCS: frozenset[str] = frozenset({
+    "ancient tomb",
+    "chrome mox",
+    "gaea's cradle",
+    "gemstone caverns",
+    "grim monolith",
+    "lion's eye diamond",
+    "mana vault",
+    "mishra's workshop",
+    "mox amber",
+    "mox diamond",
+    "mox opal",
+    "serra's sanctum",
+})
+
+
+def is_permanent_fast_mana_gc(name: str) -> bool:
+    """Return True if `name` is one of the 12 December 14, 2026 Permanent Fast Mana Game Changers."""
+    return base_name(name).strip().lower() in PERMANENT_FAST_MANA_GCS
+
+
 def analyze_deck_gaps(
     deck_path: Deck | Path | str,
     *,
     cache_dir: Path | str | None = None,
     by_name: dict[str, dict[str, Any]] | None = None,
     tag_idx: OracleTagIndex | None = None,
+    combo_summary: dict[str, Any] | None = None,
     refresh_deck: bool = False,
 ) -> dict[str, Any]:
     """Analyze composition, legality, roles, functional tags, and upgrade gaps for any Commander decklist."""
@@ -189,6 +211,7 @@ def analyze_deck_gaps(
         _add_issue(f"deck has {total_submitted} cards (Commander requires 100)")
 
     seen_counts: Counter[str] = Counter()
+
     for nm, c in all_cards:
         seen_counts[nm] += 1
         if c.get("legalities", {}).get("commander") != "legal":
@@ -214,10 +237,15 @@ def analyze_deck_gaps(
     effective_four_drops = 0
     color_counts: Counter[str] = Counter()
     gcs: list[str] = []
+    fast_mana_gcs: list[str] = []
 
     for nm, c in all_cards:
-        if c.get("game_changer"):
-            gcs.append(nm)
+        is_fm = is_permanent_fast_mana_gc(nm)
+        if c.get("game_changer") or is_fm:
+            if nm not in gcs:
+                gcs.append(nm)
+            if is_fm and nm not in fast_mana_gcs:
+                fast_mana_gcs.append(nm)
 
     for _nm, c in main_cards:
         tl_full = c.get("type_line") or ""
@@ -264,6 +292,10 @@ def analyze_deck_gaps(
     }
     func_tag_counts: Counter[str] = Counter()
 
+    mld_cards: list[str] = []
+    extra_turn_cards: list[str] = []
+    nonland_tutor_cards: list[str] = []
+
     for nm, c in all_cards:
         oid = c.get("oracle_id") or ""
         ot = card_oracle_text(c)
@@ -306,6 +338,18 @@ def analyze_deck_gaps(
             roles["lifegain"].append(nm)
         if _has_tag(tag_idx, oid, "life-payment") or SELF_LIFE_LOSS_RE.search(ot):
             roles["self_life_loss"].append(nm)
+        if _has_tag(tag_idx, oid, "mass-land-denial"):
+            mld_cards.append(nm)
+        if _has_tag(tag_idx, oid, "extra-turn"):
+            extra_turn_cards.append(nm)
+        front_tl = (c.get("type_line") or "").split(" // ")[0]
+        if (
+            _has_tag(tag_idx, oid, "tutor")
+            and not _has_tag(tag_idx, oid, "tutor-land")
+            and not _has_tag(tag_idx, oid, "ramp")
+            and "Land" not in front_tl
+        ):
+            nonland_tutor_cards.append(nm)
 
     is_virtual_deck = deck.source in ("<stdin>", "<text>")
     deck_arg = "" if is_virtual_deck else shlex.quote(deck.source)
@@ -508,11 +552,113 @@ def analyze_deck_gaps(
             ),
         })
 
-    if len(gcs) > 3:
+    combos_checked = combo_summary is not None
+    two_card_combos_count = int(combo_summary.get("two_card_present_count", 0)) if combo_summary else 0
+    two_card_combos: list[str] = list(combo_summary.get("two_card_combos") or [])[:4] if combo_summary else []
+
+    bracket_level = 2
+    bracket_reasons: list[str] = []
+
+    if len(gcs) >= 7:
+        bracket_level = max(bracket_level, 5)
+        bracket_reasons.append(
+            f"{len(gcs)} Game Changers ({', '.join(gcs)}) — exceeds Bracket 4's cap of 6, placing the deck in Bracket 5 (Unlimited)."
+        )
+    elif len(gcs) >= 4:
+        bracket_level = max(bracket_level, 4)
+        bracket_reasons.append(
+            f"{len(gcs)} Game Changers ({', '.join(gcs)}) — exceeds Bracket 3's cap of 3 (Bracket 4 allows up to 6)."
+        )
+    elif gcs:
+        bracket_level = max(bracket_level, 3)
+        bracket_reasons.append(
+            f"{len(gcs)} Game Changer{'' if len(gcs) == 1 else 's'} ({', '.join(gcs)}) — within Bracket 3's limit of 3 (Brackets 1–2 allow 0)."
+        )
+    else:
+        bracket_reasons.append("0 Game Changers (meets Bracket 1–2 limit of 0).")
+
+    if len(fast_mana_gcs) >= 4:
+        bracket_level = max(bracket_level, 5)
+        bracket_reasons.append(
+            f"{len(fast_mana_gcs)} Permanent Fast Mana Game Changers ({', '.join(fast_mana_gcs)}) — exceeds Bracket 4's cap of 3, placing the deck in Bracket 5 (Unlimited)."
+        )
+    elif fast_mana_gcs:
+        bracket_level = max(bracket_level, 4)
+        bracket_reasons.append(
+            f"{len(fast_mana_gcs)} Permanent Fast Mana Game Changer{'' if len(fast_mana_gcs) == 1 else 's'} ({', '.join(fast_mana_gcs)}) — prohibited in Bracket 3 (Bracket 4 allows up to 3)."
+        )
+
+    if mld_cards:
+        bracket_level = max(bracket_level, 5)
+        bracket_reasons.append(
+            f"{len(mld_cards)} Mass Land Denial card{'' if len(mld_cards) == 1 else 's'} ({', '.join(mld_cards)}) — restricted to Bracket 5 (Unlimited)."
+        )
+
+    if combos_checked:
+        if two_card_combos_count > 0:
+            bracket_level = max(bracket_level, 4)
+            shown = "; ".join(two_card_combos[:2])
+            extra = f" (+{two_card_combos_count - 2} more)" if two_card_combos_count > 2 else ""
+            bracket_reasons.append(
+                f"{two_card_combos_count} two-card Spellbook combo{'' if two_card_combos_count == 1 else 's'} detected ({shown}{extra}) — intentional two-card combos are Bracket 4+."
+            )
+        else:
+            bracket_reasons.append("0 two-card combos detected in Commander Spellbook.")
+    else:
+        bracket_reasons.append(
+            "Commander Spellbook combo check unavailable — two-card combos were not verified."
+        )
+
+    if len(extra_turn_cards) >= 3:
+        bracket_level = max(bracket_level, 4)
+        bracket_reasons.append(
+            f"{len(extra_turn_cards)} extra-turn spells ({', '.join(extra_turn_cards)}) — chaining extra turns is Bracket 4+."
+        )
+    elif extra_turn_cards:
+        bracket_reasons.append(
+            f"{len(extra_turn_cards)} extra-turn spell{'' if len(extra_turn_cards) == 1 else 's'} ({', '.join(extra_turn_cards)}) — allowed in low quantity without chaining (informational)."
+        )
+
+    if nonland_tutor_cards:
+        sample = ", ".join(nonland_tutor_cards[:5])
+        extra = f" (+{len(nonland_tutor_cards) - 5} more)" if len(nonland_tutor_cards) > 5 else ""
+        bracket_reasons.append(
+            f"{len(nonland_tutor_cards)} nonland tutor{'' if len(nonland_tutor_cards) == 1 else 's'} detected ({sample}{extra}) — informational (efficient tutors are tracked via Game Changers)."
+        )
+
+    if bracket_level == 2:
+        bracket_reasons.append(
+            "Fits estimated minimum Bracket 2 (Battlecruiser) based on detected cards; Bracket 1 (Exhibition) depends on theme and table intent."
+        )
+
+    bracket_labels = {
+        1: "Bracket 1 — Exhibition",
+        2: "Bracket 2 — Battlecruiser",
+        3: "Bracket 3 — Clash",
+        4: "Bracket 4 — High-Power",
+        5: "Bracket 5 — Unlimited",
+    }
+
+    if len(gcs) >= 7 or len(fast_mana_gcs) >= 4:
         gaps.append({
             "id": "game_changers_over_cap",
-            "severity": "high",
-            "summary": f"Deck has {len(gcs)} Game Changers ({', '.join(gcs)}), exceeding Bracket 3's max of 3.",
+            "severity": "medium",
+            "summary": (
+                f"Deck runs {len(gcs)} Game Changers ({len(fast_mana_gcs)} Permanent Fast Mana), placing it in Bracket 5 (Unlimited). "
+                "Bracket 4 caps at 6 Game Changers (max 3 Permanent Fast Mana)."
+            ),
+            "query": None,
+            "suggested_command": None,
+        })
+    elif len(gcs) > 3 or fast_mana_gcs:
+        fm_note = f"; {len(fast_mana_gcs)} Permanent Fast Mana" if fast_mana_gcs else ""
+        gaps.append({
+            "id": "game_changers_over_cap",
+            "severity": "medium",
+            "summary": (
+                f"Deck runs {len(gcs)} Game Changer{'' if len(gcs) == 1 else 's'} ({', '.join(gcs)}{fm_note}), placing it in Bracket 4 (High-Power). "
+                "Bracket 3 allows up to 3 Game Changers with 0 Permanent Fast Mana."
+            ),
             "query": None,
             "suggested_command": None,
         })
@@ -524,6 +670,19 @@ def analyze_deck_gaps(
         "color_identity": ci_str,
         "missing_from_oracle": missing,
         "legality_issues": legality_issues,
+        "bracket": {
+            "level": bracket_level,
+            "label": bracket_labels.get(bracket_level, f"Bracket {bracket_level}"),
+            "game_changers": gcs,
+            "fast_mana_game_changers": fast_mana_gcs,
+            "mass_land_denial": mld_cards,
+            "extra_turns": extra_turn_cards,
+            "nonland_tutors": nonland_tutor_cards,
+            "two_card_combos_count": two_card_combos_count,
+            "two_card_combos": two_card_combos,
+            "combos_checked": combos_checked,
+            "reasons": bracket_reasons,
+        },
         "composition": {
             "total": total_submitted,
             "resolved": len(all_cards),

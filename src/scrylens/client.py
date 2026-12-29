@@ -417,13 +417,42 @@ class Scrylens:
         *,
         refresh_deck: bool = False,
     ) -> GapReport:
-        _, all_by_name, tag_idx = self.engine.ensure_ready()
+        sidx, all_by_name, tag_idx = self.engine.ensure_ready()
+        resolved = resolve_deck(deck, cache_dir=self.cache_dir, refresh=refresh_deck)
+        combo_summary: dict[str, Any] | None = None
+        cidx = combos_mod.load_local_combos(sidx.cards, cache_dir=self.cache_dir)
+        if cidx is not None:
+            deck_idxs: set[int] = set()
+            cmdr_idxs: set[int] = set()
+            deck_ci: set[str] = set()
+            for nm in resolved.commanders:
+                i = discover_mod._lookup_card_idx(sidx, nm)
+                if i is not None:
+                    deck_idxs.add(i)
+                    cmdr_idxs.add(i)
+                    deck_ci.update(sidx.cards[i].get("color_identity") or [])
+            for nm, _ in resolved.mainboard:
+                i = discover_mod._lookup_card_idx(sidx, nm)
+                if i is not None:
+                    deck_idxs.add(i)
+            card_names = [c["name"] for c in sidx.cards]
+            scan = cidx.scan_deck(deck_idxs, cmdr_idxs, card_names, deck_ci=deck_ci or None, limit=25)
+            two_card_labels = [
+                f"{' + '.join(h['cards'])} ({h['result']})" if h.get("result") else " + ".join(h["cards"])
+                for h in scan.get("present", [])
+                if h.get("n_cards") == 2
+            ][:4]
+            combo_summary = {
+                "two_card_present_count": int(scan.get("two_card_present_count", 0)),
+                "two_card_combos": two_card_labels,
+            }
         raw = gaps_mod.analyze_deck_gaps(
-            deck,
+            resolved,
             cache_dir=self.cache_dir,
             by_name=all_by_name,
             tag_idx=tag_idx,
-            refresh_deck=refresh_deck,
+            combo_summary=combo_summary,
+            refresh_deck=False,
         )
         return GapReport.from_dict(raw)
 

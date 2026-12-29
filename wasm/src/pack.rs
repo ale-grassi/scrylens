@@ -124,11 +124,15 @@ impl<'a> Cursor<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.buf.len() {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| format!("SLPK offset overflow at {} + {}", self.pos, n))?;
+        if end > self.buf.len() {
             return Err(format!("SLPK truncated at offset {} (needed {} bytes)", self.pos, n));
         }
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
 
@@ -138,21 +142,24 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_u16_vec(&mut self, n: usize) -> Result<Vec<u16>, String> {
-        let b = self.take(n * 2)?;
+        let bytes = n.checked_mul(2).ok_or_else(|| "SLPK u16 vec overflow".to_string())?;
+        let b = self.take(bytes)?;
         Ok(b.chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect())
     }
 
     fn read_i16_vec(&mut self, n: usize) -> Result<Vec<i16>, String> {
-        let b = self.take(n * 2)?;
+        let bytes = n.checked_mul(2).ok_or_else(|| "SLPK i16 vec overflow".to_string())?;
+        let b = self.take(bytes)?;
         Ok(b.chunks_exact(2)
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect())
     }
 
     fn read_u32_vec(&mut self, n: usize) -> Result<Vec<u32>, String> {
-        let b = self.take(n * 4)?;
+        let bytes = n.checked_mul(4).ok_or_else(|| "SLPK u32 vec overflow".to_string())?;
+        let b = self.take(bytes)?;
         Ok(b.chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect())
@@ -161,7 +168,8 @@ impl<'a> Cursor<'a> {
     fn read_string_col(&mut self) -> Result<StringColumn, String> {
         let n = self.read_u32()? as usize;
         let total_bytes = self.read_u32()? as usize;
-        let offsets = self.read_u32_vec(n + 1)?;
+        let n_plus1 = n.checked_add(1).ok_or_else(|| "SLPK string column count overflow".to_string())?;
+        let offsets = self.read_u32_vec(n_plus1)?;
         let data = self.take(total_bytes)?.to_vec();
         let mut prev = 0u32;
         for &off in &offsets {
@@ -178,14 +186,14 @@ impl<'a> Cursor<'a> {
         let mut shift = 0u32;
         loop {
             let b = self.take(1)?[0];
+            if shift >= 32 || (shift == 28 && (b & 0x70) != 0) {
+                return Err("SLPK corrupt varint".into());
+            }
             out |= ((b & 0x7F) as u32) << shift;
             if b & 0x80 == 0 {
                 return Ok(out);
             }
             shift += 7;
-            if shift > 35 {
-                return Err("SLPK corrupt varint".into());
-            }
         }
     }
 }
@@ -253,10 +261,13 @@ impl Pack {
             let off = c.read_u32()? as usize;
             let len = c.read_u32()? as usize;
             let _res = c.read_u32()?;
-            if off + len > bytes.len() {
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| format!("Section {sid} offset overflow"))?;
+            if end > bytes.len() {
                 return Err(format!("Section {sid} out of bounds"));
             }
-            sections.insert(sid, &bytes[off..off + len]);
+            sections.insert(sid, &bytes[off..end]);
         }
 
         let meta_bytes = sections.get(&SECTION_META).ok_or("Missing META section")?;
@@ -264,7 +275,8 @@ impl Pack {
 
         let fixed_bytes = sections.get(&SECTION_FIXED).ok_or("Missing FIXED section")?;
         let mut fc = Cursor::new(fixed_bytes);
-        let raw_uuids = fc.take(n_cards * 16)?;
+        let uuid_bytes = n_cards.checked_mul(16).ok_or_else(|| "SLPK UUID count overflow".to_string())?;
+        let raw_uuids = fc.take(uuid_bytes)?;
         let mut uuids = Vec::with_capacity(n_cards);
         for chunk in raw_uuids.chunks_exact(16) {
             let mut arr = [0u8; 16];

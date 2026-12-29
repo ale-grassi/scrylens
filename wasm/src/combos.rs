@@ -159,7 +159,7 @@ impl ComboIndex {
             ));
         }
         let snap_str = std::str::from_utf8(snap_raw).unwrap_or("00000000").trim_end_matches('\0');
-        let snapshot_date = if snap_str.len() == 8 && snap_str != "00000000" {
+        let snapshot_date = if snap_str.len() == 8 && snap_str.is_ascii() && snap_str != "00000000" {
             format!("{}-{}-{}", &snap_str[0..4], &snap_str[4..6], &snap_str[6..8])
         } else {
             String::new()
@@ -466,4 +466,77 @@ impl ComboIndex {
             one_card_away,
         })
     }
+
+    /// Full, untruncated scan returning exact bracket-relevant 2-card combo evidence for `gaps::analyze_gaps`.
+    pub fn summarize_bracket_combos(
+        &self,
+        pack: &Pack,
+        deck_idxs: &[usize],
+        cmdr_idxs: &[usize],
+    ) -> ComboBracketSummary {
+        let byte_len = (self.n_cards + 7) >> 3;
+        let mut deck_bits = vec![0u8; byte_len];
+        let mut cmdr_bits = vec![0u8; byte_len];
+        for &i in deck_idxs {
+            if i < self.n_cards {
+                deck_bits[i >> 3] |= 1u8 << (i & 7);
+            }
+        }
+        for &i in cmdr_idxs {
+            if i < self.n_cards {
+                cmdr_bits[i >> 3] |= 1u8 << (i & 7);
+            }
+        }
+        let has_bit = |bits: &[u8], idx: usize| -> bool { (bits[idx >> 3] & (1u8 << (idx & 7))) != 0 };
+
+        let mut two_card_present_count = 0usize;
+        let mut two_card_combos: Vec<String> = Vec::new();
+        let mut pos = 0usize;
+        for i in 0..self.n_variants {
+            let k = self.n_pieces[i] as usize;
+            let pieces = &self.piece_cards[pos..pos + k];
+            pos += k;
+            if k != 2 {
+                continue;
+            }
+            let fl = self.flags[i];
+            if (fl & FLAG_HAS_QTY_GT1) != 0 || (fl & FLAG_HAS_TEMPLATE) != 0 {
+                continue;
+            }
+            let cm = self.cmdr_bits[i];
+            let mut ok = true;
+            for (j, &c_u16) in pieces.iter().enumerate() {
+                let c = c_u16 as usize;
+                let needs_cmdr = (cm & (1u8 << j)) != 0;
+                if !(if needs_cmdr { has_bit(&cmdr_bits, c) } else { has_bit(&deck_bits, c) }) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            two_card_present_count += 1;
+            if two_card_combos.len() < 4 {
+                let a = pack.names.get(pieces[0] as usize);
+                let b = pack.names.get(pieces[1] as usize);
+                let res = self.results.get(self.rids[i] as usize).map(String::as_str).unwrap_or("");
+                if res.is_empty() {
+                    two_card_combos.push(format!("{a} + {b}"));
+                } else {
+                    two_card_combos.push(format!("{a} + {b} ({res})"));
+                }
+            }
+        }
+        ComboBracketSummary {
+            two_card_present_count,
+            two_card_combos,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ComboBracketSummary {
+    pub two_card_present_count: usize,
+    pub two_card_combos: Vec<String>,
 }

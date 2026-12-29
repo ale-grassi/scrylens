@@ -1,0 +1,761 @@
+/**
+ * Stateless MCP Streamable HTTP (2025-03-26) JSON-RPC 2.0 handler
+ * exposing ScryLens Rust WASM card search, Synergy deck completion, December 2026
+ * Commander Bracket & gap analysis, and 130k+ Commander Spellbook combos.
+ */
+
+import { resolveDeckInput } from "./deckUrl.ts";
+import { EngineError, type ScrylensWasmEngine } from "./engine.ts";
+
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
+const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
+const SERVER_INFO = {
+  name: "scrylens-mcp",
+  title: "ScryLens — MTG Commander Search, Synergy & Combos",
+  version: "0.3.0",
+};
+const SERVER_INSTRUCTIONS =
+  "Zero-install Magic: The Gathering Commander search engine over daily Scryfall Oracle Cards, Scryfall Functional Tags, " +
+  "custom Synergy whole-deck embeddings, December 2026 Commander Bracket estimation, and 130k+ Commander Spellbook combos. " +
+  "Prefer scrylens_discover for concept + whole-deck synergy searches, scrylens_gaps and scrylens_combos for deck audits, " +
+  "and scrylens_card_detail to verify full oracle text. Color identities accept guild/shard/wedge names like 'esper', 'mardu', 'sultai', 'colorless'.";
+
+export const MAX_TOP = 50;
+export const DEFAULT_TOP = 15;
+export const MAX_JSON_BODY_BYTES = 64 * 1024;
+export const MAX_CONCEPT_CHARS = 500;
+export const MAX_SIMILAR_SEEDS = 12;
+const MAX_MCP_BATCH = 8;
+
+const DEFAULT_ALLOWED_MCP_ORIGINS = new Set([
+  "https://ale-grassi.github.io",
+  "https://claude.ai",
+  "https://chatgpt.com",
+  "https://gemini.google.com",
+]);
+
+export const PUBLIC_CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Accept",
+};
+
+interface JsonRpcRequest {
+  jsonrpc?: unknown;
+  id?: string | number | null;
+  method?: unknown;
+  params?: Record<string, unknown>;
+}
+
+interface JsonRpcResponse {
+  jsonrpc: "2.0";
+  id: string | number | null;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+class InvalidParamsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidParamsError";
+  }
+}
+
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+const READ_ONLY_NET_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: true,
+};
+
+export const MCP_TOOLS = [
+  {
+    name: "scrylens_status",
+    description:
+      "Check ScryLens engine status, daily Scryfall card/tag counts, loaded Synergy model dimension/version, and Commander Spellbook combo snapshot date.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "scrylens_discover",
+    description:
+      "Multi-channel RRF Commander card discovery fusing free-text concepts, Scryfall Oracle Tags, seed cards, and whole-deck Synergy collaborative fit. " +
+      "Structured filters (tags, ci, mv_max, types) are strictly enforced by default. Use sort='sleeper' for hidden gems or sort='newest' for recent printings.",
+    annotations: READ_ONLY_NET_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        concept: { type: "string", maxLength: MAX_CONCEPT_CHARS, description: "Natural-language mechanics or rules text concept." },
+        tags: { type: "array", items: { type: "string" }, description: "Required Scryfall Oracle Tags (AND)." },
+        any_tags: { type: "array", items: { type: "string" }, description: "Match any of these Scryfall Oracle Tags (OR)." },
+        not_tags: { type: "array", items: { type: "string" }, description: "Exclude cards with these Scryfall Oracle Tags." },
+        like: { type: "array", items: { type: "string" }, maxItems: MAX_SIMILAR_SEEDS, description: "Seed card names for mechanical/tag cousins." },
+        for_deck: { type: "string", description: "Pasted multi-line Commander decklist or public Archidekt URL for whole-deck Synergy matching." },
+        ci: { type: "string", description: "Color identity filter (e.g. 'WUB', 'mardu', 'esper', 'colorless')." },
+        mv_min: { type: "number", description: "Minimum mana value." },
+        mv_max: { type: "number", description: "Maximum mana value." },
+        card_types: { type: "array", items: { type: "string" }, description: "Include card types (e.g. ['creature', 'artifact', 'instant', 'permanent', 'noncreature'])." },
+        not_types: { type: "array", items: { type: "string" }, description: "Exclude card types." },
+        no_gc: { type: "boolean", description: "Exclude Commander Bracket Game Changers.", default: false },
+        exclude_lands: { type: "boolean", description: "Exclude lands.", default: false },
+        exclude_two_card_combos: { type: "boolean", description: "Hide cards that complete a 2-card Spellbook combo with for_deck.", default: false },
+        new_only: { type: "boolean", description: "Only first-time printings.", default: false },
+        strict_structured: { type: "boolean", description: "Strictly enforce tags/types/MV constraints (default true).", default: true },
+        sort: { type: "string", enum: ["rrf", "agreement", "sleeper", "newest", "mv"], default: "rrf" },
+        top: { type: "integer", minimum: 1, maximum: MAX_TOP, default: DEFAULT_TOP },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "scrylens_find",
+    description:
+      "Deterministic structured search over Scryfall Oracle Tags, trigger subjects ('you', 'opponent', 'any'), safe oracle regexes, mana value, and card types.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        tags: { type: "array", items: { type: "string" }, description: "Required Scryfall Oracle Tags (AND)." },
+        any_tags: { type: "array", items: { type: "string" }, description: "Match any of these Scryfall Oracle Tags (OR)." },
+        not_tags: { type: "array", items: { type: "string" }, description: "Exclude these Scryfall Oracle Tags." },
+        oracle_regex: { type: "string", maxLength: 120, description: "Short case-insensitive safe regex (max 120 chars, no nested quantifiers)." },
+        trigger_subject: { type: "string", enum: ["you", "opponent", "any"], description: "Filter triggered abilities by trigger subject." },
+        concept: { type: "string", maxLength: MAX_CONCEPT_CHARS, description: "Optional free-text relevance ranking over structured matches." },
+        name_contains: { type: "string", maxLength: 100, description: "Case-insensitive substring match on card name." },
+        ci: { type: "string", description: "Color identity filter (e.g. 'WBR', 'mardu', 'esper')." },
+        mv_min: { type: "number" },
+        mv_max: { type: "number" },
+        card_types: { type: "array", items: { type: "string" } },
+        not_types: { type: "array", items: { type: "string" } },
+        no_gc: { type: "boolean", default: false },
+        exclude_lands: { type: "boolean", default: false },
+        sort: { type: "string", enum: ["edhrec", "relevance", "sleeper", "newest", "mv", "name"], default: "edhrec" },
+        top: { type: "integer", minimum: 1, maximum: MAX_TOP, default: DEFAULT_TOP },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "scrylens_similar",
+    description: "Find mechanical and functional-tag cousins of one or more seed cards.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        cards: { type: "array", items: { type: "string" }, minItems: 1, maxItems: MAX_SIMILAR_SEEDS, description: "Seed card names." },
+        ci: { type: "string", description: "Color identity filter." },
+        mv_max: { type: "number" },
+        card_types: { type: "array", items: { type: "string" } },
+        no_gc: { type: "boolean", default: false },
+        top: { type: "integer", minimum: 1, maximum: MAX_TOP, default: DEFAULT_TOP },
+      },
+      required: ["cards"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "scrylens_gaps",
+    description:
+      "Analyze a Commander decklist (pasted text or public Archidekt URL) for CR 702.124 legality, December 2026 Commander Bracket estimate (including Permanent Fast Mana Game Changers, MLD, and untruncated Spellbook 2-card combos), mana curve, lands + MDFCs, functional roles, and detected deck gaps.",
+    annotations: READ_ONLY_NET_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        deck: { type: "string", description: "Pasted multi-line Commander decklist (Moxfield/Archidekt/MTGO/ManaBox/plain) or public Archidekt URL." },
+      },
+      required: ["deck"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "scrylens_combos",
+    description:
+      "Scan a Commander decklist against 130,000+ Commander Spellbook combos to report exact in-deck combos, conditional combos, and 1-card-away combos with bracket tags, popularity, and salt.",
+    annotations: READ_ONLY_NET_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        deck: { type: "string", description: "Pasted multi-line Commander decklist or public Archidekt URL." },
+        limit: { type: "integer", minimum: 1, maximum: 60, default: 25, description: "Max combos returned per section." },
+      },
+      required: ["deck"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "scrylens_tags",
+    description: "Search Scryfall functional Oracle Tags by keyword to discover exact tag slugs for scrylens_find / scrylens_discover.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", maxLength: 100, description: "Keyword or partial tag slug (e.g. 'draw', 'reanimate', 'blink', 'ramp')." },
+        limit: { type: "integer", minimum: 1, maximum: 50, default: 20 },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "scrylens_card_detail",
+    description: "Verify full Scryfall oracle text, mana cost, color identity, type line, stats, EDHREC rank, Game Changer flag, and functional tags for a Commander-legal card.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        card: { type: "string", maxLength: 140, description: "Exact card name (or front face name for double-faced cards)." },
+      },
+      required: ["card"],
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+const KNOWN_TOOL_NAMES = new Set<string>(MCP_TOOLS.map((t) => t.name));
+
+export async function readBoundedJsonBody(request: Request, maxBytes = MAX_JSON_BODY_BYTES): Promise<unknown> {
+  const cl = request.headers.get("Content-Length");
+  if (cl) {
+    const parsedLen = Number(cl);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw new EngineError(`Request body exceeds ${maxBytes} byte safety limit.`, 413);
+    }
+  }
+  const reader = request.body?.getReader();
+  if (!reader) {
+    throw new EngineError("Missing JSON request body.", 400);
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new EngineError(`Request body exceeds ${maxBytes} byte safety limit.`, 413);
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    merged.set(c, pos);
+    pos += c.byteLength;
+  }
+  const text = new TextDecoder().decode(merged);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new EngineError("Parse error: invalid JSON body", 400);
+  }
+}
+
+export function clampInt(val: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof val === "number" && Number.isFinite(val) ? Math.trunc(val) : fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+export function asStringArray(val: unknown, maxItems = 32): string[] | undefined {
+  if (!Array.isArray(val)) return undefined;
+  const out = val
+    .slice(0, maxItems)
+    .map((x) => String(x).trim())
+    .filter(Boolean);
+  return out.length > 0 ? out : undefined;
+}
+
+export function normalizeAnyTags(val: unknown): string[][] | undefined {
+  if (!Array.isArray(val) || val.length === 0) return undefined;
+  if (val.every((x) => typeof x === "string")) {
+    const flat = asStringArray(val, 24);
+    return flat ? [flat] : undefined;
+  }
+  const groups: string[][] = [];
+  for (const item of val.slice(0, 8)) {
+    if (Array.isArray(item)) {
+      const grp = asStringArray(item, 24);
+      if (grp) groups.push(grp);
+    } else if (typeof item === "string" && item.trim()) {
+      groups.push([item.trim()]);
+    }
+  }
+  return groups.length > 0 ? groups : undefined;
+}
+
+export function normalizeConcept(val: unknown): string | undefined {
+  if (typeof val !== "string") return undefined;
+  const s = val.trim();
+  if (!s) return undefined;
+  if (s.length > MAX_CONCEPT_CHARS) {
+    throw new InvalidParamsError(`concept exceeds ${MAX_CONCEPT_CHARS}-character limit.`);
+  }
+  return s;
+}
+
+function scryfallCardUrl(name: string, id?: string): string {
+  if (id && id.length >= 32) {
+    return `https://scryfall.com/card/${encodeURIComponent(id)}`;
+  }
+  return `https://scryfall.com/search?q=!${encodeURIComponent(`"${name}"`)}`;
+}
+
+function edhrecCardSlug(name: string): string {
+  const front = name.split(" // ")[0];
+  return front
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/['",]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+export function slimHit(raw: Record<string, unknown>, fullDetail = false): Record<string, unknown> {
+  const name = String(raw.name || "");
+  const id = typeof raw.id === "string" ? raw.id : undefined;
+  const oracleFull = String(raw.oracle ?? "");
+  const oracle = fullDetail || oracleFull.length <= 260 ? oracleFull : `${oracleFull.slice(0, 257)}...`;
+  const out: Record<string, unknown> = {
+    name,
+    mana_cost: raw.mana_cost ?? "",
+    cmc: raw.cmc ?? 0,
+    color_identity: raw.color_identity ?? "",
+    type_line: raw.type_line ?? "",
+    stats: raw.stats ?? "",
+    edhrec_rank: raw.edhrec_rank ?? null,
+    game_changer: Boolean(raw.game_changer),
+    is_new_release: Boolean(raw.is_new_release),
+    is_sleeper: Boolean(raw.is_sleeper),
+    oracle,
+  };
+  if (fullDetail) {
+    out.released_at = raw.released_at ?? "";
+    out.scryfall_url = scryfallCardUrl(name, id);
+    out.edhrec_url = `https://edhrec.com/cards/${edhrecCardSlug(name)}`;
+  }
+  if (raw.layout_label) out.layout_label = raw.layout_label;
+  if (Array.isArray(raw.functional_tags) && raw.functional_tags.length > 0) {
+    out.functional_tags = raw.functional_tags.slice(0, fullDetail ? 16 : 6);
+  }
+  for (const k of ["rrf_score", "sim", "relevance", "channel_groups", "two_card_combo_with"]) {
+    if (raw[k] !== undefined && raw[k] !== null) {
+      out[k] = raw[k];
+    }
+  }
+  return out;
+}
+
+function isAllowedMcpOrigin(origin: string, requestOrigin: string, extraAllowed?: string): boolean {
+  if (origin === requestOrigin) return true;
+  if (DEFAULT_ALLOWED_MCP_ORIGINS.has(origin)) return true;
+  if (/^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(origin)) return true;
+  if (extraAllowed) {
+    for (const entry of extraAllowed.split(",")) {
+      const clean = entry.trim().replace(/\/+$/, "");
+      if (clean && (clean === "*" || clean === origin)) return true;
+    }
+  }
+  return false;
+}
+
+function mcpHeaders(origin: string | null): Record<string, string> {
+  const hdrs: Record<string, string> = {
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Authorization",
+    "Access-Control-Expose-Headers": "Mcp-Session-Id, MCP-Protocol-Version",
+    Vary: "Origin",
+  };
+  if (origin) {
+    hdrs["Access-Control-Allow-Origin"] = origin;
+  }
+  return hdrs;
+}
+
+async function executeTool(
+  engine: ScrylensWasmEngine,
+  name: string,
+  args: Record<string, unknown>,
+  waitUntil?: (p: Promise<unknown>) => void
+): Promise<Record<string, unknown>> {
+  switch (name) {
+    case "scrylens_status": {
+      await engine.ensureReady(waitUntil);
+      return engine.getStatus();
+    }
+
+    case "scrylens_discover": {
+      const forDeckRaw = typeof args.for_deck === "string" ? args.for_deck : undefined;
+      const forDeckText = forDeckRaw ? await resolveDeckInput(forDeckRaw, "for_deck") : undefined;
+      const like = asStringArray(args.like, MAX_SIMILAR_SEEDS);
+      const res = await engine.discover(
+        {
+          concept: normalizeConcept(args.concept),
+          tags: asStringArray(args.tags),
+          any_tags: normalizeAnyTags(args.any_tags),
+          not_tags: asStringArray(args.not_tags),
+          like,
+          for_deck_text: forDeckText,
+          ci: typeof args.ci === "string" ? args.ci : undefined,
+          mv_min: typeof args.mv_min === "number" && Number.isFinite(args.mv_min) ? args.mv_min : undefined,
+          mv_max: typeof args.mv_max === "number" && Number.isFinite(args.mv_max) ? args.mv_max : undefined,
+          card_types: asStringArray(args.card_types),
+          not_types: asStringArray(args.not_types),
+          no_gc: Boolean(args.no_gc),
+          exclude_lands: args.exclude_lands === undefined ? undefined : Boolean(args.exclude_lands),
+          exclude_two_card_combos: Boolean(args.exclude_two_card_combos),
+          new_only: Boolean(args.new_only),
+          strict_structured: args.strict_structured === undefined ? true : Boolean(args.strict_structured),
+          sort: typeof args.sort === "string" ? args.sort : "rrf",
+          top: clampInt(args.top, DEFAULT_TOP, 1, MAX_TOP),
+        },
+        waitUntil
+      );
+      const topArr = Array.isArray(res.top) ? (res.top as Record<string, unknown>[]) : [];
+      return {
+        total_matches: res.total_matches,
+        shown: topArr.length,
+        channel_groups: res.channel_groups,
+        inferred_tags: res.inferred_tags,
+        active_models: res.active_models,
+        top: topArr.map((h) => slimHit(h, false)),
+      };
+    }
+
+    case "scrylens_find": {
+      const res = await engine.find(
+        {
+          tags: asStringArray(args.tags),
+          any_tags: normalizeAnyTags(args.any_tags),
+          not_tags: asStringArray(args.not_tags),
+          oracle_regex: typeof args.oracle_regex === "string" ? args.oracle_regex : undefined,
+          trigger_subject: typeof args.trigger_subject === "string" ? args.trigger_subject : undefined,
+          concept: normalizeConcept(args.concept),
+          name_contains: typeof args.name_contains === "string" ? args.name_contains.slice(0, 100) : undefined,
+          ci: typeof args.ci === "string" ? args.ci : undefined,
+          mv_min: typeof args.mv_min === "number" && Number.isFinite(args.mv_min) ? args.mv_min : undefined,
+          mv_max: typeof args.mv_max === "number" && Number.isFinite(args.mv_max) ? args.mv_max : undefined,
+          card_types: asStringArray(args.card_types),
+          not_types: asStringArray(args.not_types),
+          no_gc: Boolean(args.no_gc),
+          exclude_lands: Boolean(args.exclude_lands),
+          sort: typeof args.sort === "string" ? args.sort : "edhrec",
+          top: clampInt(args.top, DEFAULT_TOP, 1, MAX_TOP),
+        },
+        waitUntil
+      );
+      const topArr = Array.isArray(res.top) ? (res.top as Record<string, unknown>[]) : [];
+      return {
+        total_matches: res.total_matches,
+        shown: topArr.length,
+        top: topArr.map((h) => slimHit(h, false)),
+      };
+    }
+
+    case "scrylens_similar": {
+      const cards = asStringArray(args.cards, MAX_SIMILAR_SEEDS);
+      if (!cards || cards.length === 0) {
+        throw new InvalidParamsError("`cards` must be a non-empty array of card names.");
+      }
+      const res = await engine.similar(
+        {
+          like: cards,
+          ci: typeof args.ci === "string" ? args.ci : undefined,
+          mv_max: typeof args.mv_max === "number" && Number.isFinite(args.mv_max) ? args.mv_max : undefined,
+          card_types: asStringArray(args.card_types),
+          no_gc: Boolean(args.no_gc),
+          top: clampInt(args.top, DEFAULT_TOP, 1, MAX_TOP),
+        },
+        waitUntil
+      );
+      const topArr = Array.isArray(res.top) ? (res.top as Record<string, unknown>[]) : [];
+      return {
+        seeds: cards,
+        shown: topArr.length,
+        active_models: res.active_models,
+        top: topArr.map((h) => slimHit(h, false)),
+      };
+    }
+
+    case "scrylens_gaps": {
+      const deckRaw = typeof args.deck === "string" ? args.deck : "";
+      const deckText = await resolveDeckInput(deckRaw, "deck");
+      return await engine.gaps(deckText, waitUntil);
+    }
+
+    case "scrylens_combos": {
+      const deckRaw = typeof args.deck === "string" ? args.deck : "";
+      const deckText = await resolveDeckInput(deckRaw, "deck");
+      const limit = clampInt(args.limit, 25, 1, 60);
+      return await engine.checkCombos(deckText, limit, waitUntil);
+    }
+
+    case "scrylens_tags": {
+      const query = typeof args.query === "string" ? args.query.slice(0, 100) : "";
+      const limit = clampInt(args.limit, 20, 1, 50);
+      const list = await engine.tags(query, limit, waitUntil);
+      return { query, tags: list };
+    }
+
+    case "scrylens_card_detail": {
+      const card = typeof args.card === "string" ? args.card.trim().slice(0, 140) : "";
+      if (!card) throw new InvalidParamsError("`card` must be a non-empty card name.");
+      const raw = await engine.cardDetail(card, waitUntil);
+      return slimHit(raw, true);
+    }
+
+    default:
+      throw new InvalidParamsError(`Unknown tool: ${name}`);
+  }
+}
+
+async function handleJsonRpcMessage(
+  msg: JsonRpcRequest,
+  engine: ScrylensWasmEngine,
+  waitUntil?: (p: Promise<unknown>) => void
+): Promise<JsonRpcResponse | null> {
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+    return {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid JSON-RPC request" },
+    };
+  }
+  // Strict JSON-RPC 2.0 envelope validation (M5)
+  if (msg.jsonrpc !== "2.0") {
+    return {
+      jsonrpc: "2.0",
+      id: typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null,
+      error: { code: -32600, message: "Invalid Request: missing or unsupported jsonrpc='2.0'" },
+    };
+  }
+  // JSON-RPC responses sent by client have no method -> 202 accepted, no reply (M5)
+  if (msg.method === undefined && ("result" in msg || "error" in msg)) {
+    return null;
+  }
+  if (typeof msg.method !== "string" || !msg.method) {
+    return {
+      jsonrpc: "2.0",
+      id: typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null,
+      error: { code: -32600, message: "Invalid JSON-RPC request: missing method" },
+    };
+  }
+
+  // Per JSON-RPC 2.0 & MCP 2025-03-26: ANY message without `id` is a notification -> NEVER reply (202)
+  const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
+  if (!hasId || msg.method.startsWith("notifications/")) {
+    return null;
+  }
+  const id = msg.id ?? null;
+
+  switch (msg.method) {
+    case "initialize": {
+      const reqVer = typeof msg.params?.protocolVersion === "string" ? msg.params.protocolVersion : "";
+      const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(reqVer) ? reqVer : DEFAULT_PROTOCOL_VERSION;
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion,
+          capabilities: {
+            tools: { listChanged: false },
+          },
+          serverInfo: SERVER_INFO,
+          instructions: SERVER_INSTRUCTIONS,
+        },
+      };
+    }
+
+    case "ping": {
+      return { jsonrpc: "2.0", id, result: {} };
+    }
+
+    case "tools/list": {
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: { tools: MCP_TOOLS },
+      };
+    }
+
+    case "tools/call": {
+      const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";
+      if (!toolName || !KNOWN_TOOL_NAMES.has(toolName)) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: `Unknown or missing tool: ${toolName || "(empty)"}` },
+        };
+      }
+      const rawArgs = msg.params?.arguments;
+      if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Tool `arguments` must be a JSON object." },
+        };
+      }
+      const toolArgs = (rawArgs as Record<string, unknown> | undefined) ?? {};
+      try {
+        const result = await executeTool(engine, toolName, toolArgs, waitUntil);
+        // Compact single-line JSON (avoids sending duplicated pretty-printed + structuredContent blobs! U7)
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(result) }],
+            isError: false,
+          },
+        };
+      } catch (err) {
+        if (err instanceof InvalidParamsError) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: err.message },
+          };
+        }
+        const message = String((err as Error)?.message || err);
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: `Error: ${message}` }],
+            isError: true,
+          },
+        };
+      }
+    }
+
+    default: {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Method not found: ${msg.method}` },
+      };
+    }
+  }
+}
+
+export async function handleMcpRequest(
+  request: Request,
+  engine: ScrylensWasmEngine,
+  opts?: { allowedOrigins?: string; waitUntil?: (p: Promise<unknown>) => void }
+): Promise<Response> {
+  const reqOrigin = new URL(request.url).origin;
+  const suppliedOrigin = request.headers.get("Origin");
+  if (suppliedOrigin && !isAllowedMcpOrigin(suppliedOrigin, reqOrigin, opts?.allowedOrigins)) {
+    return new Response(
+      JSON.stringify({ error: "Forbidden Origin for MCP endpoint" }),
+      {
+        status: 403,
+        headers: { "Content-Type": "application/json", Vary: "Origin" },
+      }
+    );
+  }
+  const hdrs = mcpHeaders(suppliedOrigin);
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: hdrs });
+  }
+  if (request.method === "DELETE" || request.method === "GET") {
+    // Stateless Streamable HTTP MCP server does not support GET SSE streams or DELETE sessions -> 405 (M5)
+    return new Response(
+      JSON.stringify({
+        error: "Method Not Allowed — send MCP JSON-RPC 2.0 requests via POST /mcp",
+      }),
+      {
+        status: 405,
+        headers: {
+          ...hdrs,
+          Allow: "POST, OPTIONS",
+          "Content-Type": "application/json",
+        },
+      }
+    );
+  }
+  if (request.method !== "POST") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { ...hdrs, Allow: "POST, OPTIONS" },
+    });
+  }
+
+  let body: unknown;
+  try {
+    body = await readBoundedJsonBody(request, MAX_JSON_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof EngineError && err.status === 413) {
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: err.message } }),
+        { status: 413, headers: { ...hdrs, "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error: invalid JSON body" },
+      }),
+      {
+        status: 400,
+        headers: { ...hdrs, "Content-Type": "application/json" },
+      }
+    );
+  }
+
+  if (Array.isArray(body)) {
+    if (body.length === 0) {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Invalid Request: empty JSON-RPC batch" },
+        }),
+        { status: 400, headers: { ...hdrs, "Content-Type": "application/json" } }
+      );
+    }
+    if (body.length > MAX_MCP_BATCH) {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: `Invalid Request: batch exceeds limit of ${MAX_MCP_BATCH} items` },
+        }),
+        { status: 400, headers: { ...hdrs, "Content-Type": "application/json" } }
+      );
+    }
+    const responses: JsonRpcResponse[] = [];
+    for (const item of body) {
+      const res = await handleJsonRpcMessage(item as JsonRpcRequest, engine, opts?.waitUntil);
+      if (res !== null) responses.push(res);
+    }
+    if (responses.length === 0) {
+      return new Response(null, { status: 202, headers: hdrs });
+    }
+    return new Response(JSON.stringify(responses), {
+      status: 200,
+      headers: { ...hdrs, "Content-Type": "application/json" },
+    });
+  }
+
+  const res = await handleJsonRpcMessage(body as JsonRpcRequest, engine, opts?.waitUntil);
+  if (res === null) {
+    return new Response(null, { status: 202, headers: hdrs });
+  }
+  return new Response(JSON.stringify(res), {
+    status: 200,
+    headers: { ...hdrs, "Content-Type": "application/json" },
+  });
+}

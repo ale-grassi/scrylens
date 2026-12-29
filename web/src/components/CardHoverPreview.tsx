@@ -3,19 +3,24 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
+  type FocusEvent as ReactFocusEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
 import { cardKey } from "@/lib/deckCodec";
 import type { CardHit } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 interface HoverState {
   name: string;
   imageUrl: string | null;
   x: number;
   y: number;
+  width: number;
+  height: number;
 }
 
 interface CardPreviewContextValue {
@@ -26,27 +31,38 @@ interface CardPreviewContextValue {
 
 const CardPreviewContext = createContext<CardPreviewContextValue | null>(null);
 
-const PREVIEW_W = 232;
-const PREVIEW_H = 324;
-const MARGIN = 12;
+// Large, crisp, uniform hover preview (300×418 px default, scaled down only if viewport is smaller)
+const PREVIEW_W = 300;
+const PREVIEW_H = 418;
+const MARGIN = 14;
 
-function clampPosition(rect: DOMRect): { x: number; y: number } {
+function normalizePreviewUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  return url.replace("/small/", "/normal/");
+}
+
+function clampPosition(rect: DOMRect): { x: number; y: number; width: number; height: number } {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  // Prefer placing to the right of the hovered card name; flip left if not enough space
+  const maxW = Math.max(180, vw - 2 * MARGIN);
+  const maxH = Math.max(250, vh - 2 * MARGIN);
+  const scale = Math.min(1, maxW / PREVIEW_W, maxH / PREVIEW_H);
+  const width = Math.round(PREVIEW_W * scale);
+  const height = Math.round(PREVIEW_H * scale);
+
   let x = rect.right + MARGIN;
-  if (x + PREVIEW_W + MARGIN > vw) {
-    x = rect.left - PREVIEW_W - MARGIN;
+  if (x + width + MARGIN > vw) {
+    x = rect.left - width - MARGIN;
   }
   if (x < MARGIN) {
-    x = Math.max(MARGIN, Math.min(vw - PREVIEW_W - MARGIN, rect.left));
+    x = Math.max(MARGIN, Math.min(vw - width - MARGIN, rect.left));
   }
-  let y = rect.top - 24;
-  if (y + PREVIEW_H + MARGIN > vh) {
-    y = vh - PREVIEW_H - MARGIN;
+  let y = rect.top - 40;
+  if (y + height + MARGIN > vh) {
+    y = vh - height - MARGIN;
   }
   if (y < MARGIN) y = MARGIN;
-  return { x, y };
+  return { x, y, width, height };
 }
 
 export function CardPreviewProvider({
@@ -65,8 +81,9 @@ export function CardPreviewProvider({
 
   const seedImages = useCallback((cards: CardHit[]) => {
     for (const c of cards) {
-      if (c?.name && c.image_url) {
-        cacheRef.current.set(cardKey(c.name), c.image_url);
+      const url = normalizePreviewUrl(c?.image_url);
+      if (c?.name && url) {
+        cacheRef.current.set(cardKey(c.name), url);
       }
     }
   }, []);
@@ -81,21 +98,23 @@ export function CardPreviewProvider({
     if (!key) return;
     activeKeyRef.current = key;
 
-    if (directImageUrl) {
-      cacheRef.current.set(key, directImageUrl);
+    const cleanDirect = normalizePreviewUrl(directImageUrl);
+    if (cleanDirect) {
+      cacheRef.current.set(key, cleanDirect);
     }
-    const cached = directImageUrl || cacheRef.current.get(key) || null;
+    const cached = cleanDirect || cacheRef.current.get(key) || null;
     const pos = clampPosition(rect);
-    setHover({ name, imageUrl: cached, x: pos.x, y: pos.y });
+    setHover({ name, imageUrl: cached, ...pos });
 
     if (!cached) {
       resolveRef
         .current(name)
         .then((hit) => {
-          if (!hit?.image_url) return;
-          cacheRef.current.set(key, hit.image_url);
+          const resolved = normalizePreviewUrl(hit?.image_url);
+          if (!resolved) return;
+          cacheRef.current.set(key, resolved);
           if (activeKeyRef.current === key) {
-            setHover((prev) => (prev && cardKey(prev.name) === key ? { ...prev, imageUrl: hit.image_url } : prev));
+            setHover((prev) => (prev && cardKey(prev.name) === key ? { ...prev, imageUrl: resolved } : prev));
           }
         })
         .catch(() => {});
@@ -124,8 +143,14 @@ export function CardPreviewProvider({
     };
   }, [hidePreview]);
 
+  // Memoize provider value so hover updates never re-render memoized card trees (Opus 2)
+  const ctxValue = useMemo(
+    () => ({ seedImages, showPreview, hidePreview }),
+    [seedImages, showPreview, hidePreview]
+  );
+
   return (
-    <CardPreviewContext.Provider value={{ seedImages, showPreview, hidePreview }}>
+    <CardPreviewContext.Provider value={ctxValue}>
       {children}
       {hover && hover.imageUrl && (
         <div
@@ -134,8 +159,8 @@ export function CardPreviewProvider({
           style={{
             left: `${hover.x}px`,
             top: `${hover.y}px`,
-            width: `${PREVIEW_W}px`,
-            height: `${PREVIEW_H}px`,
+            width: `${hover.width}px`,
+            height: `${hover.height}px`,
           }}
         >
           <img
@@ -153,7 +178,7 @@ export function useCardPreview() {
   return useContext(CardPreviewContext);
 }
 
-/** Spread onto any card-name button/element to show its card image on mouse hover (ignored on touch). */
+/** Spread onto any card-name element to show its unified 300×418 card image on hover and keyboard focus. */
 export function useCardHoverHandlers(name: string, directImageUrl?: string | null) {
   const ctx = useContext(CardPreviewContext);
   if (!ctx) return {};
@@ -165,8 +190,57 @@ export function useCardHoverHandlers(name: string, directImageUrl?: string | nul
     onPointerLeave: () => {
       ctx.hidePreview();
     },
+    onFocus: (e: ReactFocusEvent<HTMLElement>) => {
+      if (e.currentTarget.matches(":focus-visible")) {
+        ctx.showPreview(name, e.currentTarget.getBoundingClientRect(), directImageUrl);
+      }
+    },
+    onBlur: () => {
+      ctx.hidePreview();
+    },
     onMouseDown: () => {
       ctx.hidePreview();
     },
   };
+}
+
+/** Single unified interactive card-name button with hover, keyboard focus preview, and click-to-inspect (Opus 3.2 / U6). */
+export function CardName({
+  name,
+  imageUrl,
+  onInspect,
+  className,
+  children,
+}: {
+  name: string;
+  imageUrl?: string | null;
+  onInspect?: (name: string) => void;
+  className?: string;
+  children?: ReactNode;
+}) {
+  const hoverHandlers = useCardHoverHandlers(name, imageUrl);
+  if (!onInspect) {
+    return (
+      <span
+        tabIndex={0}
+        className={cn("cursor-default underline decoration-dotted decoration-muted-foreground/50 underline-offset-2", className)}
+        {...hoverHandlers}
+      >
+        {children ?? name}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => onInspect(name)}
+      className={cn(
+        "inline text-left font-medium underline-offset-2 hover:text-primary hover:underline focus-visible:text-primary focus-visible:underline focus-visible:outline-none",
+        className
+      )}
+      {...hoverHandlers}
+    >
+      {children ?? name}
+    </button>
+  );
 }

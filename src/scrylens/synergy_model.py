@@ -1,15 +1,16 @@
-"""Commander Synergy-128 runtime loader, v2 Transformer cold-start sidecar/ONNX projector, and `±31` SLMV exporter.
+"""Commander Synergy-192 v3 runtime loader, 3-family Transformer cold-start sidecar/ONNX projector, and `±31` SLMV exporter.
 
-Loads the pinned `synergy-v1.npz` warm collaborative matrix (`allow_pickle=False`, SHA-256 verified),
-aligns warm card embeddings by `oracle_id` (untouched), and resolves brand-new or low-support nonland
-cards in strict priority order:
-  1. Precomputed `cold-synergy-v2.npz` (~527 KB, 3-seed fine-tuned BGE-large ensemble with epistemic
-     confidence gains; pure NumPy, zero ML runtime dependencies). Base installs match by `oracle_id`;
-     when the optional `scrylens[cold]` ONNX bundle is present, exact `input_hash` verification
-     detects card errata or new oracle tags and re-encodes changed/new cards automatically.
-  2. Optional local `cold-encoder-v2-onnx` (`scrylens[cold]`: `onnxruntime` + `tokenizers`, with a
-     2-layer incremental `h_text` cache so only newly spoiled or changed cards run the Transformer).
-  3. Built-in pure-NumPy Residual MLP / Ridge projector inside `synergy-v1.npz` (automatic offline fallback).
+Loads the pinned `synergy-v3.npz` warm collaborative matrix (`allow_pickle=False`, SHA-256 verified,
+192d embeddings + `B2_attn4` multi-theme attention query adapter), aligns warm card embeddings by
+`oracle_id` (untouched), and resolves brand-new or low-support nonland cards in strict priority order:
+  1. Precomputed `cold-synergy-v3.npz` (~715 KB, 3-family GTE-large + BGE-large + Harrier-0.6B ensemble
+     with epistemic confidence gains; pure NumPy, zero ML runtime dependencies). Base installs match by
+     `oracle_id`; when the optional `scrylens[cold]` ONNX bundle is present, exact `input_hash`
+     verification detects card errata or new oracle tags and re-encodes changed/new cards automatically.
+  2. Optional local `cold-encoder-v3-onnx` (`scrylens[cold]`: `onnxruntime` + `tokenizers`, weight-only
+     INT8 `GTE-large-en-v1.5` with `0.9995` parity and a 2-layer incremental `h_text` cache so only
+     newly spoiled or changed cards run the Transformer).
+  3. Built-in pure-NumPy Residual MLP / Ridge projector inside `synergy-v3.npz` (automatic offline fallback).
 """
 from __future__ import annotations
 
@@ -52,25 +53,45 @@ from .find import front_stat
 from .gaps import card_role_bitmask, card_trigger_bitmask
 from .tags import OracleTagIndex, load_oracle_tags
 
-SYNERGY_RELEASE_TAG = "synergy-v1"
+SYNERGY_RELEASE_TAG = "synergy-v3"
 SYNERGY_RELEASE_URL = (
-    "https://github.com/ale-grassi/scrylens/releases/download/synergy-v1/synergy-v1.npz"
+    "https://github.com/ale-grassi/scrylens/releases/download/synergy-v3/synergy-v3.npz"
 )
-SYNERGY_RELEASE_SHA256 = "3f8ee34236b803a00f0ad8d5335ae4fe4e82298486a4ce0260c852715de1236a"
+SYNERGY_RELEASE_SHA256 = "b42d69924dc73e79a72d2fed50d6a8fd4c4782fe827cbeb9a2acaae8db447ced"
 
-COLD_SIDECAR_RELEASE_TAG = "synergy-v2"
+COLD_SIDECAR_RELEASE_TAG = "synergy-v3"
 COLD_SIDECAR_RELEASE_URL = (
-    "https://github.com/ale-grassi/scrylens/releases/download/synergy-v2/cold-synergy-v2.npz"
+    "https://github.com/ale-grassi/scrylens/releases/download/synergy-v3/cold-synergy-v3.npz"
 )
-COLD_SIDECAR_RELEASE_SHA256 = "7049d5b7c9f8e0308df60858ef413127ca4abf474c4d0f73ae11182363b646d4"
+COLD_SIDECAR_RELEASE_SHA256 = "b85ef0fba5559f39b3c12294107765ef114f40892b7531d1cb8760e6700b0023"
 
 COLD_ONNX_RELEASE_URL = (
-    "https://github.com/ale-grassi/scrylens/releases/download/synergy-v2/cold-encoder-v2-onnx.tar.gz"
+    "https://github.com/ale-grassi/scrylens/releases/download/synergy-v3/cold-encoder-v3-onnx.tar.gz"
 )
-COLD_ONNX_RELEASE_SHA256 = "17666f234aa8053c464de1888b2e507fd514342895ddba4d2bfb31b0dff258d3"
+COLD_ONNX_RELEASE_SHA256 = "1d3f95e2341370c156bc20067fce819d0ad9f97f0d2e2f80c1bc8cb51e14b011"
 
-SYNERGY_CODE_VERSION = 2
+SYNERGY_CODE_VERSION = 3
 DEFAULT_SYNERGY_BETA_K = 8.0
+SUPPORTED_SYNERGY_FORMATS = frozenset({"scrylens-synergy-v1", "scrylens-synergy-v3"})
+SUPPORTED_COLD_SIDECAR_FORMATS = frozenset({"scrylens-cold-sidecar-v2", "scrylens-cold-sidecar-v3"})
+SUPPORTED_COLD_ONNX_FORMATS = frozenset({"scrylens-cold-encoder-v2", "scrylens-cold-encoder-v3"})
+B2_ADAPTER_REQUIRED_KEYS = frozenset({
+    "warm_alpha_in",
+    "b2_wc_res",
+    "b2_wd_res",
+    "b2_state_w0",
+    "b2_state_b0",
+    "b2_state_w1",
+    "b2_state_b1",
+    "b2_head_proto_w0",
+    "b2_head_proto_b0",
+    "b2_head_proto_w1",
+    "b2_head_proto_b1",
+    "b2_head_key_w",
+    "b2_head_wd",
+    "b2_log_head_tau",
+    "b2_head_mix_logit",
+})
 
 _CI_BITS = {"W": 1, "U": 2, "B": 4, "R": 8, "G": 16}
 _TYPE_TOKENS = (
@@ -196,8 +217,12 @@ def validate_synergy_npz(path: Path, *, expected_sha256: str | None = None) -> t
         if missing:
             raise ValueError(f"Synergy model {path} missing required arrays: {sorted(missing)}")
         meta = json.loads(z["meta_json"].tobytes().decode("utf-8"))
-        if meta.get("format") != "scrylens-synergy-v1":
+        if meta.get("format") not in SUPPORTED_SYNERGY_FORMATS:
             raise ValueError(f"Unsupported synergy model format: {meta.get('format')!r}")
+        if meta.get("model_kind") == "infonce_b2_attn4":
+            missing_b2 = B2_ADAPTER_REQUIRED_KEYS - set(z.files)
+            if missing_b2:
+                raise ValueError(f"Synergy v3 B2 model {path} missing B2 arrays: {sorted(missing_b2)}")
     return meta, sha
 
 
@@ -219,13 +244,24 @@ def validate_cold_sidecar_npz(
         if missing:
             raise ValueError(f"Cold sidecar {path} missing required arrays: {sorted(missing)}")
         meta = json.loads(z["meta_json"].tobytes().decode("utf-8"))
-        if meta.get("format") != "scrylens-cold-sidecar-v2":
+        if meta.get("format") not in SUPPORTED_COLD_SIDECAR_FORMATS:
             raise ValueError(f"Unsupported cold sidecar format: {meta.get('format')!r}")
         if expected_warm_sha256 and str(meta.get("warm_sha256", "")).lower() != expected_warm_sha256.lower():
             raise ValueError(
                 f"Cold sidecar warm_sha256 mismatch: sidecar={str(meta.get('warm_sha256',''))[:16]}... "
                 f"vs warm={expected_warm_sha256[:16]}..."
             )
+        oids = z["oracle_ids"]
+        ihashes = z["input_hashes"]
+        vec_i8 = z["vec_i8"]
+        vec_scale = z["vec_scale"].astype(np.float32)
+        if vec_i8.ndim != 2 or vec_i8.shape[0] != len(oids) or len(ihashes) != len(oids) or vec_scale.shape != (len(oids),):
+            raise ValueError(f"Cold sidecar {path} has inconsistent array shapes")
+        if not np.all(np.isfinite(vec_scale)) or np.any(vec_scale < 0.0):
+            raise ValueError(f"Cold sidecar {path} contains negative or non-finite vec_scale")
+        exp_dim = int(meta.get("dim", 0) or 0)
+        if exp_dim > 0 and vec_i8.shape[1] != exp_dim:
+            raise ValueError(f"Cold sidecar {path} dim mismatch: meta={exp_dim} vs vec_i8={vec_i8.shape[1]}")
     return meta, sha
 
 
@@ -237,7 +273,7 @@ def download_cold_sidecar(
     expected_warm_sha256: str | None = None,
     force: bool = False,
 ) -> Path:
-    """Download and verify the compact (~527 KB) `cold-synergy-v2.npz` precomputed sidecar."""
+    """Download and verify the compact (~715 KB) `cold-synergy-v3.npz` precomputed sidecar."""
     paths = CachePaths.from_dir(cache_dir)
     dest = paths.synergy_cold_sidecar_npz
     pin = expected_sha256 if expected_sha256 is not None else COLD_SIDECAR_RELEASE_SHA256
@@ -251,7 +287,7 @@ def download_cold_sidecar(
             print(f"[warn] Local cold sidecar invalid ({exc}); re-downloading...", file=sys.stderr)
 
     src_url = url or COLD_SIDECAR_RELEASE_URL
-    print(f"[synergy] Downloading Synergy-128 v2 cold-start sidecar from {src_url} ...", file=sys.stderr)
+    print(f"[synergy] Downloading Synergy-192 v3 cold-start sidecar from {src_url} ...", file=sys.stderr)
     t0 = time.time()
     req = urllib.request.Request(src_url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=120) as resp:
@@ -261,12 +297,12 @@ def download_cold_sidecar(
     got_sha = hashlib.sha256(raw).hexdigest()
     if pin and got_sha.lower() != pin.lower():
         raise ValueError(
-            f"Downloaded cold-synergy-v2.npz SHA-256 mismatch: expected {pin[:16]}..., got {got_sha[:16]}..."
+            f"Downloaded cold-synergy-v3.npz SHA-256 mismatch: expected {pin[:16]}..., got {got_sha[:16]}..."
         )
 
     target = dest.resolve() if dest.is_symlink() else dest
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".cold-synergy-v2.", suffix=".npz")
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".cold-synergy-v3.", suffix=".npz")
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -286,7 +322,7 @@ def download_cold_onnx_encoder(
     expected_sha256: str | None = None,
     force: bool = False,
 ) -> Path:
-    """Download, verify SHA-256, and safely extract `cold-encoder-v2-onnx.tar.gz` for incremental ONNX encoding."""
+    """Download, verify SHA-256, and safely extract `cold-encoder-v3-onnx.tar.gz` for incremental ONNX encoding."""
     paths = CachePaths.from_dir(cache_dir)
     dest_dir = paths.synergy_cold_onnx_dir
     marker = dest_dir / ".bundle_sha256"
@@ -298,7 +334,7 @@ def download_cold_onnx_encoder(
             return dest_dir
 
     src_url = url or COLD_ONNX_RELEASE_URL
-    print(f"[synergy] Downloading Synergy-128 v2 ONNX INT8 cold encoder from {src_url} ...", file=sys.stderr)
+    print(f"[synergy] Downloading Synergy-192 v3 ONNX INT8 cold encoder from {src_url} ...", file=sys.stderr)
     t0 = time.time()
     req = urllib.request.Request(src_url, headers={"User-Agent": USER_AGENT})
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -320,7 +356,7 @@ def download_cold_onnx_encoder(
         print(f"[synergy] Downloaded ONNX bundle: {n_bytes / 1e6:.1f} MB in {time.time() - t0:.1f}s", file=sys.stderr)
         if pin and got_sha.lower() != pin.lower():
             raise ValueError(
-                f"Downloaded cold-encoder-v2-onnx.tar.gz SHA-256 mismatch: expected {pin[:16]}..., got {got_sha[:16]}..."
+                f"Downloaded cold-encoder-v3-onnx.tar.gz SHA-256 mismatch: expected {pin[:16]}..., got {got_sha[:16]}..."
             )
 
         # Safe tar extraction: reject absolute paths, symlinks, and parent-dir traversal!
@@ -369,7 +405,7 @@ def download_synergy_model(
     with_onnx: bool = False,
     force: bool = False,
 ) -> Path:
-    """Download and verify `synergy-v1.npz` (and compact `cold-synergy-v2.npz` sidecar) into the local cache."""
+    """Download and verify `synergy-v3.npz` (and compact `cold-synergy-v3.npz` sidecar) into the local cache."""
     paths = CachePaths.from_dir(cache_dir)
     dest = paths.synergy_model_npz
     pin = expected_sha256 if expected_sha256 is not None else SYNERGY_RELEASE_SHA256
@@ -384,7 +420,7 @@ def download_synergy_model(
 
     if not warm_ready:
         src_url = url or SYNERGY_RELEASE_URL
-        print(f"[synergy] Downloading Synergy-128 artifact from {src_url} ...", file=sys.stderr)
+        print(f"[synergy] Downloading Synergy-192 v3 artifact from {src_url} ...", file=sys.stderr)
         t0 = time.time()
         req = urllib.request.Request(src_url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=180) as resp:
@@ -394,12 +430,12 @@ def download_synergy_model(
         got_sha = hashlib.sha256(raw).hexdigest()
         if pin and got_sha.lower() != pin.lower():
             raise ValueError(
-                f"Downloaded synergy-v1.npz SHA-256 mismatch: expected {pin[:16]}..., got {got_sha[:16]}..."
+                f"Downloaded synergy-v3.npz SHA-256 mismatch: expected {pin[:16]}..., got {got_sha[:16]}..."
             )
 
         target = dest.resolve() if dest.is_symlink() else dest
         target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".synergy-v1.", suffix=".npz")
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".synergy-v3.", suffix=".npz")
         tmp = Path(tmp_name)
         try:
             with os.fdopen(fd, "wb") as f:
@@ -415,7 +451,7 @@ def download_synergy_model(
             download_cold_sidecar(cache_dir=paths.root, force=force)
         except Exception as exc:
             print(
-                f"[warn] Could not download Synergy-128 v2 cold-start sidecar ({exc}); "
+                f"[warn] Could not download Synergy-192 v3 cold-start sidecar ({exc}); "
                 "falling back to built-in ResMLP projector.",
                 file=sys.stderr,
             )
@@ -507,10 +543,10 @@ def _encode_cold_subset_onnx(
     """
     with np.load(onnx_dir / "fusion_head.npz", allow_pickle=False) as hz:
         hmeta = json.loads(hz["meta_json"].tobytes().decode("utf-8"))
-        if hmeta.get("format") != "scrylens-cold-encoder-v2":
+        if hmeta.get("format") not in SUPPORTED_COLD_ONNX_FORMATS:
             raise ValueError(f"Unsupported ONNX fusion head format: {hmeta.get('format')!r}")
         if expected_warm_sha256 and str(hmeta.get("warm_sha256", "")).lower() != expected_warm_sha256.lower():
-            raise ValueError("ONNX cold encoder warm_sha256 does not match synergy-v1.npz")
+            raise ValueError("ONNX cold encoder warm_sha256 does not match warm synergy artifact")
         if int(hmeta.get("serializer_version", -1)) != COLD_SERIALIZER_VERSION:
             raise ValueError(
                 f"ONNX cold encoder serializer_version={hmeta.get('serializer_version')!r} "
@@ -525,11 +561,17 @@ def _encode_cold_subset_onnx(
     cold_rho = float(hmeta["cold_rho_base"])
     old_low_rho = float(hmeta["old_low_rho"])
     max_len = int(hmeta.get("max_len", 256))
-    encoder_rev = (
-        (onnx_dir / ".bundle_sha256").read_text(encoding="utf-8").strip()[:12]
-        if (onnx_dir / ".bundle_sha256").exists()
-        else hashlib.sha256(str(hmeta.get("warm_sha256", "")).encode("utf-8")).hexdigest()[:12]
-    )
+    pad_token = str(hmeta.get("pad_token", "[PAD]"))
+    bundle_sha_file = onnx_dir / ".bundle_sha256"
+    if bundle_sha_file.exists():
+        encoder_rev = bundle_sha_file.read_text(encoding="utf-8").strip()[:12]
+    else:
+        rev_h = hashlib.sha256()
+        for rel in ("encoder_int8.onnx", "fusion_head.npz", "tokenizer/tokenizer.json"):
+            fp = onnx_dir / rel
+            if fp.exists():
+                rev_h.update(_file_sha256(fp).encode("ascii"))
+        encoder_rev = rev_h.hexdigest()[:12]
 
     # Layer 1: Serialize texts & check persistent `h_text` cache keyed by `oid:text_hash:encoder_rev:sver`
     texts = [serialize_card(cards[i], glossary=glossary) for i in target_idxs]
@@ -567,8 +609,10 @@ def _encode_cold_subset_onnx(
 
             fast_tokenizer = FastTok.from_file(str(onnx_dir / "tokenizer" / "tokenizer.json"))
             fast_tokenizer.enable_truncation(max_length=max_len)
-            pad_id = fast_tokenizer.token_to_id("[PAD]")
-            fast_tokenizer.enable_padding(pad_id=int(pad_id if pad_id is not None else 0), pad_token="[PAD]")
+            pad_id = fast_tokenizer.token_to_id(pad_token)
+            if pad_id is None:
+                pad_id = fast_tokenizer.token_to_id("[PAD]")
+            fast_tokenizer.enable_padding(pad_id=int(pad_id if pad_id is not None else 0), pad_token=pad_token)
 
         if ort_session is None:
             import onnxruntime as ort  # type: ignore[import-not-found]
@@ -582,8 +626,9 @@ def _encode_cold_subset_onnx(
                 providers=["CPUExecutionProvider"],
             )
 
+        backbone_label = str(hmeta.get("backbone_name") or hmeta.get("backbone") or "Transformer")
         print(
-            f"[synergy] Encoding {n_encoded:,} new/changed cold cards with BGE-large ONNX INT8 "
+            f"[synergy] Encoding {n_encoded:,} new/changed cold cards with {backbone_label} ONNX INT8 "
             f"({n_hits:,} encoder cache hits)...",
             file=sys.stderr,
         )
@@ -660,8 +705,9 @@ def align_synergy_matrix(
     warm_sha = _file_sha256(npz_path)
     with np.load(npz_path, allow_pickle=False) as z:
         meta = json.loads(z["meta_json"].tobytes().decode("utf-8"))
-        if meta.get("format") != "scrylens-synergy-v1":
+        if meta.get("format") not in SUPPORTED_SYNERGY_FORMATS:
             raise ValueError(f"Unsupported synergy format: {meta.get('format')!r}")
+        has_b2 = B2_ADAPTER_REQUIRED_KEYS.issubset(set(z.files))
         warm_oids = [str(x) for x in z["warm_oracle_ids"]]
         warm_q = z["warm_vec_i8"].astype(np.float32)
         warm_sc = z["warm_vec_scale"].astype(np.float32)
@@ -760,10 +806,10 @@ def align_synergy_matrix(
             assert onnx_dir is not None
             with np.load(onnx_dir / "fusion_head.npz", allow_pickle=False) as hz:
                 hmeta = json.loads(hz["meta_json"].tobytes().decode("utf-8"))
-                if hmeta.get("format") != "scrylens-cold-encoder-v2":
+                if hmeta.get("format") not in SUPPORTED_COLD_ONNX_FORMATS:
                     raise ValueError(f"Unsupported ONNX fusion head format: {hmeta.get('format')!r}")
                 if str(hmeta.get("warm_sha256", "")).lower() != warm_sha.lower():
-                    raise ValueError("ONNX cold encoder warm_sha256 does not match synergy-v1.npz")
+                    raise ValueError("ONNX cold encoder warm_sha256 does not match warm synergy artifact")
                 if int(hmeta.get("serializer_version", -1)) != COLD_SERIALIZER_VERSION:
                     raise ValueError(
                         f"ONNX fusion head serializer_version={hmeta.get('serializer_version')!r} "
@@ -1021,16 +1067,27 @@ def align_synergy_matrix(
             else:
                 out[i] = proj_dir[i] * cold_rho
 
+    sidecar_model_id = ""
+    if sidecar_path is not None and sidecar_path.exists() and sidecar_sha != "none":
+        try:
+            with np.load(sidecar_path, allow_pickle=False) as sz_m:
+                sidecar_model_id = str(json.loads(sz_m["meta_json"].tobytes().decode("utf-8")).get("model_id", ""))
+        except Exception:
+            sidecar_model_id = ""
+    proj_prefix = "v3-ens3" if "v3" in sidecar_model_id or meta.get("format") == "scrylens-synergy-v3" else "bge-large-v2"
     if n_cold_onnx > 0 and n_cold_sidecar > 0:
-        cold_proj_label = "bge-large-v2-sidecar+onnx"
+        cold_proj_label = f"{proj_prefix}-sidecar+onnx"
     elif n_cold_sidecar > 0:
-        cold_proj_label = "bge-large-v2-sidecar"
+        cold_proj_label = f"{proj_prefix}-sidecar"
     elif n_cold_onnx > 0:
-        cold_proj_label = "bge-large-v2-onnx"
+        cold_proj_label = f"{proj_prefix}-onnx"
     else:
         cold_proj_label = "resmlp-v1"
 
     summary = {
+        "format": str(meta.get("format", "scrylens-synergy-v1")),
+        "model_kind": str(meta.get("model_kind", "infonce")),
+        "has_b2": has_b2,
         "dim": dim,
         "beta_k": float(meta.get("beta_k", DEFAULT_SYNERGY_BETA_K)),
         "blend_tau": tau,
@@ -1110,12 +1167,14 @@ def build_synergy_cache(
             onnx_ok = (not has_cold_onnx_runtime()) or (
                 old_m.get("onnx_sig") == onnx_sig and not (onnx_sig != "none" and old_m.get("onnx_failed"))
             )
+            b2_ok = (not bool(old_m.get("has_b2"))) or paths.synergy_b2_cache.exists()
             if (
                 old_m.get("card_keys_sha12") == card_keys_sha12
                 and old_m.get("artifact_sha256") == artifact_sha
                 and old_m.get("tags_sig") == tags_sig
                 and old_m.get("sidecar_sig") == sidecar_sig
                 and onnx_ok
+                and b2_ok
                 and bool(old_m.get("has_potion")) == has_pot
                 and int(old_m.get("code_version", 0)) == SYNERGY_CODE_VERSION
             ):
@@ -1136,6 +1195,14 @@ def build_synergy_cache(
         onnx_dir=ox_dir if onnx_sig != "none" else None,
         encoder_cache_path=paths.synergy_cold_encoder_cache,
     )
+    b2_adapters = extract_b2_adapters(cards, npz_path=src_npz)
+    if b2_adapters is not None:
+        _atomic_save_npz(paths.synergy_b2_cache, **b2_adapters)
+        summary["has_b2"] = True
+    else:
+        paths.synergy_b2_cache.unlink(missing_ok=True)
+        summary["has_b2"] = False
+
     meta_out = {
         **summary,
         "card_keys_sha12": card_keys_sha12,
@@ -1149,3 +1216,279 @@ def build_synergy_cache(
     _atomic_save_npy(paths.synergy_cache, mat)
     atomic_write_bytes(paths.synergy_meta_cache, json.dumps(meta_out, ensure_ascii=False).encode("utf-8"))
     return {"rebuilt": True, **meta_out}
+
+
+def extract_b2_adapters(cards: list[dict[str, Any]], *, npz_path: Path) -> dict[str, np.ndarray] | None:
+    """Extract and align `B2_multi_theme_attn4` query adapter arrays from a `synergy-v3.npz` artifact."""
+    with np.load(npz_path, allow_pickle=False) as z:
+        if not B2_ADAPTER_REQUIRED_KEYS.issubset(set(z.files)):
+            return None
+        warm_oids = [str(x) for x in z["warm_oracle_ids"]]
+        warm_alpha = np.clip(z["warm_alpha_in"].astype(np.float32), -1.5, 1.5)
+        oid_to_warm = {oid: wi for wi, oid in enumerate(warm_oids)}
+
+        alpha_in = np.zeros(len(cards), dtype=np.float32)
+        for i, c in enumerate(cards):
+            tl = str(c.get("type_line") or "").split(" // ")[0].lower()
+            if "land" in tl:
+                continue
+            oid = str(c.get("oracle_id") or c["name"])
+            wi = oid_to_warm.get(oid)
+            if wi is not None:
+                alpha_in[i] = warm_alpha[wi]
+
+        b2_out = {
+            "alpha_in": alpha_in,
+            "wc_res": z["b2_wc_res"].astype(np.float16),
+            "wd_res": z["b2_wd_res"].astype(np.float16),
+            "state_w0": z["b2_state_w0"].astype(np.float32),
+            "state_b0": z["b2_state_b0"].astype(np.float32),
+            "state_w1": z["b2_state_w1"].astype(np.float32).reshape(-1),
+            "state_b1": z["b2_state_b1"].astype(np.float32).reshape(1),
+            "head_proto_w0": z["b2_head_proto_w0"].astype(np.float16),
+            "head_proto_b0": z["b2_head_proto_b0"].astype(np.float32),
+            "head_proto_w1": z["b2_head_proto_w1"].astype(np.float16),
+            "head_proto_b1": z["b2_head_proto_b1"].astype(np.float32),
+            "head_key_w": z["b2_head_key_w"].astype(np.float16),
+            "head_wd": z["b2_head_wd"].astype(np.float16),
+            "log_head_tau": np.asarray([float(np.asarray(z["b2_log_head_tau"]).reshape(-1)[0])], dtype=np.float32),
+            "head_mix_logit": np.asarray([float(np.asarray(z["b2_head_mix_logit"]).reshape(-1)[0])], dtype=np.float32),
+        }
+        dim = int(b2_out["wc_res"].shape[0])
+        if not _validate_b2_adapter_dict(b2_out, len(cards), dim):
+            raise ValueError("Invalid or non-finite B2 adapter tensors in synergy artifact")
+        return b2_out
+
+
+def _validate_b2_adapter_dict(d: dict[str, Any], expected_n_cards: int, expected_dim: int) -> bool:
+    """Validate exact shapes and finiteness of all B2_attn4 adapter tensors."""
+    try:
+        if expected_dim <= 0 or expected_n_cards < 0:
+            return False
+        if np.asarray(d["alpha_in"]).shape != (expected_n_cards,):
+            return False
+        if np.asarray(d["wc_res"]).shape != (expected_dim, expected_dim):
+            return False
+        if np.asarray(d["wd_res"]).shape != (expected_dim, expected_dim):
+            return False
+        if np.asarray(d["head_key_w"]).shape != (expected_dim, expected_dim):
+            return False
+        head_wd = np.asarray(d["head_wd"])
+        if head_wd.ndim != 3 or head_wd.shape[1:] != (expected_dim, expected_dim) or not (1 <= head_wd.shape[0] <= 16):
+            return False
+        h_cnt = int(head_wd.shape[0])
+        proto_w0 = np.asarray(d["head_proto_w0"])
+        if proto_w0.ndim != 2 or proto_w0.shape[1] != 2 * expected_dim or proto_w0.shape[0] <= 0:
+            return False
+        p_hid = int(proto_w0.shape[0])
+        if np.asarray(d["head_proto_b0"]).shape != (p_hid,):
+            return False
+        if np.asarray(d["head_proto_w1"]).shape != (h_cnt * expected_dim, p_hid):
+            return False
+        if np.asarray(d["head_proto_b1"]).shape != (h_cnt * expected_dim,):
+            return False
+        state_w0 = np.asarray(d["state_w0"])
+        if state_w0.ndim != 2 or state_w0.shape[1] != 7 or state_w0.shape[0] <= 0:
+            return False
+        s_hid = int(state_w0.shape[0])
+        if np.asarray(d["state_b0"]).shape != (s_hid,) or np.asarray(d["state_w1"]).shape != (s_hid,):
+            return False
+        if np.asarray(d["state_b1"]).size != 1:
+            return False
+        if np.asarray(d["log_head_tau"]).size != 1 or np.asarray(d["head_mix_logit"]).size != 1:
+            return False
+        return all(bool(np.all(np.isfinite(np.asarray(v, dtype=np.float32)))) for v in d.values())
+    except Exception:
+        return False
+
+
+def load_b2_adapters_npz(path: Path, expected_n_cards: int, expected_dim: int) -> dict[str, Any] | None:
+    """Load cached `emb_synergy_b2.npz` adapters for fast NumPy `B2_attn4` scoring."""
+    if not path.exists():
+        return None
+    req = {
+        "alpha_in",
+        "wc_res",
+        "wd_res",
+        "state_w0",
+        "state_b0",
+        "state_w1",
+        "state_b1",
+        "head_proto_w0",
+        "head_proto_b0",
+        "head_proto_w1",
+        "head_proto_b1",
+        "head_key_w",
+        "head_wd",
+        "log_head_tau",
+        "head_mix_logit",
+    }
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            if not req.issubset(set(z.files)):
+                return None
+            out = {
+                "alpha_in": np.clip(z["alpha_in"].astype(np.float32), -1.5, 1.5),
+                "wc_res": z["wc_res"].astype(np.float32),
+                "wd_res": z["wd_res"].astype(np.float32),
+                "state_w0": z["state_w0"].astype(np.float32),
+                "state_b0": z["state_b0"].astype(np.float32),
+                "state_w1": z["state_w1"].astype(np.float32).reshape(-1),
+                "state_b1": z["state_b1"].astype(np.float32).reshape(1),
+                "head_proto_w0": z["head_proto_w0"].astype(np.float32),
+                "head_proto_b0": z["head_proto_b0"].astype(np.float32),
+                "head_proto_w1": z["head_proto_w1"].astype(np.float32),
+                "head_proto_b1": z["head_proto_b1"].astype(np.float32),
+                "head_key_w": z["head_key_w"].astype(np.float32),
+                "head_wd": z["head_wd"].astype(np.float32),
+                "log_head_tau": float(np.asarray(z["log_head_tau"]).reshape(-1)[0]),
+                "head_mix_logit": float(np.asarray(z["head_mix_logit"]).reshape(-1)[0]),
+            }
+            if not _validate_b2_adapter_dict(out, expected_n_cards, expected_dim):
+                return None
+            return out
+    except Exception:
+        return None
+
+
+def score_deck_synergy_b2(
+    mat: np.ndarray,
+    b2: dict[str, Any],
+    cmdr_idxs: list[int],
+    nonland_idxs: list[int],
+    *,
+    deck_ci_bits: int,
+    valid_mask: np.ndarray | None = None,
+    beta_k: float = DEFAULT_SYNERGY_BETA_K,
+) -> np.ndarray:
+    """Exact pure-NumPy `B2_multi_theme_attn4` deck synergy scorer (1:1 parity with PyTorch & Rust WASM)."""
+    n_cards, dim = mat.shape
+    if n_cards == 0 or dim == 0:
+        return np.zeros(n_cards, dtype=np.float32)
+
+    def _gelu(x: np.ndarray) -> np.ndarray:
+        return (0.5 * x * (1.0 + erf(x / math.sqrt(2.0)))).astype(np.float32)
+
+    def _sigmoid(x: float) -> float:
+        c = max(-30.0, min(30.0, float(x)))
+        return 1.0 / (1.0 + math.exp(-c))
+
+    def _unit_rows(idxs: list[int]) -> tuple[np.ndarray, list[int]]:
+        if not idxs:
+            return np.zeros((0, dim), dtype=np.float32), []
+        valid_i = [i for i in idxs if 0 <= i < n_cards]
+        if not valid_i:
+            return np.zeros((0, dim), dtype=np.float32), []
+        rows = mat[valid_i].astype(np.float64, copy=False)
+        norms = np.linalg.norm(rows, axis=1)
+        ok = norms > 1e-8
+        if not np.any(ok):
+            return np.zeros((0, dim), dtype=np.float32), []
+        kept = [valid_i[pos] for pos, flag in enumerate(ok) if flag]
+        units = (rows[ok] / norms[ok, None]).astype(np.float32)
+        return units, kept
+
+    c_units, c_kept = _unit_rows(cmdr_idxs)
+    v_units, v_kept = _unit_rows(nonland_idxs)
+    n_cmdr = len(c_kept)
+    k = len(v_kept)
+    if n_cmdr == 0 and k == 0:
+        return np.zeros(n_cards, dtype=np.float32)
+
+    eye = np.eye(dim, dtype=np.float32)
+    wc = eye + b2["wc_res"].astype(np.float32, copy=False)
+    wd = eye + b2["wd_res"].astype(np.float32, copy=False)
+
+    vc = c_units.mean(axis=0).astype(np.float32) if n_cmdr > 0 else np.zeros(dim, dtype=np.float32)
+    vc_t = (vc @ wc).astype(np.float32) if n_cmdr > 0 else np.zeros(dim, dtype=np.float32)
+
+    if k == 0:
+        qn = float(np.linalg.norm(vc_t))
+        if qn <= 1e-12:
+            return np.zeros(n_cards, dtype=np.float32)
+        q0 = (vc_t / qn).astype(np.float32)
+        if valid_mask is not None:
+            out = np.zeros(n_cards, dtype=np.float32)
+            v_idx = np.where(valid_mask)[0]
+            if len(v_idx) > 0:
+                out[v_idx] = (mat[v_idx] @ q0).astype(np.float32)
+            return out
+        return (mat @ q0).astype(np.float32)
+
+    alpha_all = b2["alpha_in"]
+    vis_alpha = np.clip(alpha_all[v_kept].astype(np.float32, copy=False), -1.5, 1.5)
+    w_in = np.exp(vis_alpha)
+    w_sum = max(1e-6, float(w_in.sum()))
+    vv_w = ((v_units * w_in[:, None]).sum(axis=0) / w_sum).astype(np.float32)
+    vv_t = (vv_w @ wd).astype(np.float32)
+
+    st_feat = np.array(
+        [
+            math.log1p(float(k)) / 4.0,
+            1.0 if n_cmdr > 1.5 else 0.0,
+            float((deck_ci_bits >> 0) & 1),
+            float((deck_ci_bits >> 1) & 1),
+            float((deck_ci_bits >> 2) & 1),
+            float((deck_ci_bits >> 3) & 1),
+            float((deck_ci_bits >> 4) & 1),
+        ],
+        dtype=np.float32,
+    )
+    h_st = _gelu(st_feat @ b2["state_w0"].T + b2["state_b0"])
+    delta_beta = float(np.dot(h_st, b2["state_w1"]) + float(b2["state_b1"][0]))
+    bk = max(0.0, float(beta_k))
+    base_beta = max(1e-4, min(1.0 - 1e-4, bk / (bk + float(k))))
+    base_logit = math.log(base_beta / (1.0 - base_beta))
+    beta = _sigmoid(base_logit + delta_beta)
+    omb = 1.0 - beta
+
+    q0_raw = beta * vc_t + omb * vv_t
+    q0_n = float(np.linalg.norm(q0_raw))
+    if q0_n <= 1e-12:
+        return np.zeros(n_cards, dtype=np.float32)
+    q0 = (q0_raw / q0_n).astype(np.float32)
+
+    # Extra multi-theme attention heads
+    head_wd = b2["head_wd"].astype(np.float32, copy=False)
+    h_cnt = int(head_wd.shape[0])
+    proto_in = np.concatenate([vc, vv_w], axis=0)
+    hp = _gelu(proto_in @ b2["head_proto_w0"].astype(np.float32, copy=False).T + b2["head_proto_b0"])
+    protos_raw = (hp @ b2["head_proto_w1"].astype(np.float32, copy=False).T + b2["head_proto_b1"]).reshape(h_cnt, dim)
+    protos = protos_raw / np.maximum(1e-12, np.linalg.norm(protos_raw, axis=1, keepdims=True))
+
+    keys_raw = v_units @ b2["head_key_w"].astype(np.float32, copy=False).T
+    keys = keys_raw / np.maximum(1e-12, np.linalg.norm(keys_raw, axis=1, keepdims=True))
+
+    d_scale = float(dim) ** 0.25
+    attn_logits = (protos @ keys.T) * d_scale + 0.5 * vis_alpha[None, :]  # [H, k]
+    attn_logits = attn_logits - attn_logits.max(axis=1, keepdims=True)
+    attn_e = np.exp(attn_logits)
+    attn_w = attn_e / np.maximum(1e-12, attn_e.sum(axis=1, keepdims=True))
+    pooled_h = attn_w @ v_units  # [H, D]
+    q_list = [q0]
+    for h in range(h_cnt):
+        pooled_ht = pooled_h[h] @ (eye + head_wd[h])
+        qh_raw = beta * vc_t + omb * pooled_ht
+        qh_n = float(np.linalg.norm(qh_raw))
+        q_list.append((qh_raw / max(1e-12, qh_n)).astype(np.float32))
+    q_all = np.stack(q_list, axis=0)  # [1+H, D]
+
+    log_tau_scalar = float(np.asarray(b2["log_head_tau"]).reshape(-1)[0])
+    mix_logit_scalar = float(np.asarray(b2["head_mix_logit"]).reshape(-1)[0])
+    tau_h = math.exp(max(math.log(0.08), min(math.log(0.80), log_tau_scalar)))
+    mix = _sigmoid(mix_logit_scalar)
+    log_m = math.log(float(q_all.shape[0]))
+
+    def _score_rows(sub_mat: np.ndarray) -> np.ndarray:
+        sh = (sub_mat @ q_all.T).astype(np.float32)  # [N, M]
+        m_max = sh.max(axis=1, keepdims=True)
+        lse = m_max[:, 0] + tau_h * (np.log(np.exp((sh - m_max) / tau_h).sum(axis=1)) - log_m)
+        return ((1.0 - mix) * sh[:, 0] + mix * lse).astype(np.float32)
+
+    if valid_mask is not None:
+        out = np.zeros(n_cards, dtype=np.float32)
+        v_idx = np.where(valid_mask)[0]
+        if len(v_idx) > 0:
+            out[v_idx] = _score_rows(mat[v_idx])
+        return out
+    return _score_rows(mat)

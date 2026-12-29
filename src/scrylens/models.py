@@ -252,6 +252,20 @@ class GapItem(Record):
     suggested_command: str | None
 
 
+class BracketEstimate(Record):
+    level: int
+    label: str
+    game_changers: list[str]
+    fast_mana_game_changers: list[str]
+    mass_land_denial: list[str]
+    extra_turns: list[str]
+    nonland_tutors: list[str]
+    two_card_combos_count: int
+    two_card_combos: list[str]
+    combos_checked: bool
+    reasons: list[str]
+
+
 class GapReport(Record):
     deck: str
     title: str | None
@@ -259,6 +273,7 @@ class GapReport(Record):
     color_identity: str
     missing_from_oracle: list[str]
     legality_issues: list[str]
+    bracket: BracketEstimate
     composition: DeckComposition
     role_counts: dict[str, int]
     roles: dict[str, list[str]]

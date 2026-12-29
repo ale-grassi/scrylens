@@ -41,7 +41,7 @@ export const GAP_TITLES: Record<string, string> = {
   spot_removal: "Light on Spot Removal",
   stack_counters: "Light on Counterspells",
   lifegain_offset: "Heavy Self Life Loss",
-  game_changers_over_cap: "Over Bracket 3 Game Changer Cap",
+  game_changers_over_cap: "Bracket 4 Game Changer Count",
 };
 
 export const CI_ALIAS_MAP: Record<string, string> = {
@@ -136,6 +136,11 @@ export function smallImageUrl(url: string | null | undefined): string {
   return url.replace("/normal/", "/small/");
 }
 
+export function largeImageUrl(url: string | null | undefined): string {
+  if (!url) return "";
+  return url.replace("/normal/", "/large/").replace("/small/", "/large/");
+}
+
 export function splitList(val: string | null | undefined, sep = ","): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -187,6 +192,7 @@ export function validateRegex(pattern: string): string | null {
 export function readStateFromUrl(): {
   next: SearchState;
   explicitTab: TabId | null;
+  legacyTagsOpen: boolean;
   simParam: string | null;
   viewParam: ViewMode | null;
 } {
@@ -225,18 +231,19 @@ export function readStateFromUrl(): {
 
   const rawTab = params.get("tab");
   const explicitTab: TabId | null =
-    rawTab === "discover" || rawTab === "similar" || rawTab === "deck" || rawTab === "tags" ? rawTab : null;
+    rawTab === "deck" ? "deck" : rawTab === "discover" || rawTab === "similar" || rawTab === "tags" ? "discover" : null;
+  const legacyTagsOpen = rawTab === "tags";
   const rawView = params.get("view");
   const viewParam: ViewMode | null = rawView === "list" || rawView === "grid" ? rawView : null;
   const simParam = params.get("sim");
-  return { next, explicitTab, simParam, viewParam };
+  return { next, explicitTab, legacyTagsOpen, simParam, viewParam };
 }
 
 export function writeStateToUrl(
   state: SearchState,
   activeTab: TabId,
   viewMode: ViewMode,
-  similarSeeds: string[],
+  _similarSeeds: string[] = [],
   push = false
 ): void {
   const params = new URLSearchParams();
@@ -268,7 +275,6 @@ export function writeStateToUrl(
   if (state.useDeck) params.set("deck", "1");
   if (state.boost) params.set("boost", "1");
   if (viewMode === "list") params.set("view", "list");
-  if (activeTab === "similar" && similarSeeds.length) params.set("sim", similarSeeds.join(";"));
 
   const qs = params.toString();
   const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;

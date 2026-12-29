@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
-  AlertTriangle,
   Bookmark,
   ChevronDown,
   ChevronUp,
@@ -15,6 +14,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Tag,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -22,6 +22,13 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -37,7 +44,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { CardDetailModal } from "@/components/CardDetailModal";
 import { CardGridSkeleton, CardResultsView } from "@/components/CardGrid";
-import { CardPreviewProvider } from "@/components/CardHoverPreview";
+import { CardName, CardPreviewProvider } from "@/components/CardHoverPreview";
 import { DeckGapsView } from "@/components/DeckGapsView";
 import { ManaSymbols } from "@/components/ManaText";
 import { TagsView } from "@/components/TagsView";
@@ -80,8 +87,8 @@ import { cn } from "@/lib/utils";
 
 const VIEW_KEY = "scrylens-view-v1";
 const THEME_KEY = "scrylens-theme-v1";
+const LAST_DECK_KEY = "scrylens-last-deck-v1";
 const DISCOVER_PAGE_SIZE = 48;
-const SIMILAR_PAGE_SIZE = 36;
 
 const STARTER_EXAMPLES: { label: string; patch: Partial<SearchState> }[] = [
   {
@@ -95,12 +102,12 @@ const STARTER_EXAMPLES: { label: string; patch: Partial<SearchState> }[] = [
 ];
 
 const DECK_UPGRADE_CHIPS: { label: string; patch: Partial<SearchState> }[] = [
-  { label: "Creatures", patch: { type: "creature", tags: [] } },
-  { label: "Card Draw", patch: { type: "", tags: ["draw-engine"] } },
-  { label: "Removal", patch: { type: "", tags: ["spot-removal"] } },
-  { label: "Board Wipes", patch: { type: "", tags: ["sweeper"] } },
-  { label: "Ramp ≤3", patch: { type: "", tags: ["ramp"], mv: "3" } },
-  { label: "New Releases", patch: { type: "", tags: [], newOnly: true, sort: "newest" } },
+  { label: "Creatures", patch: { type: "creature", tags: [], mv: "", newOnly: false, sort: "rrf" } },
+  { label: "Card Draw", patch: { type: "", tags: ["draw-engine"], mv: "", newOnly: false, sort: "rrf" } },
+  { label: "Removal", patch: { type: "", tags: ["spot-removal"], mv: "", newOnly: false, sort: "rrf" } },
+  { label: "Board Wipes", patch: { type: "", tags: ["sweeper"], mv: "", newOnly: false, sort: "rrf" } },
+  { label: "Ramp ≤3", patch: { type: "", tags: ["ramp"], mv: "3", newOnly: false, sort: "rrf" } },
+  { label: "New Releases", patch: { type: "", tags: [], mv: "", newOnly: true, sort: "newest" } },
 ];
 
 const PIP_STYLES: Record<string, string> = {
@@ -160,6 +167,8 @@ export function App() {
   const [triageOpen, setTriageOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [powerFiltersOpen, setPowerFiltersOpen] = useState(false);
+  const [similarBarOpen, setSimilarBarOpen] = useState(false);
+  const [tagsDialogOpen, setTagsDialogOpen] = useState(false);
 
   // Unified Discover state + draft strings for text inputs (so typing before submit is never erased!)
   const [search, setSearchState] = useState<SearchState>(SEARCH_DEFAULTS);
@@ -197,21 +206,6 @@ export function App() {
   const [hasSearchedOnce, setHasSearchedOnce] = useState(false);
   hasSearchedOnceRef.current = hasSearchedOnce;
 
-  // Similar state
-  const [simCardsInput, setSimCardsInput] = useState("");
-  const [simCi, setSimCi] = useState("");
-  const [simMv, setSimMv] = useState("");
-  const [simType, setSimType] = useState("");
-  const [simNoGc, setSimNoGc] = useState(false);
-  const [simNoLands, setSimNoLands] = useState(true);
-  const [similarItems, setSimilarItems] = useState<CardHit[]>([]);
-  const [similarSeeds, setSimilarSeeds] = useState<string[]>([]);
-  const [similarLimit, setSimilarLimit] = useState(SIMILAR_PAGE_SIZE);
-  const [similarMeta, setSimilarMeta] = useState("");
-  const [similarLoading, setSimilarLoading] = useState(false);
-  const [similarError, setSimilarError] = useState("");
-  const [hasSearchedSimilar, setHasSearchedSimilar] = useState(false);
-
   // Deck state
   const [deckText, setDeckText] = useState("");
   const [committedDeck, setCommittedDeck] = useState<CommittedDeck | null>(null);
@@ -219,15 +213,16 @@ export function App() {
   const [combosLoading, setCombosLoading] = useState(false);
   const [combosError, setCombosError] = useState("");
   const combosSeqRef = useRef(0);
+  const deckAnalysisSeqRef = useRef(0);
   const lastHashDeckRef = useRef<string | null>(null);
+  const lastAppliedHashRef = useRef<string>("");
 
-  // Tags tab query
+  // Tag browser dialog query
   const [tagsQuery, setTagsQuery] = useState("");
 
-  // Modal state
+  // Modal state (snapshots list on open so background searches never swap cards underneath the user! U5)
   const [modalOpen, setModalOpen] = useState(false);
-  const [modalSource, setModalSource] = useState<"discover" | "similar" | "custom">("discover");
-  const [modalCustomCards, setModalCustomCards] = useState<CardHit[]>([]);
+  const [modalCards, setModalCards] = useState<CardHit[]>([]);
   const [modalIndex, setModalIndex] = useState(0);
   const modalTriggerRef = useRef<HTMLElement | null>(null);
 
@@ -236,12 +231,9 @@ export function App() {
   const tagsInputRef = useRef<HTMLInputElement | null>(null);
   const triageTriggerRef = useRef<HTMLButtonElement | null>(null);
   const initialBootDoneRef = useRef(false);
-  const pendingRunRef = useRef<"discover" | "similar" | null>(null);
+  const pendingRunRef = useRef<"discover" | null>(null);
   const discoverSeqRef = useRef(0);
   const discoverAbortRef = useRef<AbortController | null>(null);
-  const similarSeqRef = useRef(0);
-  const simCardsInputRef = useRef(simCardsInput);
-  simCardsInputRef.current = simCardsInput;
   const committedDeckRef = useRef<CommittedDeck | null>(null);
   committedDeckRef.current = committedDeck;
   const searchRef = useRef<SearchState>(search);
@@ -434,7 +426,28 @@ export function App() {
         top: limit,
       };
 
-      const op = hasRankChannel ? "discover" : "find";
+      const isPureSimilar =
+        st.like.length > 0 &&
+        !st.q &&
+        st.tags.length === 0 &&
+        st.any.length === 0 &&
+        st.notTags.length === 0 &&
+        fetchedEdhrec.length === 0 &&
+        !st.rx &&
+        !st.name &&
+        !useDeck &&
+        !st.newOnly &&
+        !st.releasedAfter &&
+        !st.trig &&
+        mvMinVal === null &&
+        pMinVal === null &&
+        pMaxVal === null &&
+        tMinVal === null &&
+        st.notTypes.length === 0 &&
+        !st.no2c &&
+        st.sort === "rrf";
+
+      const op = isPureSimilar ? "similar" : hasRankChannel ? "discover" : "find";
       try {
         if (st.no2c && activeDeck) {
           setDiscoverLoadingLabel("Loading local combos…");
@@ -458,6 +471,8 @@ export function App() {
       } catch (err) {
         if (seq !== discoverSeqRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
+        setDiscoverItems([]);
+        setDiscoverMeta(null);
         setDiscoverError(msg);
         engine.setEngineError(msg);
       } finally {
@@ -485,7 +500,7 @@ export function App() {
       setSearchState(next);
       syncDraftsFromState(next);
       setDiscoverLimit(DISCOVER_PAGE_SIZE);
-      writeStateToUrl(next, targetTab, viewMode, similarSeeds, push);
+      writeStateToUrl(next, targetTab, viewMode, [], push);
       if (run) {
         if (engine.isReady) {
           pendingRunRef.current = null;
@@ -495,68 +510,7 @@ export function App() {
         }
       }
     },
-    [activeTab, engine.isReady, executeDiscover, readDraftOverlay, similarSeeds, syncDraftsFromState, viewMode]
-  );
-
-  // Execute Similar search
-  const executeSimilar = useCallback(
-    async (
-      seedsRaw: string,
-      limit: number,
-      push = false,
-      overrides?: { ci?: string; mv?: string; type?: string; noGc?: boolean; noLands?: boolean }
-    ) => {
-      const seeds = splitList(seedsRaw, ";");
-      if (!seeds.length) {
-        engine.setEngineError("Enter at least one card name to search similar cards.");
-        return;
-      }
-      engine.setEngineError("");
-      setSimilarError("");
-      setSimilarSeeds(seeds);
-      writeStateToUrl(searchRef.current, "similar", viewMode, seeds, push);
-      if (!engine.isReady) {
-        pendingRunRef.current = "similar";
-        return;
-      }
-      pendingRunRef.current = null;
-      const seq = ++similarSeqRef.current;
-      setSimilarLoading(true);
-      const useCi = overrides?.ci !== undefined ? overrides.ci : simCi;
-      const useMv = overrides?.mv !== undefined ? overrides.mv : simMv;
-      const useType = overrides?.type !== undefined ? overrides.type : simType;
-      const useNoGc = overrides?.noGc !== undefined ? overrides.noGc : simNoGc;
-      const useNoLands = overrides?.noLands !== undefined ? overrides.noLands : simNoLands;
-      try {
-        const res = await engine.call<SearchResponse>("similar", {
-          like: seeds,
-          ci: useCi.trim() || null,
-          mv_max: useMv ? Number(useMv) : null,
-          card_types: useType ? [useType] : null,
-          no_gc: useNoGc,
-          exclude_lands: useNoLands ? true : null,
-          top: limit,
-        });
-        if (seq !== similarSeqRef.current) return;
-        setSimilarItems(res.top || []);
-        setHasSearchedSimilar(true);
-        const modStr =
-          res.active_models && res.active_models.length > 0
-            ? ` · ${res.active_models.map(formatModelLabel).join(" + ")}`
-            : "";
-        setSimilarMeta(`Top ${res.shown} cards similar to ${seeds.join(", ")}${modStr}`);
-      } catch (err) {
-        if (seq !== similarSeqRef.current) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setSimilarError(msg);
-        engine.setEngineError(msg);
-      } finally {
-        if (seq === similarSeqRef.current) {
-          setSimilarLoading(false);
-        }
-      }
-    },
-    [engine, simCi, simMv, simNoGc, simNoLands, simType, viewMode]
+    [activeTab, engine.isReady, executeDiscover, readDraftOverlay, syncDraftsFromState, viewMode]
   );
 
   // Lazy local Commander Spellbook combo scan (0 bytes until a deck is analyzed)
@@ -614,39 +568,67 @@ export function App() {
         toast.success(`Imported ${normalized.detectedFormat} decklist.`);
       }
       engine.setEngineError("");
+      const analysisSeq = ++deckAnalysisSeqRef.current;
       try {
         const [rep, cards] = await Promise.all([
           engine.call<GapReport>("gaps", { deck: finalText }),
           engine.call<DeckCardsResponse>("deck_cards", { deck: finalText }).catch(() => null),
         ]);
+        if (analysisSeq !== deckAnalysisSeqRef.current) {
+          return { ok: false, err: null, deck: null };
+        }
+        const prevCi = committedDeckRef.current?.report.color_identity || "";
         const committed: CommittedDeck = { text: finalText, report: rep, cards };
         setCommittedDeck(committed);
         committedDeckRef.current = committed;
+        try {
+          localStorage.setItem(LAST_DECK_KEY, finalText);
+        } catch {
+          // ignore storage quota errors
+        }
         if (!fromHash && lastHashDeckRef.current !== null && finalText !== lastHashDeckRef.current) {
           clearDeckHashFromUrl();
           lastHashDeckRef.current = null;
+          lastAppliedHashRef.current = "";
         }
         runDeckCombos(finalText);
+        // Reset inherited color identity cleanly when switching to a different deck (U3)
         if (!fromHash && (searchRef.current.useDeck || searchRef.current.no2c)) {
-          executeDiscover(searchRef.current, discoverLimit, { deckOverride: committed });
+          const nextSearch =
+            prevCi && searchRef.current.ci === prevCi && rep.color_identity !== prevCi
+              ? { ...searchRef.current, ci: rep.color_identity || "" }
+              : searchRef.current;
+          if (nextSearch !== searchRef.current) {
+            setSearchState(nextSearch);
+            syncDraftsFromState(nextSearch);
+          }
+          executeDiscover(nextSearch, discoverLimit, { deckOverride: committed });
         }
         return { ok: true, err: null, deck: committed };
       } catch (err) {
+        if (analysisSeq !== deckAnalysisSeqRef.current) {
+          return { ok: false, err: null, deck: null };
+        }
         const msg = err instanceof Error ? err.message : String(err);
         engine.setEngineError(msg);
         return { ok: false, err: msg, deck: null };
       }
     },
-    [discoverLimit, engine, executeDiscover, runDeckCombos]
+    [discoverLimit, engine, executeDiscover, runDeckCombos, syncDraftsFromState]
   );
 
-  // Load #deck=... fragment
+  // Load #deck=... fragment (deduplicated against popstate + hashchange double-fire)
   const loadDeckFromHash = useCallback(
-    async ({ switchTab = true }: { switchTab?: boolean } = {}) => {
+    async ({ switchTab = true, force = false }: { switchTab?: boolean; force?: boolean } = {}) => {
       const hash = window.location.hash || "";
       if (!hash.startsWith("#deck=")) return { attempted: false, ok: false, deck: null as CommittedDeck | null };
+      if (!force && hash === lastAppliedHashRef.current && committedDeckRef.current) {
+        if (switchTab) setActiveTab("deck");
+        return { attempted: true, ok: true, deck: committedDeckRef.current };
+      }
       try {
         const txt = await decodeDeckFragment(hash.slice("#deck=".length));
+        lastAppliedHashRef.current = hash;
         lastHashDeckRef.current = txt.trim();
         setDeckText(txt);
         if (switchTab) setActiveTab("deck");
@@ -660,35 +642,51 @@ export function App() {
     [analyzeDeckText, engine]
   );
 
-  // Initial boot once WASM is ready (runs ONCE per page load; preserves drafts typed during load!)
+  // Initial boot once WASM is ready (runs ONCE per page load; restores URL hash OR last saved local deck!)
   useEffect(() => {
     if (engine.readyCount === 0 || initialBootDoneRef.current) return;
     initialBootDoneRef.current = true;
 
     (async () => {
-      const { next, explicitTab, simParam, viewParam } = readStateFromUrl();
+      const { next, explicitTab, legacyTagsOpen, simParam, viewParam } = readStateFromUrl();
       if (draftQ.trim() && !next.q) next.q = draftQ.trim();
       if (draftName.trim() && !next.name) next.name = draftName.trim();
 
       if (viewParam) setViewMode(viewParam);
+      if (simParam && next.like.length === 0) {
+        next.like = splitList(simParam, ";");
+      }
+      if (next.like.length > 0) {
+        setSimilarBarOpen(true);
+      }
+      if (legacyTagsOpen) {
+        setTagsDialogOpen(true);
+      }
       setSearchState(next);
       syncDraftsFromState(next);
 
-      const hashRes = await loadDeckFromHash({ switchTab: !explicitTab });
+      const hashRes = await loadDeckFromHash({ switchTab: !explicitTab, force: true });
+      let restoredDeck = hashRes.deck;
+      if (!hashRes.attempted) {
+        try {
+          const savedDeck = localStorage.getItem(LAST_DECK_KEY) || "";
+          if (savedDeck.trim()) {
+            setDeckText(savedDeck);
+            const r = await analyzeDeckText(savedDeck, { fromHash: true });
+            if (r.ok) restoredDeck = r.deck;
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
       const targetTab: TabId = explicitTab ?? (hashRes.attempted ? "deck" : "discover");
       setActiveTab(targetTab);
 
-      if (simParam) {
-        setSimCardsInput(simParam);
-        if (targetTab === "similar") {
-          executeSimilar(simParam, SIMILAR_PAGE_SIZE, false);
-        }
-      }
       await executeDiscover(next, DISCOVER_PAGE_SIZE, {
         clearError: !(hashRes.attempted && !hashRes.ok),
-        deckOverride: hashRes.deck,
+        deckOverride: restoredDeck,
       });
-      // Silently load our custom built-in Synergy-128 v2 model in the background after initial paint
+      // Silently load our custom built-in Synergy model in the background after initial paint
       engine.loadSynergyBackground();
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -700,7 +698,7 @@ export function App() {
     }
   };
 
-  // Flush any search queued while the WASM worker was restarting (and reload Synergy-128 v2)
+  // Flush any search queued while the WASM worker was restarting (and reload Synergy-192 v3)
   useEffect(() => {
     if (engine.readyCount <= 1 || !initialBootDoneRef.current) return;
     engine.loadSynergyBackground();
@@ -709,33 +707,31 @@ export function App() {
     pendingRunRef.current = null;
     if (pending === "discover") {
       executeDiscover(searchRef.current, DISCOVER_PAGE_SIZE);
-    } else if (pending === "similar" && simCardsInputRef.current.trim()) {
-      executeSimilar(simCardsInputRef.current, SIMILAR_PAGE_SIZE, false);
     }
-  }, [engine.readyCount, executeDiscover, executeSimilar]);
+  }, [engine.readyCount, executeDiscover]);
 
   // Browser back/forward & hashchange listeners
   useEffect(() => {
     const onPopState = () => {
-      const { next, explicitTab, simParam, viewParam } = readStateFromUrl();
+      const { next, explicitTab, legacyTagsOpen, simParam, viewParam } = readStateFromUrl();
       if (viewParam) setViewMode(viewParam);
+      if (simParam && next.like.length === 0) {
+        next.like = splitList(simParam, ";");
+      }
       const hasDeckHash = (window.location.hash || "").startsWith("#deck=");
       const tab: TabId = explicitTab ?? (hasDeckHash ? "deck" : "discover");
       setActiveTab(tab);
+      if (next.like.length > 0) setSimilarBarOpen(true);
+      if (legacyTagsOpen) setTagsDialogOpen(true);
       setSearchState(next);
       syncDraftsFromState(next);
       setDiscoverLimit(DISCOVER_PAGE_SIZE);
-      setSimilarLimit(SIMILAR_PAGE_SIZE);
-      if (simParam !== null) setSimCardsInput(simParam);
       if (!engine.isReady) {
         if (tab === "discover") pendingRunRef.current = "discover";
-        else if (tab === "similar") pendingRunRef.current = "similar";
         return;
       }
       if (tab === "deck" && hasDeckHash) {
         loadDeckFromHash({ switchTab: true });
-      } else if (tab === "similar" && (simParam || simCardsInputRef.current).trim()) {
-        executeSimilar(simParam ?? simCardsInputRef.current, SIMILAR_PAGE_SIZE, false);
       } else if (tab === "discover") {
         executeDiscover(next, DISCOVER_PAGE_SIZE);
       }
@@ -751,9 +747,9 @@ export function App() {
       window.removeEventListener("popstate", onPopState);
       window.removeEventListener("hashchange", onHashChange);
     };
-  }, [engine.isReady, executeDiscover, executeSimilar, loadDeckFromHash, syncDraftsFromState]);
+  }, [engine.isReady, executeDiscover, loadDeckFromHash, syncDraftsFromState]);
 
-  // Global `/` shortcut to focus active search input
+  // Global `/` shortcut to focus Discover search input (or Tag dialog input when open)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || modalOpen) return;
@@ -761,14 +757,13 @@ export function App() {
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "/") {
         e.preventDefault();
-        if (activeTab === "tags") tagsInputRef.current?.focus();
+        if (tagsDialogOpen) tagsInputRef.current?.focus();
         else if (activeTab === "discover") conceptInputRef.current?.focus();
-        else if (activeTab === "similar") document.getElementById("sim-cards")?.focus();
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [activeTab, modalOpen]);
+  }, [activeTab, modalOpen, tagsDialogOpen]);
 
   // Helpers for comboboxes
   const searchTagsCombo = useCallback(
@@ -820,29 +815,43 @@ export function App() {
     } catch {
       // ignore
     }
-    writeStateToUrl(search, activeTab, mode, similarSeeds, false);
+    writeStateToUrl(search, activeTab, mode, [], false);
   };
 
   const handleTabChange = (nextTab: string) => {
-    if (nextTab !== "discover" && nextTab !== "similar" && nextTab !== "deck" && nextTab !== "tags") return;
+    if (nextTab !== "discover" && nextTab !== "deck") return;
     setActiveTab(nextTab);
-    writeStateToUrl(search, nextTab, viewMode, similarSeeds, false);
+    writeStateToUrl(search, nextTab, viewMode, [], false);
   };
 
   const jumpToSimilar = useCallback(
     (cardName: string) => {
-      setActiveTab("similar");
-      setSimCardsInput(cardName);
-      setSimilarLimit(SIMILAR_PAGE_SIZE);
-      executeSimilar(cardName, SIMILAR_PAGE_SIZE, true);
+      setSimilarBarOpen(true);
+      updateSearch(
+        {
+          like: [cardName],
+          q: "",
+          tags: [],
+          any: [],
+          notTags: [],
+          edhrec: [],
+          rx: "",
+          name: "",
+          useDeck: false,
+          noLands: true,
+          sort: "rrf",
+        },
+        { push: true, tab: "discover" }
+      );
     },
-    [executeSimilar]
+    [updateSearch]
   );
 
   const addTagToSearch = useCallback(
     (slug: string) => {
       const cur = searchRef.current;
       const nextTags = cur.tags.includes(slug) ? cur.tags : [...cur.tags, slug];
+      setTagsDialogOpen(false);
       updateSearch({ tags: nextTags }, { push: true, tab: "discover" });
     },
     [updateSearch]
@@ -850,6 +859,7 @@ export function App() {
 
   const searchOnlyTag = useCallback(
     (slug: string) => {
+      setTagsDialogOpen(false);
       updateSearch({ tags: [slug] }, { reset: true, push: true, tab: "discover" });
     },
     [updateSearch]
@@ -862,19 +872,15 @@ export function App() {
     [triage.setDecision]
   );
 
-  const handleOpenDiscoverCard = useCallback((idx: number, el: HTMLElement | null) => {
-    modalTriggerRef.current = el;
-    setModalSource("discover");
-    setModalIndex(idx);
-    setModalOpen(true);
-  }, []);
-
-  const handleOpenSimilarCard = useCallback((idx: number, el: HTMLElement | null) => {
-    modalTriggerRef.current = el;
-    setModalSource("similar");
-    setModalIndex(idx);
-    setModalOpen(true);
-  }, []);
+  const handleOpenDiscoverCard = useCallback(
+    (idx: number, el: HTMLElement | null) => {
+      modalTriggerRef.current = el;
+      setModalCards(discoverItems.slice());
+      setModalIndex(idx);
+      setModalOpen(true);
+    },
+    [discoverItems]
+  );
 
   const handlePipToggle = (col: string) => {
     const resolved = resolveCiAlias(draftCi);
@@ -913,7 +919,9 @@ export function App() {
   };
 
   const handleClearDeck = () => {
+    deckAnalysisSeqRef.current += 1;
     combosSeqRef.current += 1;
+    const prevCi = committedDeckRef.current?.report.color_identity || "";
     setDeckText("");
     setCommittedDeck(null);
     setDeckCombos(null);
@@ -921,9 +929,22 @@ export function App() {
     setCombosError("");
     committedDeckRef.current = null;
     lastHashDeckRef.current = null;
+    lastAppliedHashRef.current = "";
+    try {
+      localStorage.removeItem(LAST_DECK_KEY);
+    } catch {
+      // ignore
+    }
     clearDeckHashFromUrl();
     if (search.useDeck || search.no2c) {
-      updateSearch({ useDeck: false, no2c: false }, { push: false });
+      updateSearch(
+        {
+          useDeck: false,
+          no2c: false,
+          ...(prevCi && search.ci === prevCi ? { ci: "" } : {}),
+        },
+        { push: false }
+      );
     } else if (discoverItems.some((c) => c.two_card_combo_with && c.two_card_combo_with.length > 0)) {
       executeDiscover(searchRef.current, discoverLimit, { deckOverride: null });
     }
@@ -959,10 +980,12 @@ export function App() {
       engine.setEngineError("Analyze a decklist first.");
       return;
     }
+    // Only hide Game Changers by default for Bracket 1-3 decks; Bracket 4-5 decks can run Game Changers freely (Opus 2)
+    const bracketLevel = deck.report.bracket?.level ?? 2;
     updateSearch(
       {
         ci: deck.report.color_identity || "",
-        noGc: true,
+        noGc: bracketLevel < 4,
         noLands: true,
         newOnly,
         useDeck: true,
@@ -988,12 +1011,13 @@ export function App() {
       engine.setEngineError("Could not build an EDHREC slug for the deck's commander.");
       return;
     }
+    const bracketLevel = deck.report.bracket?.level ?? 2;
     updateSearch(
       {
         ci: deck.report.color_identity || "",
         edhrec: [spec],
         useDeck: true,
-        noGc: true,
+        noGc: bracketLevel < 4,
         noLands: true,
         sort: "rrf",
       },
@@ -1012,16 +1036,15 @@ export function App() {
     updateSearch({ edhrec: nextEdh }, { push: true, tab: "discover" });
   };
 
-  const openModalFrom = (source: "discover" | "similar" | "custom", idx: number, trigger: HTMLElement | null, customList?: CardHit[]) => {
+  const openModalFrom = (source: "discover" | "custom", idx: number, trigger: HTMLElement | null, customList?: CardHit[]) => {
     modalTriggerRef.current = trigger;
-    setModalSource(source);
-    if (customList) setModalCustomCards(customList);
+    // Snapshot the list on open so background searches can NEVER swap cards under the user (U5 / Opus 2)
+    setModalCards(source === "discover" ? discoverItems.slice() : (customList || []).slice());
     setModalIndex(idx);
     setModalOpen(true);
   };
 
-  const activeModalCards =
-    modalSource === "discover" ? discoverItems : modalSource === "similar" ? similarItems : modalCustomCards;
+  const activeModalCards = modalCards;
 
   const closeModalAndRestoreFocus = () => {
     const cur = activeModalCards[modalIndex];
@@ -1283,9 +1306,9 @@ export function App() {
         onValueChange={handleTabChange}
         className="flex min-h-screen flex-col gap-0 bg-background text-foreground"
       >
-        {/* Sticky Topbar */}
+        {/* Sticky Full-Width Topbar */}
         <header className="sticky top-0 z-30 border-b bg-background/90 backdrop-blur supports-[backdrop-filter]:bg-background/75">
-          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-5">
+          <div className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-6 lg:px-8">
             <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:flex-initial">
               <button
                 type="button"
@@ -1320,12 +1343,10 @@ export function App() {
               </span>
             </div>
 
-            {/* Center Tabs (moves to full-width row 2 on mobile) */}
-            <TabsList className="order-3 grid w-full grid-cols-4 sm:order-2 sm:w-auto">
+            {/* Unified 2-Tab Navigation: My Deck | Discover (combines Search, Similar & Tags!) */}
+            <TabsList className="order-3 grid w-full grid-cols-2 sm:order-2 sm:w-64">
               <TabsTrigger value="deck" data-tab="deck">My Deck</TabsTrigger>
               <TabsTrigger value="discover" data-tab="discover">Discover</TabsTrigger>
-              <TabsTrigger value="similar" data-tab="similar">Similar</TabsTrigger>
-              <TabsTrigger value="tags" data-tab="tags">Tags</TabsTrigger>
             </TabsList>
 
             {/* Right actions */}
@@ -1365,28 +1386,49 @@ export function App() {
           </div>
         </header>
 
-        {/* Error banner */}
+        {/* Dismissible error banner */}
         {engine.engineError && (
           <div
             id="banner-error"
             role="alert"
-            className="border-b border-destructive/40 bg-destructive/15 px-4 py-2 text-sm font-medium text-destructive dark:text-rose-300"
+            className="border-b border-destructive/40 bg-destructive/15 px-3 py-2 text-sm font-medium text-destructive sm:px-6 lg:px-8 dark:text-rose-300"
           >
-            <div className="mx-auto flex max-w-7xl items-center gap-2">
-              <AlertCircle className="size-4 shrink-0" />
-              <span>{engine.engineError}</span>
+            <div className="flex w-full items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="size-4 shrink-0" />
+                <span>{engine.engineError}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss error"
+                onClick={() => engine.setEngineError("")}
+                className="rounded p-1 hover:bg-destructive/20"
+              >
+                <X className="size-3.5" />
+              </button>
             </div>
           </div>
         )}
 
-        {/* Deck Context Bar (on non-Deck tabs): active Match My Deck toggle, or disabled prompt when no deck is loaded */}
+        {/* Deck Context Bar (on Discover tab): unified commander hover previews + quiet prompt when no deck is loaded */}
         {activeTab !== "deck" &&
           (committedDeck ? (
-            <div id="active-deck-bar" className="border-b bg-secondary/40 px-4 py-2 text-xs">
-              <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
+            <div id="active-deck-bar" className="border-b bg-secondary/40 px-3 py-2 text-xs sm:px-6 lg:px-8">
+              <div className="flex w-full flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <strong className="text-foreground">
-                    {committedDeck.report.commanders.join(" + ") || "Loaded Deck"}
+                  <strong className="flex flex-wrap items-center gap-1 text-foreground">
+                    {committedDeck.report.commanders.length > 0
+                      ? committedDeck.report.commanders.map((nm, ci) => (
+                          <span key={nm} className="inline-flex items-center gap-1">
+                            {ci > 0 && <span className="text-muted-foreground">+</span>}
+                            <CardName
+                              name={nm}
+                              onInspect={() => inspectCardNames(committedDeck.report.commanders, ci, null)}
+                              className="font-semibold"
+                            />
+                          </span>
+                        ))
+                      : "Loaded Deck"}
                   </strong>
                   <ManaSymbols
                     text={committedDeck.report.color_identity.split("").map((c) => `{${c}}`).join("")}
@@ -1400,6 +1442,7 @@ export function App() {
                     type="button"
                     variant={search.useDeck ? "secondary" : "outline"}
                     size="sm"
+                    aria-pressed={search.useDeck}
                     onClick={() =>
                       updateSearch({
                         useDeck: !search.useDeck,
@@ -1438,44 +1481,26 @@ export function App() {
           ) : (
             <div
               id="no-deck-bar"
-              className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs"
+              className="border-b bg-muted/25 px-3 py-1.5 text-xs text-muted-foreground sm:px-6 lg:px-8"
             >
-              <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300">
-                  <AlertTriangle className="size-3.5 shrink-0" />
-                  <span>
-                    <strong>No deck loaded</strong> — load your deck to enable{" "}
-                    <strong>Match My Deck</strong> for fine-grained synergy suggestions and combo checks.
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Button
+              <div className="flex w-full flex-wrap items-center justify-between gap-2">
+                <span>
+                  Want whole-deck synergy upgrades &amp; combo filtering?{" "}
+                  <button
                     type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled
-                    title="Load your deck first to enable Match My Deck for fine-grained suggestions"
-                    className="h-7 text-xs"
-                  >
-                    Match My Deck
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
                     onClick={() => handleTabChange("deck")}
-                    className="h-7 text-xs"
+                    className="font-medium text-foreground underline underline-offset-2 hover:text-primary"
                   >
-                    Load My Deck
-                  </Button>
-                </div>
+                    Load your Commander deck
+                  </button>
+                </span>
               </div>
             </div>
           ))}
 
-        {/* Main Content */}
-        <main className="mx-auto w-full max-w-7xl flex-1 px-3 py-4 sm:px-5 sm:py-5">
-            {/* DISCOVER TAB */}
+        {/* Main Full-Width Content */}
+        <main className="w-full flex-1 px-3 py-4 sm:px-6 sm:py-5 lg:px-8">
+            {/* UNIFIED DISCOVER TAB (Concept Search + Similar Cards + Scryfall Tags in one place) */}
             <TabsContent value="discover" className="mt-0 space-y-4">
               <Card className="p-4">
                 <form
@@ -1486,7 +1511,7 @@ export function App() {
                   className="space-y-3"
                   noValidate
                 >
-                  {/* Hero search bar */}
+                  {/* Hero search bar + Unified Similar & Tags quick launchers */}
                   <div className="flex flex-col gap-2 sm:flex-row">
                     <div className="relative flex-1">
                       <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -1515,10 +1540,78 @@ export function App() {
                         </kbd>
                       )}
                     </div>
-                    <Button type="submit" id="btn-discover" className="h-10 px-5">
-                      Search
-                    </Button>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        variant={similarBarOpen || search.like.length > 0 ? "secondary" : "outline"}
+                        onClick={() => setSimilarBarOpen((o) => !o)}
+                        className="h-10 gap-1.5 px-3 text-xs"
+                      >
+                        <Sparkles className="size-3.5" />
+                        Similar to…
+                        {search.like.length > 0 && (
+                          <Badge variant="default" className="h-4 px-1.5 text-[10px]">
+                            {search.like.length}
+                          </Badge>
+                        )}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant={search.tags.length > 0 ? "secondary" : "outline"}
+                        onClick={() => setTagsDialogOpen(true)}
+                        className="h-10 gap-1.5 px-3 text-xs"
+                      >
+                        <Tag className="size-3.5" />
+                        Browse Tags
+                        {search.tags.length > 0 && (
+                          <Badge variant="default" className="h-4 px-1.5 text-[10px]">
+                            {search.tags.length}
+                          </Badge>
+                        )}
+                      </Button>
+                      <Button type="submit" id="btn-discover" className="h-10 px-5">
+                        Search
+                      </Button>
+                    </div>
                   </div>
+
+                  {/* Unified Inline Similar-to-Card Bar (combine with any Discover filter!) */}
+                  {(similarBarOpen || search.like.length > 0) && (
+                    <div className="flex flex-col gap-2 rounded-lg border bg-muted/30 p-2.5 sm:flex-row sm:items-center">
+                      <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                        <Sparkles className="size-3.5 text-primary" />
+                        Similar to card(s):
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <TokenCombobox
+                          id="q-like-inline"
+                          value={draftLike}
+                          onChange={setDraftLike}
+                          onCommit={(val) => updateSearch({ like: splitList(val, ";") }, { push: true })}
+                          placeholder="Type card name(s) separated by semicolons (e.g. Smuggler's Share; Trouble in Pairs)"
+                          ariaLabel="Seed card names for similarity discovery"
+                          separator=";"
+                          minChars={2}
+                          debounceMs={80}
+                          fetchOptions={searchCardNamesCombo}
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setSimilarBarOpen(false);
+                          if (search.like.length > 0 || draftLike.trim()) {
+                            updateSearch({ like: [] }, { push: false });
+                          }
+                        }}
+                        className="h-8 shrink-0 px-2 text-xs text-muted-foreground"
+                      >
+                        Close
+                      </Button>
+                    </div>
+                  )}
 
                   {/* Starter example chips (or deck-aware quick filters when browsing upgrades!) */}
                   <div id="example-chips" className="flex flex-wrap items-center gap-1.5">
@@ -1713,22 +1806,6 @@ export function App() {
                               value={draftName}
                               onChange={(e) => setDraftName(e.target.value)}
                               placeholder="e.g. Sheoldred, Deluge"
-                            />
-                          </div>
-                          <div className="space-y-1">
-                            <Label htmlFor="q-like" className="text-xs text-muted-foreground">
-                              Similar to card(s)
-                            </Label>
-                            <TokenCombobox
-                              id="q-like"
-                              value={draftLike}
-                              onChange={setDraftLike}
-                              onCommit={(val) => updateSearch({ like: splitList(val, ";") })}
-                              placeholder="e.g. Smuggler's Share; Rhystic Study"
-                              separator=";"
-                              minChars={2}
-                              debounceMs={80}
-                              fetchOptions={searchCardNamesCombo}
                             />
                           </div>
                         </div>
@@ -2240,189 +2317,6 @@ export function App() {
               )}
             </TabsContent>
 
-            {/* SIMILAR TAB */}
-            <TabsContent value="similar" className="mt-0 space-y-4">
-              <Card className="p-4">
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    setSimilarLimit(SIMILAR_PAGE_SIZE);
-                    executeSimilar(simCardsInput, SIMILAR_PAGE_SIZE, true);
-                  }}
-                  className="space-y-3"
-                >
-                  <div className="flex flex-col gap-2 sm:flex-row">
-                    <TokenCombobox
-                      id="sim-cards"
-                      value={simCardsInput}
-                      onChange={setSimCardsInput}
-                      onCommit={(val) => {
-                        setSimilarLimit(SIMILAR_PAGE_SIZE);
-                        executeSimilar(val, SIMILAR_PAGE_SIZE, true);
-                      }}
-                      placeholder="Enter card name(s) separated by semicolons (e.g. Smuggler's Share; Trouble in Pairs)"
-                      ariaLabel="Seed card names for similarity search"
-                      separator=";"
-                      minChars={2}
-                      debounceMs={80}
-                      fetchOptions={searchCardNamesCombo}
-                    />
-                    <Button type="submit" className="gap-1.5 sm:px-5">
-                      <Sparkles className="size-4" />
-                      Find Similar
-                    </Button>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-3">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs font-medium text-muted-foreground">CI</span>
-                      <Input
-                        value={simCi}
-                        onChange={(e) => setSimCi(e.target.value)}
-                        placeholder="WUB / esper"
-                        aria-label="Similar color identity filter"
-                        className="h-8 w-36 text-xs"
-                      />
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs font-medium text-muted-foreground">Max MV</span>
-                      <Select value={simMv || "__any__"} onValueChange={(v) => setSimMv(v === "__any__" ? "" : v)}>
-                        <SelectTrigger className="h-8 w-[84px] text-xs" aria-label="Similar maximum mana value">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="__any__">Any</SelectItem>
-                          {["2", "3", "4", "5", "6"].map((n) => (
-                            <SelectItem key={n} value={n}>≤ {n}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs font-medium text-muted-foreground">Type</span>
-                      <Select value={simType || "__any__"} onValueChange={(v) => setSimType(v === "__any__" ? "" : v)}>
-                        <SelectTrigger className="h-8 w-[124px] text-xs" aria-label="Similar card type">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="__any__">Any</SelectItem>
-                          <SelectItem value="permanent">Permanent</SelectItem>
-                          <SelectItem value="creature">Creature</SelectItem>
-                          <SelectItem value="instant">Instant</SelectItem>
-                          <SelectItem value="sorcery">Sorcery</SelectItem>
-                          <SelectItem value="artifact">Artifact</SelectItem>
-                          <SelectItem value="enchantment">Enchantment</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <label className="flex cursor-pointer items-center gap-2 text-xs">
-                      <Checkbox checked={simNoGc} onCheckedChange={(v) => setSimNoGc(v === true)} />
-                      Exclude Game Changers
-                    </label>
-                    <label className="flex cursor-pointer items-center gap-2 text-xs">
-                      <Checkbox checked={simNoLands} onCheckedChange={(v) => setSimNoLands(v === true)} />
-                      Exclude Lands
-                    </label>
-                  </div>
-                </form>
-              </Card>
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p id="similar-meta" aria-live="polite" className="text-xs text-muted-foreground">
-                  {similarMeta}
-                </p>
-                <ToggleGroup
-                  type="single"
-                  value={viewMode}
-                  onValueChange={handleViewModeChange}
-                  variant="outline"
-                  size="sm"
-                >
-                  <ToggleGroupItem value="grid" className="h-7 gap-1 px-2 text-xs">
-                    <LayoutGrid className="size-3.5" />
-                    Grid
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value="list" className="h-7 gap-1 px-2 text-xs">
-                    <List className="size-3.5" />
-                    List
-                  </ToggleGroupItem>
-                </ToggleGroup>
-              </div>
-
-              <div id="similar-grid">
-                {similarItems.length > 0 ? (
-                  <CardResultsView
-                    cards={similarItems}
-                    viewMode={viewMode}
-                    getRecord={triage.getRecord}
-                    onOpen={handleOpenSimilarCard}
-                    onSimilar={jumpToSimilar}
-                    onDecide={handleCardDecide}
-                    onAddTag={addTagToSearch}
-                  />
-                ) : similarError ? (
-                  <Card className="border-dashed border-destructive/40 p-8 text-center">
-                    <p className="text-sm font-medium text-destructive dark:text-rose-400">Could not find similar cards</p>
-                    <p className="mt-1 text-xs text-muted-foreground">{similarError}</p>
-                  </Card>
-                ) : hasSearchedSimilar ? (
-                  <Card className="border-dashed p-8 text-center">
-                    <p className="text-sm font-medium">No similar cards matched the active filters</p>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      Try clearing the color identity, mana value, or card type filter.
-                    </p>
-                    <div className="mt-3 flex justify-center">
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => {
-                          setSimCi("");
-                          setSimMv("");
-                          setSimType("");
-                          setSimNoGc(false);
-                          setSimNoLands(true);
-                          if (simCardsInput.trim()) {
-                            setSimilarLimit(SIMILAR_PAGE_SIZE);
-                            executeSimilar(simCardsInput, SIMILAR_PAGE_SIZE, false, {
-                              ci: "",
-                              mv: "",
-                              type: "",
-                              noGc: false,
-                              noLands: true,
-                            });
-                          }
-                        }}
-                      >
-                        Reset Similar filters
-                      </Button>
-                    </div>
-                  </Card>
-                ) : (
-                  <Card className="border-dashed p-8 text-center text-sm text-muted-foreground">
-                    Enter one or more cards above (or click <strong>Similar</strong> on any card) to find mechanically similar replacements.
-                  </Card>
-                )}
-              </div>
-
-              {similarItems.length >= similarLimit && (
-                <div className="flex justify-center pt-2">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    disabled={similarLoading}
-                    onClick={() => {
-                      const nextLim = similarLimit + SIMILAR_PAGE_SIZE;
-                      setSimilarLimit(nextLim);
-                      executeSimilar(simCardsInput, nextLim, false);
-                    }}
-                  >
-                    {similarLoading ? "Loading…" : `Load ${SIMILAR_PAGE_SIZE} more similar cards`}
-                  </Button>
-                </div>
-              )}
-            </TabsContent>
-
             {/* DECK GAPS TAB */}
             <TabsContent value="deck" className="mt-0">
               <DeckGapsView
@@ -2430,6 +2324,8 @@ export function App() {
                 onDeckTextChange={setDeckText}
                 committedDeck={committedDeck}
                 deckCombos={deckCombos}
+                savedCards={triage.items}
+                manifest={engine.manifest}
                 combosLoading={combosLoading}
                 combosError={combosError}
                 hasCombosManifest={Boolean(engine.manifest?.combos)}
@@ -2450,9 +2346,21 @@ export function App() {
                 onInspectCardHits={(cards, idx, el) => openModalFrom("custom", idx, el, cards)}
               />
             </TabsContent>
+        </main>
 
-            {/* TAGS TAB */}
-            <TabsContent value="tags" className="mt-0">
+        {/* Unified Tag Browser Dialog (accessible directly inside Discover) */}
+        <Dialog open={tagsDialogOpen} onOpenChange={setTagsDialogOpen}>
+          <DialogContent className="flex h-[min(86vh,760px)] w-[95vw] max-w-5xl flex-col gap-3 overflow-hidden p-5 sm:max-w-5xl">
+            <DialogHeader className="shrink-0 space-y-1 text-left">
+              <DialogTitle className="flex items-center gap-2 text-lg">
+                <Tag className="size-4 text-primary" />
+                Browse Scryfall Functional Tags
+              </DialogTitle>
+              <DialogDescription className="text-xs">
+                Add any tag straight into your active Discover search, or click Search only to browse just that tag.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="min-h-0 flex-1 overflow-y-auto pr-1">
               <TagsView
                 query={tagsQuery}
                 onQueryChange={setTagsQuery}
@@ -2461,12 +2369,13 @@ export function App() {
                 onSearchOnlyTag={searchOnlyTag}
                 inputRef={tagsInputRef}
               />
-            </TabsContent>
-        </main>
+            </div>
+          </DialogContent>
+        </Dialog>
 
         {/* Footer */}
-        <footer className="border-t px-4 py-3 text-xs text-muted-foreground">
-          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
+        <footer className="border-t px-3 py-3 text-xs text-muted-foreground sm:px-6 lg:px-8">
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
             <span>
               Runs 100% locally in your browser · Unofficial Fan Content · Card data &amp; art © Scryfall / Wizards of the Coast.
             </span>

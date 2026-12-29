@@ -836,4 +836,242 @@ def test_download_cold_onnx_encoder_rejects_tar_traversal_and_symlinks(tmp_path:
     sym_sha = _make_tar(sym_tar, [(ti_sym, None)])
     with pytest.raises(ValueError, match="Unsafe tar member type"):
         download_cold_onnx_encoder(cache_dir=tmp_path / "c2", url=sym_tar.as_uri(), expected_sha256=sym_sha)
-    assert not (tmp_path / "c2" / "cold-encoder-v2-onnx").exists()
+    assert not (tmp_path / "c2" / "cold-encoder-v3-onnx").exists()
+
+
+def _make_synthetic_synergy_v3_b2_npz(dest: Path, cards: list[dict], *, dim: int = 24) -> str:
+    """Build a valid synthetic `scrylens-synergy-v3` (`infonce_b2_attn4`) `.npz` with non-trivial B2 adapters."""
+    nonlands = [c for c in cards if "land" not in (c.get("type_line") or "").split(" // ")[0].lower()]
+    warm = nonlands[: max(3, len(nonlands) - 2)]
+    old_low = nonlands[len(warm) : len(warm) + 1]
+
+    rng = np.random.default_rng(123)
+    raw_vecs = rng.normal(size=(len(warm), dim)).astype(np.float32)
+    raw_vecs /= np.maximum(1e-8, np.linalg.norm(raw_vecs, axis=1, keepdims=True))
+    gains = np.linspace(0.85, 1.25, len(warm), dtype=np.float32)
+    scaled = raw_vecs * gains[:, None]
+    w_max = np.max(np.abs(scaled), axis=1)
+    w_scale = np.where(w_max > 1e-12, w_max / 31.0, 1.0).astype(np.float32)
+    w_q = np.clip(np.rint(scaled / w_scale[:, None]), -31, 31).astype(np.int8)
+    warm_alpha_in = rng.uniform(-0.8, 0.8, size=len(warm)).astype(np.float32)
+
+    lsa_terms = ["creature", "draw", "card", "opponent", "life", "enchantment", "token", "+1/+1"]
+    top_kws = ["lifelink", "flying", "cycling", "partner"]
+    top_subs = ["human", "cleric", "warlock", "wizard"]
+    top_mentions = ["draw", "life", "token", "artifact"]
+    frozen_tags = ["draw-matters", "burn", "ramp"]
+    pot_dim = 8
+    lsa_dim = 4
+    f_dim = lsa_dim + pot_dim + 32 + (len(top_kws) + len(top_subs) + len(top_mentions)) + len(frozen_tags) + 2
+
+    h_cnt = 3
+    p_hid = 16
+    s_hid = 8
+    meta = {
+        "format": "scrylens-synergy-v3",
+        "model_kind": "infonce_b2_attn4",
+        "alpha_logp": 0.25,
+        "temp": 0.07,
+        "steps": 8000,
+        "release_masked": True,
+        "warm_vec_includes_gain": True,
+        "dim": dim,
+        "n_extra_heads": h_cnt,
+        "proto_hidden": p_hid,
+        "state_hidden": s_hid,
+        "beta_k": 8.0,
+        "blend_tau": 0.0,
+        "cold_rho": 0.62,
+        "cold_rho_mult": 0.62,
+        "old_low_rho": 0.45,
+        "old_low_mult": 0.45,
+        "training_cutoff": "2025-08-10",
+        "n_train_decks": 1000,
+        "n_warm_cards": len(warm),
+        "n_old_low_support": len(old_low),
+        "use_mlp": True,
+        "feature_code_version": 2,
+        "token_pattern": r"[a-z0-9\+\-/']+",
+        "block_scales": {
+            "lsa": 0.45,
+            "potion": 0.45,
+            "stats": 0.25,
+            "meta": 0.35,
+            "tags": 0.50,
+            "has_tags": 0.25,
+            "has_potion": 0.25,
+        },
+        "lsa_terms": lsa_terms,
+        "top_kws": top_kws,
+        "top_subs": top_subs,
+        "top_mentions": top_mentions,
+        "frozen_tags": frozen_tags,
+    }
+    np.savez_compressed(
+        dest,
+        meta_json=np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8),
+        warm_oracle_ids=np.asarray([c.get("oracle_id", c["name"]) for c in warm], dtype="U36"),
+        warm_vec_i8=w_q,
+        warm_vec_scale=w_scale,
+        warm_gains=gains,
+        warm_alpha_in=warm_alpha_in,
+        warm_n_eff=np.full(len(warm), 100, dtype=np.int32),
+        low_sup_oracle_ids=np.asarray([c.get("oracle_id", c["name"]) for c in old_low], dtype="U36"),
+        b2_wc_res=rng.normal(scale=0.15, size=(dim, dim)).astype(np.float16),
+        b2_wd_res=rng.normal(scale=0.15, size=(dim, dim)).astype(np.float16),
+        b2_state_w0=rng.normal(scale=0.2, size=(s_hid, 7)).astype(np.float32),
+        b2_state_b0=rng.normal(scale=0.1, size=(s_hid,)).astype(np.float32),
+        b2_state_w1=rng.normal(scale=0.2, size=(1, s_hid)).astype(np.float32),
+        b2_state_b1=np.array([0.05], dtype=np.float32),
+        b2_head_proto_w0=rng.normal(scale=0.15, size=(p_hid, 2 * dim)).astype(np.float16),
+        b2_head_proto_b0=rng.normal(scale=0.1, size=(p_hid,)).astype(np.float32),
+        b2_head_proto_w1=rng.normal(scale=0.15, size=(h_cnt * dim, p_hid)).astype(np.float16),
+        b2_head_proto_b1=rng.normal(scale=0.1, size=(h_cnt * dim,)).astype(np.float32),
+        b2_head_key_w=(np.eye(dim, dtype=np.float32) + rng.normal(scale=0.1, size=(dim, dim))).astype(np.float16),
+        b2_head_wd=rng.normal(scale=0.12, size=(h_cnt, dim, dim)).astype(np.float16),
+        b2_log_head_tau=np.array([-1.3], dtype=np.float32),
+        b2_head_mix_logit=np.array([0.4], dtype=np.float32),
+        lsa_idf=np.ones(len(lsa_terms), dtype=np.float32),
+        lsa_components_f16=rng.normal(scale=0.2, size=(lsa_dim, len(lsa_terms))).astype(np.float16),
+        tag_idf=np.ones(len(frozen_tags), dtype=np.float32),
+        ridge_w=rng.normal(scale=0.1, size=(f_dim, dim)).astype(np.float16),
+        ridge_b=np.zeros(dim, dtype=np.float32),
+        mlp_lin_w=rng.normal(scale=0.1, size=(dim, f_dim)).astype(np.float16),
+        mlp_lin_b=np.zeros(dim, dtype=np.float32),
+        mlp_fc1_w=rng.normal(scale=0.1, size=(12, f_dim)).astype(np.float16),
+        mlp_fc1_b=np.zeros(12, dtype=np.float32),
+        mlp_fc2_w=rng.normal(scale=0.1, size=(dim, 12)).astype(np.float16),
+        mlp_fc2_b=np.zeros(dim, dtype=np.float32),
+    )
+    return hashlib.sha256(dest.read_bytes()).hexdigest()
+
+
+def test_synergy_v3_b2_attn4_python_and_wasm_parity(
+    sample_cache: Path, sample_deck: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import sys
+
+    import scrylens.synergy_model as sm
+
+    repo_root = Path(__file__).resolve().parents[1]
+    wasm_bin = repo_root / "wasm" / "target" / "wasm32-unknown-unknown" / "release" / "scrylens_wasm.wasm"
+    if not wasm_bin.exists():
+        pytest.skip("Compiled WASM binary not present")
+
+    sys.path.insert(0, str(repo_root / "web"))
+    import pack_builder  # type: ignore[import-not-found]
+
+    sidx0 = CardSearchIndex(cache_dir=sample_cache, load_dense=False, quiet=True)
+    paths = CachePaths.from_dir(sample_cache)
+    sha = _make_synthetic_synergy_v3_b2_npz(paths.synergy_model_npz, sidx0.cards, dim=24)
+    monkeypatch.setattr(sm, "SYNERGY_RELEASE_SHA256", sha)
+
+    meta, got_sha = validate_synergy_npz(paths.synergy_model_npz, expected_sha256=sha)
+    assert got_sha == sha and meta["format"] == "scrylens-synergy-v3"
+
+    info = build_synergy_cache(cache_dir=sample_cache, force=True)
+    assert info["has_b2"] is True
+    assert paths.synergy_b2_cache.exists()
+
+    sidx = CardSearchIndex(cache_dir=sample_cache, load_dense=True, quiet=True)
+    assert sidx.emb_synergy is not None and sidx.emb_synergy.shape[1] == 24
+    assert sidx.synergy_b2 is not None
+    # Verify direct extract_b2_adapters output works in score_deck_synergy_b2 on NumPy 2.x (M3 regression!)
+    direct_b2 = sm.extract_b2_adapters(sidx.cards, npz_path=paths.synergy_model_npz)
+    assert direct_b2 is not None
+    direct_scores = sm.score_deck_synergy_b2(
+        sidx.emb_synergy, direct_b2, [0], [1, 2], deck_ci_bits=0b00101
+    )
+    assert direct_scores.shape == (len(sidx.cards),) and np.all(np.isfinite(direct_scores))
+
+    # Match browser `synergy_only=True` runtime + ±31 SLMV matrix quantization + ±127 alpha quantization (M2)
+    sidx.emb_svd = None
+    sidx.emb_potion = None
+    q_s, sc_s = pack_builder.quantize_per_row_i8(sidx.emb_synergy, max_q=31)
+    sidx.emb_synergy = (q_s.astype(np.float32) * sc_s[:, None]).astype(np.float32)
+    alpha_scale = 1.5 / 127.0
+    sidx.synergy_b2["alpha_in"] = (
+        np.clip(np.rint(np.clip(sidx.synergy_b2["alpha_in"], -1.5, 1.5) / alpha_scale), -127, 127).astype(np.float32)
+        * alpha_scale
+    )
+    py_disc = run_discovery(sidx, for_deck=sample_deck, top_k=10)
+    assert "deck_collab" in py_disc["channels_used"]
+
+    # Pack SLMV v2 + verify WASM loads B2_attn4 and matches Python discover rankings AND RRF scores!
+    out_dir = tmp_path / "site_v3"
+    manifest = pack_builder.build_site_bundle(
+        out_dir,
+        cache_dir=sample_cache,
+        wasm_path=wasm_bin,
+        web_src_dir=repo_root / "web",
+        include_models=True,
+        synergy_only=True,
+    )
+    syn_spec = manifest["models"]["synergy"]
+    assert syn_spec["version"] == 2
+    assert syn_spec["b2_attn4"] is True
+    assert syn_spec["dim"] == 24
+
+    js = r"""
+const fs = require("fs");
+const zlib = require("zlib");
+(async () => {
+  const [wasmPath, packGz, synGz, deckText] = process.argv.slice(1);
+  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
+  const w = instance.exports;
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const readOut = () => dec.decode(new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()));
+  const writeBytes = (b) => { const p = w.alloc(b.length); new Uint8Array(w.memory.buffer, p, b.length).set(b); return p; };
+  const callJson = (fn, obj) => {
+    const b = enc.encode(JSON.stringify(obj)); const p = writeBytes(b);
+    const rc = w[fn](p, b.length); w.dealloc(p, b.length);
+    return { rc, data: JSON.parse(readOut()) };
+  };
+  const callOwned = (fn, b) => {
+    const p = writeBytes(b); const rc = w[fn](p, b.length);
+    return { rc, data: JSON.parse(readOut()) };
+  };
+  const packRaw = zlib.gunzipSync(fs.readFileSync(packGz));
+  const pp = writeBytes(packRaw); if (w.load_pack(pp, packRaw.length) !== 0) throw new Error(readOut()); w.dealloc(pp, packRaw.length);
+  if (w.build_index() !== 0) throw new Error(readOut());
+
+  const synRaw = zlib.gunzipSync(fs.readFileSync(synGz));
+  // Verify truncated SLMV v2 (stripped trailer) is rejected (M1)
+  const nRows = synRaw.readUInt32LE(8), dim = synRaw.readUInt32LE(12);
+  const truncBuf = synRaw.subarray(0, 28 + nRows * 4 + nRows * dim);
+  const truncRes = callOwned("load_synergy_owned", truncBuf);
+
+  const synLoad = callOwned("load_synergy_owned", synRaw);
+  const discSyn = callJson("discover", { for_deck_text: deckText, top: 10 });
+  console.log(JSON.stringify({ truncRes, synLoad, discSyn }));
+})();
+"""
+    proc = subprocess.run(
+        [
+            "node",
+            "-e",
+            js,
+            str(wasm_bin),
+            str(out_dir / manifest["pack_file"]),
+            str(out_dir / syn_spec["file"]),
+            sample_deck.read_text(encoding="utf-8"),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    res = json.loads(proc.stdout)
+    assert res["truncRes"]["rc"] != 0, "Truncated SLMV v2 MUST be rejected by WASM"
+    assert res["synLoad"]["rc"] == 0
+    assert res["synLoad"]["data"]["synergy"] is True
+    assert res["synLoad"]["data"]["synergy_dim"] == 24
+    assert res["synLoad"]["data"]["synergy_b2"] is True
+    assert res["discSyn"]["rc"] == 0
+    assert "synergy" in res["discSyn"]["data"]["active_models"]
+    wasm_names = [c["name"] for c in res["discSyn"]["data"]["top"]]
+    py_names = [c["name"] for c in py_disc["top"]]
+    assert wasm_names == py_names, f"WASM vs Python B2_attn4 ranking mismatch: {wasm_names} != {py_names}"
+    for wc, pc in zip(res["discSyn"]["data"]["top"], py_disc["top"], strict=True):
+        assert abs(float(wc["rrf_score"]) - float(pc["rrf_score"])) < 1e-4, (
+            f"RRF score drift for {wc['name']}: wasm={wc['rrf_score']} vs py={pc['rrf_score']}"
+        )

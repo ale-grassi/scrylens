@@ -1,0 +1,59 @@
+name: Deploy ScryLens Remote MCP Worker (Optional)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "worker/**"
+      - "wasm/**"
+      - ".github/workflows/deploy-worker.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: true
+
+jobs:
+  deploy-worker:
+    # Enable by setting repository variable DEPLOY_WORKER=true (and CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID secrets)
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.DEPLOY_WORKER == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Run Rust WASM unit tests
+        run: cargo test --locked --release --manifest-path wasm/Cargo.toml
+
+      - name: Compile Rust WASM engine
+        run: cargo build --locked --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: worker/package-lock.json
+
+      - name: Install Worker deps, sync WASM & typecheck
+        working-directory: worker
+        run: |
+          npm ci --no-audit --no-fund
+          npm run sync-wasm
+          npm run typecheck
+
+      - name: Deploy to Cloudflare Workers
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID}" ]; then
+            echo "::error::Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID repository secrets."
+            exit 1
+          fi
+          npx wrangler deploy

@@ -1,5 +1,6 @@
 //! Universal Commander decklist parser, CR 702.124 commander validator, and role/gap analyzer.
 
+use crate::combos::ComboIndex;
 use crate::pack::{
     base_name, format_ci, Pack, FLAG_GC, FLAG_IS_LAND, FLAG_MDFC_LAND, FLAG_SINGLE_CMDR,
     ROLE_EFF_FOUR_DROP, ROLE_OPP_DRAW_TRIGGER, ROLE_OWN_DRAW_BOARD, ROLE_OWN_DRAW_DAMAGE,
@@ -8,6 +9,29 @@ use crate::pack::{
 };
 
 const MAX_CARD_QTY: usize = 100;
+const MAX_DECK_BYTES: usize = 65_536;
+const MAX_DECK_LINES: usize = 1_000;
+const MAX_DECK_CARDS: usize = 500;
+
+/// Official December 14, 2026 Commander Brackets Permanent Fast Mana Game Changers (12 cards).
+/// Sol Ring is intentionally excluded per Wizards of the Coast guidelines.
+pub fn is_permanent_fast_mana_gc(name: &str) -> bool {
+    matches!(
+        base_name(name).to_ascii_lowercase().as_str(),
+        "ancient tomb"
+            | "chrome mox"
+            | "gaea's cradle"
+            | "gemstone caverns"
+            | "grim monolith"
+            | "lion's eye diamond"
+            | "mana vault"
+            | "mishra's workshop"
+            | "mox amber"
+            | "mox diamond"
+            | "mox opal"
+            | "serra's sanctum"
+    )
+}
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -108,6 +132,13 @@ fn is_section_header(line: &str) -> Option<&'static str> {
 }
 
 pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
+    if text.len() > MAX_DECK_BYTES {
+        return Err(format!(
+            "Decklist exceeds maximum size of {} bytes (got {} bytes)",
+            MAX_DECK_BYTES,
+            text.len()
+        ));
+    }
     let cleaned = text.trim_start_matches('\u{feff}');
     let mut commanders = Vec::new();
     let mut mainboard = Vec::new();
@@ -118,8 +149,14 @@ pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
     let mut post_skip_cards: Vec<String> = Vec::new();
     let mut saw_blank_in_main = false;
     let mut main_block_start = 0usize;
+    let mut total_expanded = 0usize;
+    let mut line_count = 0usize;
 
     for raw_line in cleaned.lines() {
+        line_count += 1;
+        if line_count > MAX_DECK_LINES {
+            return Err(format!("Decklist exceeds maximum of {MAX_DECK_LINES} lines"));
+        }
         let line = raw_line.trim();
         if line.is_empty() {
             if section == "commander" && cmdr_in_sec && !saw_forge {
@@ -179,6 +216,10 @@ pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
         if section == "post_skip" {
             if let Some((qty, rest)) = parse_qty_prefix(line) {
                 if (1..=MAX_CARD_QTY).contains(&qty) {
+                    if total_expanded.saturating_add(qty) > MAX_DECK_CARDS {
+                        return Err(format!("Decklist exceeds maximum of {MAX_DECK_CARDS} total cards"));
+                    }
+                    total_expanded += qty;
                     let (name, _) = clean_card_name(rest);
                     for _ in 0..qty {
                         post_skip_cards.push(name.clone());
@@ -191,6 +232,9 @@ pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
         if let Some((qty, rest)) = parse_qty_prefix(line) {
             if qty == 0 || qty > MAX_CARD_QTY {
                 return Err(format!("Invalid card quantity {qty} (must be between 1 and {MAX_CARD_QTY})"));
+            }
+            if total_expanded.saturating_add(qty) > MAX_DECK_CARDS {
+                return Err(format!("Decklist exceeds maximum of {MAX_DECK_CARDS} total cards"));
             }
             // Check Archidekt `[Category] (^label^)? (#tag)?`
             let mut rest_no_hash = rest;
@@ -224,6 +268,7 @@ pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
                     if is_skip_cat && !is_cmdr_cat {
                         continue;
                     }
+                    total_expanded += qty;
                     for _ in 0..qty {
                         if inline_cmdr || is_cmdr_cat || section == "commander" {
                             commanders.push(name.clone());
@@ -239,6 +284,7 @@ pub fn parse_decklist_text(text: &str) -> Result<ParsedDeck, String> {
             }
 
             let (name, inline_cmdr) = clean_card_name(rest);
+            total_expanded += qty;
             for _ in 0..qty {
                 if inline_cmdr || section == "commander" {
                     commanders.push(name.clone());
@@ -413,11 +459,27 @@ pub struct TagCount {
 }
 
 #[derive(Debug, Serialize)]
+pub struct BracketEstimate {
+    pub level: u8,
+    pub label: String,
+    pub game_changers: Vec<String>,
+    pub fast_mana_game_changers: Vec<String>,
+    pub mass_land_denial: Vec<String>,
+    pub extra_turns: Vec<String>,
+    pub nonland_tutors: Vec<String>,
+    pub two_card_combos_count: usize,
+    pub two_card_combos: Vec<String>,
+    pub combos_checked: bool,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct GapReportOut {
     pub commanders: Vec<String>,
     pub color_identity: String,
     pub missing_from_oracle: Vec<String>,
     pub legality_issues: Vec<String>,
+    pub bracket: BracketEstimate,
     pub composition: GapComposition,
     pub role_counts: BTreeMap<String, usize>,
     pub roles: BTreeMap<String, Vec<String>>,
@@ -425,7 +487,7 @@ pub struct GapReportOut {
     pub gaps: Vec<GapFinding>,
 }
 
-pub fn analyze_gaps(pack: &Pack, deck_text: &str) -> Result<GapReportOut, String> {
+pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -> Result<GapReportOut, String> {
     let parsed = parse_decklist_text(deck_text)?;
     let mut missing = Vec::new();
     let mut legality = Vec::new();
@@ -515,10 +577,18 @@ pub fn analyze_gaps(pack: &Pack, deck_text: &str) -> Result<GapReportOut, String
         .map(|k| (k.to_string(), 0))
         .collect();
     let mut gcs = Vec::new();
+    let mut fast_mana_gcs = Vec::new();
 
     for &i in &all_idxs {
-        if pack.flags[i] & FLAG_GC != 0 {
-            gcs.push(pack.names.get(i).to_string());
+        let nm = pack.names.get(i);
+        if pack.flags[i] & FLAG_GC != 0 || is_permanent_fast_mana_gc(nm) {
+            let owned = nm.to_string();
+            if !gcs.contains(&owned) {
+                gcs.push(owned.clone());
+            }
+            if is_permanent_fast_mana_gc(nm) && !fast_mana_gcs.contains(&owned) {
+                fast_mana_gcs.push(owned);
+            }
         }
     }
     for &i in &main_idxs {
@@ -582,6 +652,14 @@ pub fn analyze_gaps(pack: &Pack, deck_text: &str) -> Result<GapReportOut, String
     let t_life = tag_docs("lifegain");
     let t_drain = tag_docs("drain-life");
     let t_lpay = tag_docs("life-payment");
+    let t_mld = tag_docs("mass-land-denial");
+    let t_extra_turn = tag_docs("extra-turn");
+    let t_tutor = tag_docs("tutor");
+    let t_tutor_land = tag_docs("tutor-land");
+
+    let mut mld_cards: Vec<String> = Vec::new();
+    let mut extra_turn_cards: Vec<String> = Vec::new();
+    let mut nonland_tutor_cards: Vec<String> = Vec::new();
 
     let role_names = [
         "draw_engine", "draw_matters", "second_draw_matters", "own_draw_damage", "own_draw_board",
@@ -617,6 +695,11 @@ pub fn analyze_gaps(pack: &Pack, deck_text: &str) -> Result<GapReportOut, String
         if t_ramp.contains(&i) { roles.get_mut("ramp").unwrap().push(nm.clone()); }
         if t_life.contains(&i) || t_drain.contains(&i) { roles.get_mut("lifegain").unwrap().push(nm.clone()); }
         if t_lpay.contains(&i) || rb & ROLE_SELF_LIFE_LOSS != 0 { roles.get_mut("self_life_loss").unwrap().push(nm.clone()); }
+        if t_mld.contains(&i) { mld_cards.push(nm.clone()); }
+        if t_extra_turn.contains(&i) { extra_turn_cards.push(nm.clone()); }
+        if t_tutor.contains(&i) && !t_tutor_land.contains(&i) && !t_ramp.contains(&i) && (pack.flags[i] & FLAG_IS_LAND == 0) {
+            nonland_tutor_cards.push(nm.clone());
+        }
     }
 
     let role_counts: BTreeMap<String, usize> = roles.iter().map(|(k, v)| (k.clone(), v.len())).collect();
@@ -822,11 +905,175 @@ pub fn analyze_gaps(pack: &Pack, deck_text: &str) -> Result<GapReportOut, String
             }),
         });
     }
-    if gcs.len() > 3 {
+    // Estimate minimum Commander Bracket (December 14, 2026 official guidelines) with explicit justification.
+    let (combos_checked, two_card_combos_count, two_card_combos) = match combos {
+        Some(cidx) => {
+            let sum = cidx.summarize_bracket_combos(pack, &all_idxs, &cmdr_idxs);
+            (true, sum.two_card_present_count, sum.two_card_combos)
+        }
+        None => (false, 0, Vec::new()),
+    };
+
+    let mut bracket_level: u8 = 2;
+    let mut bracket_reasons: Vec<String> = Vec::new();
+
+    // 1. Game Changers & Permanent Fast Mana Game Changers (Dec 14, 2026 rules)
+    if gcs.len() >= 7 {
+        bracket_level = bracket_level.max(5);
+        bracket_reasons.push(format!(
+            "{} Game Changers ({}) — exceeds Bracket 4's cap of 6, placing the deck in Bracket 5 (Unlimited).",
+            gcs.len(),
+            gcs.join(", ")
+        ));
+    } else if gcs.len() >= 4 {
+        bracket_level = bracket_level.max(4);
+        bracket_reasons.push(format!(
+            "{} Game Changers ({}) — exceeds Bracket 3's cap of 3 (Bracket 4 allows up to 6).",
+            gcs.len(),
+            gcs.join(", ")
+        ));
+    } else if !gcs.is_empty() {
+        bracket_level = bracket_level.max(3);
+        bracket_reasons.push(format!(
+            "{} Game Changer{} ({}) — within Bracket 3's limit of 3 (Brackets 1–2 allow 0).",
+            gcs.len(),
+            if gcs.len() == 1 { "" } else { "s" },
+            gcs.join(", ")
+        ));
+    } else {
+        bracket_reasons.push("0 Game Changers (meets Bracket 1–2 limit of 0).".into());
+    }
+
+    if fast_mana_gcs.len() >= 4 {
+        bracket_level = bracket_level.max(5);
+        bracket_reasons.push(format!(
+            "{} Permanent Fast Mana Game Changers ({}) — exceeds Bracket 4's cap of 3, placing the deck in Bracket 5 (Unlimited).",
+            fast_mana_gcs.len(),
+            fast_mana_gcs.join(", ")
+        ));
+    } else if !fast_mana_gcs.is_empty() {
+        bracket_level = bracket_level.max(4);
+        bracket_reasons.push(format!(
+            "{} Permanent Fast Mana Game Changer{} ({}) — prohibited in Bracket 3 (Bracket 4 allows up to 3).",
+            fast_mana_gcs.len(),
+            if fast_mana_gcs.len() == 1 { "" } else { "s" },
+            fast_mana_gcs.join(", ")
+        ));
+    }
+
+    // 2. Mass Land Denial -> Bracket 5 (Unlimited)
+    if !mld_cards.is_empty() {
+        bracket_level = bracket_level.max(5);
+        bracket_reasons.push(format!(
+            "{} Mass Land Denial card{} ({}) — restricted to Bracket 5 (Unlimited).",
+            mld_cards.len(),
+            if mld_cards.len() == 1 { "" } else { "s" },
+            mld_cards.join(", ")
+        ));
+    }
+
+    // 3. Two-card combos (full untruncated Spellbook scan) -> Bracket 4+
+    if combos_checked {
+        if two_card_combos_count > 0 {
+            bracket_level = bracket_level.max(4);
+            let shown = two_card_combos.iter().take(2).cloned().collect::<Vec<_>>().join("; ");
+            let extra = if two_card_combos_count > 2 {
+                format!(" (+{} more)", two_card_combos_count - 2)
+            } else {
+                String::new()
+            };
+            bracket_reasons.push(format!(
+                "{} two-card Spellbook combo{} detected ({}{}) — intentional two-card combos are Bracket 4+.",
+                two_card_combos_count,
+                if two_card_combos_count == 1 { "" } else { "s" },
+                shown,
+                extra
+            ));
+        } else {
+            bracket_reasons.push("0 two-card combos detected in Commander Spellbook.".into());
+        }
+    } else {
+        bracket_reasons.push(
+            "Commander Spellbook combo check unavailable — two-card combos were not verified.".into(),
+        );
+    }
+
+    // 4. Extra turns (low-quantity allowed in Bracket 2–3; 3+ chaining risk -> Bracket 4+)
+    if extra_turn_cards.len() >= 3 {
+        bracket_level = bracket_level.max(4);
+        bracket_reasons.push(format!(
+            "{} extra-turn spells ({}) — chaining extra turns is Bracket 4+.",
+            extra_turn_cards.len(),
+            extra_turn_cards.join(", ")
+        ));
+    } else if !extra_turn_cards.is_empty() {
+        bracket_reasons.push(format!(
+            "{} extra-turn spell{} ({}) — allowed in low quantity without chaining (informational).",
+            extra_turn_cards.len(),
+            if extra_turn_cards.len() == 1 { "" } else { "s" },
+            extra_turn_cards.join(", ")
+        ));
+    }
+
+    // 5. Nonland tutors (no numeric cap under current guidelines — informational only)
+    if !nonland_tutor_cards.is_empty() {
+        let sample = nonland_tutor_cards.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        let extra = if nonland_tutor_cards.len() > 5 {
+            format!(" (+{} more)", nonland_tutor_cards.len() - 5)
+        } else {
+            String::new()
+        };
+        bracket_reasons.push(format!(
+            "{} nonland tutor{} detected ({}{}) — informational (efficient tutors are tracked via Game Changers).",
+            nonland_tutor_cards.len(),
+            if nonland_tutor_cards.len() == 1 { "" } else { "s" },
+            sample,
+            extra
+        ));
+    }
+
+    // Only emit the Bracket 2 baseline note AFTER all checks (including combos!) agree on level 2.
+    if bracket_level == 2 {
+        bracket_reasons.push(
+            "Fits estimated minimum Bracket 2 (Battlecruiser) based on detected cards; Bracket 1 (Exhibition) depends on theme and table intent.".into()
+        );
+    }
+
+    let bracket_label = match bracket_level {
+        1 => "Bracket 1 — Exhibition",
+        2 => "Bracket 2 — Battlecruiser",
+        3 => "Bracket 3 — Clash",
+        4 => "Bracket 4 — High-Power",
+        _ => "Bracket 5 — Unlimited",
+    }
+    .to_string();
+
+    if gcs.len() >= 7 || fast_mana_gcs.len() >= 4 {
         gaps.push(GapFinding {
             id: "game_changers_over_cap".into(),
-            severity: "high".into(),
-            summary: format!("Deck has {} Game Changers ({}), exceeding Bracket 3's max of 3.", gcs.len(), gcs.join(", ")),
+            severity: "medium".into(),
+            summary: format!(
+                "Deck runs {} Game Changers ({} Permanent Fast Mana), placing it in Bracket 5 (Unlimited). Bracket 4 caps at 6 Game Changers (max 3 Permanent Fast Mana).",
+                gcs.len(),
+                fast_mana_gcs.len()
+            ),
+            query: None,
+        });
+    } else if gcs.len() > 3 || !fast_mana_gcs.is_empty() {
+        gaps.push(GapFinding {
+            id: "game_changers_over_cap".into(),
+            severity: "medium".into(),
+            summary: format!(
+                "Deck runs {} Game Changer{} ({}{}), placing it in Bracket 4 (High-Power). Bracket 3 allows up to 3 Game Changers with 0 Permanent Fast Mana.",
+                gcs.len(),
+                if gcs.len() == 1 { "" } else { "s" },
+                gcs.join(", "),
+                if !fast_mana_gcs.is_empty() {
+                    format!("; {} Permanent Fast Mana", fast_mana_gcs.len())
+                } else {
+                    String::new()
+                }
+            ),
             query: None,
         });
     }
@@ -842,6 +1089,19 @@ pub fn analyze_gaps(pack: &Pack, deck_text: &str) -> Result<GapReportOut, String
         color_identity: ci_str,
         missing_from_oracle: missing,
         legality_issues: legality,
+        bracket: BracketEstimate {
+            level: bracket_level,
+            label: bracket_label,
+            game_changers: gcs.clone(),
+            fast_mana_game_changers: fast_mana_gcs,
+            mass_land_denial: mld_cards,
+            extra_turns: extra_turn_cards,
+            nonland_tutors: nonland_tutor_cards,
+            two_card_combos_count,
+            two_card_combos,
+            combos_checked,
+            reasons: bracket_reasons,
+        },
         composition: GapComposition {
             total: total_submitted,
             resolved: all_idxs.len(),

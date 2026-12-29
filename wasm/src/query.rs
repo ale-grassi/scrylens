@@ -813,7 +813,20 @@ pub fn run_discover(
             add_active_model(&m);
         }
         let syn_beta_k = adj_req.synergy_beta_k.unwrap_or(8.0);
-        let s_syn_opt = dense.score_deck_synergy(&deck_cmdr_vec, &deck_nonlands_vec, Some(&vmask), syn_beta_k);
+        let deck_ci_bits = ci_auto.unwrap_or_else(|| {
+            let mut bits = 0u8;
+            for &idx in &deck_nonlands_vec {
+                bits |= pack.ci_bits[idx];
+            }
+            bits
+        });
+        let s_syn_opt = dense.score_deck_synergy(
+            &deck_cmdr_vec,
+            &deck_nonlands_vec,
+            deck_ci_bits,
+            Some(&vmask),
+            syn_beta_k,
+        );
         if let Some(ref s_syn) = s_syn_opt {
             add_active_model("synergy");
             let d_max = s_d
@@ -1056,10 +1069,13 @@ pub fn run_discover(
     groups_used.sort();
     groups_used.dedup();
 
-    let mut rows: Vec<CardHitOut> = fused
+    let total = fused.len().max(struct_idxs.len());
+    let sort_mode = adj_req.sort.take().unwrap_or_else(|| "rrf".to_string());
+
+    // Sort candidate indices BEFORE formatting full CardHitOut structs (Opus 3.10).
+    let mut ranked: Vec<(usize, f32, Vec<String>)> = fused
         .into_iter()
         .map(|(i, sc, ch_ranks)| {
-            let mut hit = format_hit(pack, Some(sidx), i);
             let mut grps: Vec<String> = ch_ranks
                 .keys()
                 .map(|ch| group_of(ch))
@@ -1068,6 +1084,50 @@ pub fn run_discover(
                 .collect();
             grps.sort();
             grps.dedup();
+            (i, sc, grps)
+        })
+        .collect();
+
+    match sort_mode.as_str() {
+        "sleeper" => ranked.sort_by(|a, b| {
+            let sa = if (pack.flags[a.0] & FLAG_SLEEPER) != 0 { 0u8 } else { 1 };
+            let sb = if (pack.flags[b.0] & FLAG_SLEEPER) != 0 { 0u8 } else { 1 };
+            sa.cmp(&sb)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| pack.names.get(a.0).cmp(pack.names.get(b.0)))
+        }),
+        "newest" => ranked.sort_by(|a, b| {
+            let na = if (pack.flags[a.0] & FLAG_NEW_RELEASE) != 0 { 0u8 } else { 1 };
+            let nb = if (pack.flags[b.0] & FLAG_NEW_RELEASE) != 0 { 0u8 } else { 1 };
+            na.cmp(&nb)
+                .then_with(|| pack.released_u32[b.0].cmp(&pack.released_u32[a.0]))
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| pack.names.get(a.0).cmp(pack.names.get(b.0)))
+        }),
+        "agreement" => ranked.sort_by(|a, b| {
+            b.2.len()
+                .cmp(&a.2.len())
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| pack.names.get(a.0).cmp(pack.names.get(b.0)))
+        }),
+        "mv" => ranked.sort_by(|a, b| {
+            pack.cmc_x2[a.0]
+                .cmp(&pack.cmc_x2[b.0])
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| pack.names.get(a.0).cmp(pack.names.get(b.0)))
+        }),
+        _ => {}
+    }
+
+    let lim = adj_req.top.unwrap_or(30);
+    if lim > 0 && ranked.len() > lim {
+        ranked.truncate(lim);
+    }
+
+    let rows: Vec<CardHitOut> = ranked
+        .into_iter()
+        .map(|(i, sc, grps)| {
+            let mut hit = format_hit(pack, Some(sidx), i);
             hit.rrf_score = Some((sc * 100000.0).round() / 100000.0);
             hit.channel_groups = Some(grps);
             if let Some(em) = edhrec_meta.get(&i) {
@@ -1083,43 +1143,6 @@ pub fn run_discover(
         })
         .collect();
 
-    match adj_req.sort.take().as_deref().unwrap_or("rrf") {
-        "sleeper" => rows.sort_by(|a, b| {
-            let sa = if a.is_sleeper { 0u8 } else { 1 };
-            let sb = if b.is_sleeper { 0u8 } else { 1 };
-            sa.cmp(&sb)
-                .then_with(|| b.rrf_score.unwrap_or(0.0).total_cmp(&a.rrf_score.unwrap_or(0.0)))
-                .then_with(|| a.name.cmp(&b.name))
-        }),
-        "newest" => rows.sort_by(|a, b| {
-            let na = if a.is_new_release { 0u8 } else { 1 };
-            let nb = if b.is_new_release { 0u8 } else { 1 };
-            na.cmp(&nb)
-                .then_with(|| pack.released_u32[b.idx].cmp(&pack.released_u32[a.idx]))
-                .then_with(|| b.rrf_score.unwrap_or(0.0).total_cmp(&a.rrf_score.unwrap_or(0.0)))
-                .then_with(|| a.name.cmp(&b.name))
-        }),
-        "agreement" => rows.sort_by(|a, b| {
-            let ca = a.channel_groups.as_ref().map_or(0, Vec::len);
-            let cb = b.channel_groups.as_ref().map_or(0, Vec::len);
-            cb.cmp(&ca)
-                .then_with(|| b.rrf_score.unwrap_or(0.0).total_cmp(&a.rrf_score.unwrap_or(0.0)))
-                .then_with(|| a.name.cmp(&b.name))
-        }),
-        "mv" => rows.sort_by(|a, b| {
-            a.cmc
-                .total_cmp(&b.cmc)
-                .then_with(|| b.rrf_score.unwrap_or(0.0).total_cmp(&a.rrf_score.unwrap_or(0.0)))
-                .then_with(|| a.name.cmp(&b.name))
-        }),
-        _ => {}
-    }
-
-    let total = rows.len().max(struct_idxs.len());
-    let lim = adj_req.top.unwrap_or(30);
-    if lim > 0 && rows.len() > lim {
-        rows.truncate(lim);
-    }
     Ok(SearchResponse {
         total_matches: total,
         shown: rows.len(),

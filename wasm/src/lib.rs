@@ -39,6 +39,17 @@ impl EngineState {
         }
     }
 
+    fn ensure_index(&mut self) -> Result<(), &'static str> {
+        if self.index.is_some() {
+            return Ok(());
+        }
+        let Some(ref p) = self.pack else {
+            return Err("Pack not loaded");
+        };
+        self.index = Some(SearchIndex::build(p));
+        Ok(())
+    }
+
     fn model_status_json(&self) -> serde_json::Value {
         let mut active: Vec<&'static str> = Vec::new();
         if self.dense.has_synergy() {
@@ -53,11 +64,14 @@ impl EngineState {
         json!({
             "synergy": self.dense.has_synergy(),
             "synergy_dim": self.dense.synergy.as_ref().map(|m| m.dim),
+            "synergy_b2": self.dense.has_synergy_b2(),
             "svd": self.dense.has_svd(),
             "svd_dim": self.dense.svd.as_ref().map(|m| m.dim),
             "potion": self.dense.has_potion(),
             "potion_cards": self.dense.has_potion_cards(),
             "potion_dim": self.dense.potion_cards.as_ref().map(|m| m.dim),
+            "index_built": self.index.is_some(),
+            "combos_loaded": self.combos.is_some(),
             "active": active,
         })
     }
@@ -420,6 +434,9 @@ pub extern "C" fn discover(ptr: *const u8, len: usize) -> i32 {
             Ok(r) => r,
             Err(e) => return s.set_err(&format!("Invalid query JSON: {e}")),
         };
+        if let Err(e) = s.ensure_index() {
+            return s.set_err(e);
+        }
         let (Some(ref p), Some(ref idx)) = (&s.pack, &s.index) else {
             return s.set_err("Index not ready yet");
         };
@@ -440,6 +457,9 @@ pub extern "C" fn similar(ptr: *const u8, len: usize) -> i32 {
             Ok(r) => r,
             Err(e) => return s.set_err(&format!("Invalid query JSON: {e}")),
         };
+        if let Err(e) = s.ensure_index() {
+            return s.set_err(e);
+        }
         let (Some(ref p), Some(ref idx)) = (&s.pack, &s.index) else {
             return s.set_err("Index not ready yet");
         };
@@ -468,7 +488,7 @@ pub extern "C" fn gaps(ptr: *const u8, len: usize) -> i32 {
         let Some(ref p) = s.pack else {
             return s.set_err("Pack not loaded");
         };
-        match gaps::analyze_gaps(p, &req.deck) {
+        match gaps::analyze_gaps(p, s.combos.as_ref(), &req.deck) {
             Ok(val) => s.set_ok(&val),
             Err(e) => s.set_err(&e),
         }
@@ -863,9 +883,10 @@ mod tests {
         assert_eq!(disc_syn.channel_groups, vec!["for_deck"]);
         assert_eq!(disc_syn.top[0].name, "Gixian Puppeteer");
 
-        let rep = gaps::analyze_gaps(&p, "Commander\n1 Tymna the Weaver\n\nDeck\n1 Black Lotus\n").expect("gaps ok");
+        let rep = gaps::analyze_gaps(&p, None, "Commander\n1 Tymna the Weaver\n\nDeck\n1 Black Lotus\n").expect("gaps ok");
         assert!(rep.missing_from_oracle.is_empty());
         assert!(rep.legality_issues.iter().any(|s| s.contains("not Commander-legal")));
+        assert!(!rep.bracket.combos_checked);
 
         // Build a synthetic SLCB v2 buffer for the 3-card test pack:
         // Variant 0: 2-card exact combo [0: Tymna, 1: Gixian Puppeteer], bracket E (3), pop=500, salt=1.8, res="Infinite lifeloss"
@@ -933,6 +954,19 @@ mod tests {
         assert_eq!(crep2.two_card_present_count, 1);
         assert_eq!(crep2.present[0].bracket_tag, "E");
         assert_eq!(crep2.present[0].salt, Some(1.8));
+
+        // Unified bracket calculation incorporates untruncated 2-card combo -> Bracket 4 (High-Power) with zero contradictory reasons!
+        let rep_combo = gaps::analyze_gaps(
+            &p,
+            Some(&cidx),
+            "Commander\n1 Tymna the Weaver\n\nDeck\n1 Gixian Puppeteer\n",
+        )
+        .expect("gaps with combos ok");
+        assert!(rep_combo.bracket.combos_checked);
+        assert_eq!(rep_combo.bracket.two_card_combos_count, 1);
+        assert_eq!(rep_combo.bracket.level, 4);
+        assert!(rep_combo.bracket.label.contains("High-Power"));
+        assert!(!rep_combo.bracket.reasons.iter().any(|r| r.contains("Battlecruiser")));
 
         // Discover & Find with exclude_two_card_combos=true excludes Gixian Puppeteer BEFORE top-K
         let no2c_req = QueryRequest {
@@ -1027,5 +1061,151 @@ mod tests {
             "Whenever a creature attacks you or a planeswalker you control, draw a card.",
             &spec_you
         ));
+    }
+
+    #[test]
+    fn test_slmv_v2_b2_adapter_and_f16() {
+        // Verify IEEE 754 binary16 decoding
+        assert_eq!(dense::f16_to_f32(0x0000), 0.0);
+        assert_eq!(dense::f16_to_f32(0x3c00), 1.0);
+        assert_eq!(dense::f16_to_f32(0xbc00), -1.0);
+        assert_eq!(dense::f16_to_f32(0x3800), 0.5);
+        assert!((dense::f16_to_f32(0x4100) - 2.5).abs() < 1e-6);
+        assert!((dense::f16_to_f32(0x0001) - 5.9604645e-8).abs() < 1e-11);
+
+        fn f32_to_f16_bits(v: f32) -> u16 {
+            if v == 0.0 {
+                return 0;
+            }
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let mant = ((bits >> 13) & 0x03ff) as u16;
+            if exp <= 0 {
+                sign
+            } else if exp >= 31 {
+                sign | 0x7c00
+            } else {
+                sign | ((exp as u16) << 10) | mant
+            }
+        }
+
+        let rows = vec![
+            vec![1.0f32, 0.0, 0.0, 0.0],
+            vec![0.8, 0.6, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0],
+            vec![0.2, 0.9, 0.3, 0.1],
+        ];
+        let n_r = rows.len();
+        let dim = 4usize;
+        let h_cnt = 3usize;
+        let p_hid = 4usize;
+        let s_hid = 2usize;
+
+        let build_v2 = |mix_logit: f32, wc01: f32, alpha_vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(dense::SLMV_MAGIC);
+            out.extend_from_slice(&dense::SLMV_VERSION_V2.to_le_bytes());
+            out.extend_from_slice(&(n_r as u32).to_le_bytes());
+            out.extend_from_slice(&(dim as u32).to_le_bytes());
+            out.extend_from_slice(b"abc123def456");
+            let mut qbytes = Vec::new();
+            for row in &rows {
+                let max_a = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let sc = if max_a > 1e-12 { max_a / 31.0 } else { 1.0 };
+                out.extend_from_slice(&sc.to_le_bytes());
+                for &v in row {
+                    let q = (v / sc).round().clamp(-31.0, 31.0) as i8;
+                    qbytes.push(q as u8);
+                }
+            }
+            out.extend_from_slice(&qbytes);
+
+            out.extend_from_slice(&dense::SLMV_FLAG_B2_ATTN4.to_le_bytes());
+            out.extend_from_slice(&(h_cnt as u32).to_le_bytes());
+            out.extend_from_slice(&(p_hid as u32).to_le_bytes());
+            out.extend_from_slice(&(s_hid as u32).to_le_bytes());
+            let alpha_scale = 1.5f32 / 127.0;
+            out.extend_from_slice(&alpha_scale.to_le_bytes());
+            out.extend_from_slice(&0.25f32.ln().to_le_bytes());
+            out.extend_from_slice(&mix_logit.to_le_bytes());
+            for &a in alpha_vals {
+                let q = (a / alpha_scale).round().clamp(-127.0, 127.0) as i8;
+                out.push(q as u8);
+            }
+            for _ in 0..(s_hid * 7 + s_hid + s_hid + 1) {
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            for _ in 0..p_hid {
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            for idx in 0..(h_cnt * dim) {
+                let v = if idx % dim == (idx / dim) % dim { 1.0f32 } else { 0.0 };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for d in 0..dim {
+                for e in 0..dim {
+                    let v = if d == 0 && e == 2 { wc01 } else { 0.0 };
+                    out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+                }
+            }
+            for _ in 0..(dim * dim) {
+                out.extend_from_slice(&0u16.to_le_bytes());
+            }
+            for r in 0..dim {
+                for c in 0..dim {
+                    let v = if r == c { 1.0f32 } else { 0.0 };
+                    out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+                }
+            }
+            for _ in 0..(h_cnt * dim * dim) {
+                out.extend_from_slice(&0u16.to_le_bytes());
+            }
+            for _ in 0..(p_hid * 2 * dim) {
+                out.extend_from_slice(&0u16.to_le_bytes());
+            }
+            for _ in 0..(h_cnt * dim * p_hid) {
+                out.extend_from_slice(&0u16.to_le_bytes());
+            }
+            out
+        };
+
+        // 1. Identity equivalence: v2 matches v1 to < 1e-4
+        let mut v1_buf = build_v2(-30.0, 0.0, &[0.0; 4]);
+        let body_end = 28 + n_r * 4 + n_r * dim;
+        v1_buf.truncate(body_end);
+        v1_buf[4..8].copy_from_slice(&dense::SLMV_VERSION_V1.to_le_bytes());
+        let m_v1 = QuantizedMatrix::from_slmv_owned(v1_buf, Some(n_r), Some("abc123def456")).unwrap();
+        assert!(!m_v1.has_b2());
+
+        let v2_id_buf = build_v2(-30.0, 0.0, &[0.0; 4]);
+        let m_v2_id = QuantizedMatrix::from_slmv_owned(v2_id_buf, Some(n_r), Some("abc123def456")).unwrap();
+        assert!(m_v2_id.has_b2());
+
+        let s_v1 = m_v1.score_deck_synergy(&[0], &[1, 2], 0b00101, None, 8.0);
+        let s_v2_id = m_v2_id.score_deck_synergy(&[0], &[1, 2], 0b00101, None, 8.0);
+        for i in 0..n_r {
+            assert!((s_v1[i] - s_v2_id[i]).abs() < 1e-4);
+        }
+
+        // 2. Non-zero asymmetric adapter boosts card 2
+        let v2_shift_buf = build_v2(0.0, 2.0, &[0.0, -0.5, 1.0, 0.0]);
+        let m_v2_shift = QuantizedMatrix::from_slmv_owned(v2_shift_buf, Some(n_r), Some("abc123def456")).unwrap();
+        let s_shift = m_v2_shift.score_deck_synergy(&[0], &[1, 2], 0b00101, None, 8.0);
+        assert!(s_shift[2] > s_v1[2] + 0.2);
+
+        // 3. Truncated SLMV v2 MUST fail (no silent downgrade)
+        let mut trunc_v2 = build_v2(0.0, 0.0, &[0.0; 4]);
+        trunc_v2.truncate(body_end);
+        assert!(QuantizedMatrix::from_slmv_owned(trunc_v2, Some(n_r), Some("abc123def456")).is_err());
+
+        // 4. Negative row scale MUST fail
+        let mut neg_sc = build_v2(0.0, 0.0, &[0.0; 4]);
+        neg_sc[28..32].copy_from_slice(&(-1.0f32).to_le_bytes());
+        assert!(QuantizedMatrix::from_slmv_owned(neg_sc, Some(n_r), Some("abc123def456")).is_err());
+
+        // 5. Deck parser hard cap (> 500 cards) MUST fail
+        let huge_deck = (0..6).map(|i| format!("100 Card {i}")).collect::<Vec<_>>().join("\n");
+        assert!(gaps::parse_decklist_text(&huge_deck).is_err());
     }
 }

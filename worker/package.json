@@ -1,0 +1,19 @@
+{
+  "name": "scrylens-mcp-worker",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Zero-install Cloudflare Worker Remote Streamable HTTP MCP server for ScryLens (Rust WASM)",
+  "type": "module",
+  "scripts": {
+    "sync-wasm": "node scripts/sync-wasm.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node test_mcp_local.mjs",
+    "dev": "npm run sync-wasm && wrangler dev",
+    "deploy": "npm run sync-wasm && wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250401.0",
+    "typescript": "^5.8.2",
+    "wrangler": "^4.10.0"
+  }
+}

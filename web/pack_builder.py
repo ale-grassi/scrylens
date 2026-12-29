@@ -7,6 +7,7 @@ import datetime
 import gzip
 import hashlib
 import json
+import math
 import struct
 import sys
 import uuid
@@ -41,6 +42,8 @@ PACK_VERSION = 1
 SLMV_MAGIC = b"SLMV"
 SLPT_MAGIC = b"SLPT"
 MODEL_VERSION = 1
+SLMV_VERSION_V2 = 2
+SLMV_FLAG_B2_ATTN4 = 1
 
 SECTION_META = 1
 SECTION_FIXED = 2
@@ -365,10 +368,14 @@ def quantize_per_row_i8(mat: np.ndarray, *, max_q: int = 127) -> tuple[np.ndarra
     arr = np.asarray(mat, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
         raise ValueError(f"Expected non-empty 2D matrix, got shape {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Cannot quantize matrix containing non-finite values")
     if not (1 <= max_q <= 127):
         raise ValueError(f"max_q must be in [1, 127], got {max_q}")
     max_abs = np.max(np.abs(arr), axis=1)
     scales = np.where(max_abs > 1e-12, max_abs / float(max_q), 1.0).astype("<f4")
+    if not np.all(np.isfinite(scales)) or np.any(scales < 0.0):
+        raise ValueError("Invalid non-finite or negative quantization scales")
     q = np.clip(np.rint(arr / scales[:, None]), -max_q, max_q).astype(np.int8)
     return q, scales
 
@@ -380,6 +387,96 @@ def pack_slmv_bytes(mat: np.ndarray, *, card_keys_sha12: str = "", max_q: int = 
     kh = card_keys_sha12.encode("ascii")[:12].ljust(12, b"\x00")
     header = struct.pack("<4sIII12s", SLMV_MAGIC, MODEL_VERSION, n_rows, dim, kh)
     return header + scales.tobytes() + q.tobytes()
+
+
+def pack_slmv_v2_bytes(
+    mat: np.ndarray,
+    b2_adapters: dict[str, np.ndarray],
+    *,
+    card_keys_sha12: str = "",
+    max_q: int = 31,
+) -> bytes:
+    """Pack a 2D float matrix + `B2_multi_theme_attn4` query adapter trailer into `SLMV` v2 binary format."""
+    q, scales = quantize_per_row_i8(mat, max_q=max_q)
+    n_rows, dim = q.shape
+    kh = card_keys_sha12.encode("ascii")[:12].ljust(12, b"\x00")
+    header = struct.pack("<4sIII12s", SLMV_MAGIC, SLMV_VERSION_V2, n_rows, dim, kh)
+
+    alpha_in = np.asarray(b2_adapters["alpha_in"], dtype=np.float32).reshape(n_rows)
+    wc_res = np.asarray(b2_adapters["wc_res"], dtype="<f2").reshape(dim, dim)
+    wd_res = np.asarray(b2_adapters["wd_res"], dtype="<f2").reshape(dim, dim)
+    head_key_w = np.asarray(b2_adapters["head_key_w"], dtype="<f2").reshape(dim, dim)
+    head_wd = np.asarray(b2_adapters["head_wd"], dtype="<f2")
+    n_extra_heads = int(head_wd.shape[0])
+    if head_wd.shape != (n_extra_heads, dim, dim):
+        raise ValueError(f"Invalid head_wd shape {head_wd.shape} for dim={dim}")
+    head_proto_w0 = np.asarray(b2_adapters["head_proto_w0"], dtype="<f2")
+    proto_hidden = int(head_proto_w0.shape[0])
+    if head_proto_w0.shape != (proto_hidden, 2 * dim):
+        raise ValueError(f"Invalid head_proto_w0 shape {head_proto_w0.shape}")
+    head_proto_b0 = np.asarray(b2_adapters["head_proto_b0"], dtype="<f4").reshape(proto_hidden)
+    head_proto_w1 = np.asarray(b2_adapters["head_proto_w1"], dtype="<f2").reshape(n_extra_heads * dim, proto_hidden)
+    head_proto_b1 = np.asarray(b2_adapters["head_proto_b1"], dtype="<f4").reshape(n_extra_heads * dim)
+    state_w0 = np.asarray(b2_adapters["state_w0"], dtype="<f4")
+    state_hidden = int(state_w0.shape[0])
+    if state_w0.shape != (state_hidden, 7):
+        raise ValueError(f"Invalid state_w0 shape {state_w0.shape}")
+    state_b0 = np.asarray(b2_adapters["state_b0"], dtype="<f4").reshape(state_hidden)
+    state_w1 = np.asarray(b2_adapters["state_w1"], dtype="<f4").reshape(state_hidden)
+    state_b1 = np.asarray(b2_adapters["state_b1"], dtype="<f4").reshape(1)
+
+    alpha_scale = 1.5 / 127.0
+    alpha_i8 = np.clip(np.rint(np.clip(alpha_in, -1.5, 1.5) / alpha_scale), -127, 127).astype(np.int8)
+    log_head_tau = float(np.asarray(b2_adapters["log_head_tau"]).reshape(-1)[0])
+    head_mix_logit = float(np.asarray(b2_adapters["head_mix_logit"]).reshape(-1)[0])
+
+    for nm, arr in (
+        ("alpha_in", alpha_in),
+        ("wc_res", wc_res),
+        ("wd_res", wd_res),
+        ("head_key_w", head_key_w),
+        ("head_wd", head_wd),
+        ("head_proto_w0", head_proto_w0),
+        ("head_proto_b0", head_proto_b0),
+        ("head_proto_w1", head_proto_w1),
+        ("head_proto_b1", head_proto_b1),
+        ("state_w0", state_w0),
+        ("state_b0", state_b0),
+        ("state_w1", state_w1),
+        ("state_b1", state_b1),
+    ):
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"SLMV v2 adapter tensor '{nm}' contains non-finite values after packing")
+    if not (math.isfinite(log_head_tau) and math.isfinite(head_mix_logit)):
+        raise ValueError("SLMV v2 adapter scalar log_head_tau / head_mix_logit is non-finite")
+
+    trailer_hdr = struct.pack(
+        "<IIIIfff",
+        SLMV_FLAG_B2_ATTN4,
+        n_extra_heads,
+        proto_hidden,
+        state_hidden,
+        float(alpha_scale),
+        log_head_tau,
+        head_mix_logit,
+    )
+    trailer = (
+        trailer_hdr
+        + alpha_i8.tobytes()
+        + state_w0.tobytes()
+        + state_b0.tobytes()
+        + state_w1.tobytes()
+        + state_b1.tobytes()
+        + head_proto_b0.tobytes()
+        + head_proto_b1.tobytes()
+        + wc_res.tobytes()
+        + wd_res.tobytes()
+        + head_key_w.tobytes()
+        + head_wd.tobytes()
+        + head_proto_w0.tobytes()
+        + head_proto_w1.tobytes()
+    )
+    return header + scales.tobytes() + q.tobytes() + trailer
 
 
 def pack_slpt_bytes(vocab_list: list[str], tok_mat: np.ndarray, *, unk_id: int) -> bytes:
@@ -438,14 +535,21 @@ def build_optional_model_files(
 
     models_meta: dict[str, Any] = {}
 
-    # 0. Synergy-128 (per-row ±31 int8 SLMV v1, ~3.0 MB gz; exported independently of emb_keys_cache!)
+    # 0. Synergy model (per-row ±31 int8 SLMV v2 with B2_attn4 trailer if available, else SLMV v1)
     if paths.synergy_cache.exists() and paths.synergy_meta_cache.exists():
         try:
             smeta = json.loads(paths.synergy_meta_cache.read_text(encoding="utf-8"))
             if smeta.get("card_keys_sha12") == card_keys_sha12:
                 syn_mat = np.load(paths.synergy_cache, allow_pickle=False)
                 if syn_mat.ndim == 2 and syn_mat.shape[0] == n_cards and syn_mat.shape[1] > 0:
-                    syn_raw = pack_slmv_bytes(syn_mat, card_keys_sha12=card_keys_sha12, max_q=31)
+                    has_b2 = False
+                    if bool(smeta.get("has_b2")) and paths.synergy_b2_cache.exists():
+                        with np.load(paths.synergy_b2_cache, allow_pickle=False) as bz:
+                            b2_dict = {k: bz[k] for k in bz.files}
+                        syn_raw = pack_slmv_v2_bytes(syn_mat, b2_dict, card_keys_sha12=card_keys_sha12, max_q=31)
+                        has_b2 = True
+                    else:
+                        syn_raw = pack_slmv_bytes(syn_mat, card_keys_sha12=card_keys_sha12, max_q=31)
                     syn_gz = gzip.compress(syn_raw, compresslevel=9, mtime=0)
                     syn_sha = hashlib.sha256(syn_gz).hexdigest()[:12]
                     syn_file = f"synergy-{syn_sha}.bin.gz"
@@ -456,16 +560,18 @@ def build_optional_model_files(
                         "gzip_bytes": len(syn_gz),
                         "sha256_12": syn_sha,
                         "dim": int(syn_mat.shape[1]),
+                        "version": 2 if has_b2 else 1,
+                        "b2_attn4": has_b2,
                         "beta_k": float(smeta.get("beta_k", 8.0)),
                         "card_keys_sha12": card_keys_sha12,
                     }
             else:
                 print(
-                    f"[warn] Skipping Synergy-128 export: meta hash ({smeta.get('card_keys_sha12')}) != pack ({card_keys_sha12}).",
+                    f"[warn] Skipping Synergy export: meta hash ({smeta.get('card_keys_sha12')}) != pack ({card_keys_sha12}).",
                     file=sys.stderr,
                 )
         except Exception as exc:
-            print(f"[warn] Skipping Synergy-128 model export ({exc}).", file=sys.stderr)
+            print(f"[warn] Skipping Synergy model export ({exc}).", file=sys.stderr)
 
     if synergy_only or not paths.emb_keys_cache.exists():
         return models_meta
@@ -664,7 +770,7 @@ def main() -> None:
     ap.add_argument(
         "--synergy-only",
         action="store_true",
-        help="Export only our custom Synergy-128 v2 model (omit legacy SVD-192 & Potion-32M packs).",
+        help="Export only our custom Synergy-192 v3 model (omit legacy SVD-192 & Potion-32M packs).",
     )
     args = ap.parse_args()
 

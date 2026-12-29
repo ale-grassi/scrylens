@@ -4,11 +4,16 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useCardPreview } from "@/components/CardHoverPreview";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
 import { cardKey, formatChannelSummary, smallImageUrl } from "@/lib/deckCodec";
 import { formatEdhrecBadge } from "@/lib/edhrec";
 import type { CardHit, TriageDecision, TriageRecord, ViewMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+/** Unified responsive full-width grid for readable card images across Discover and My Deck Visual view. */
+export const UNIFIED_CARD_GRID_CLS =
+  "grid grid-cols-2 gap-3.5 sm:grid-cols-[repeat(auto-fill,minmax(240px,1fr))]";
 
 interface SaveButtonProps {
   card: CardHit;
@@ -80,134 +85,127 @@ function GridCardTile({
   const [imgFailed, setImgFailed] = useState(false);
 
   const imgSrc = back && card.back_image_url ? card.back_image_url : card.image_url || "";
-  const subBits = [card.type_line.split(" — ")[0]];
-  if (card.stats) subBits.push(card.stats);
-  const matchLabel = formatChannelSummary(card.channel_groups);
   const edhBadge = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
+
+  // Only render metadata that is NOT already printed on the card image itself
+  const hasOverlayBadges = Boolean(
+    card.sim != null ||
+      edhBadge ||
+      card.game_changer ||
+      card.is_new_release ||
+      card.is_sleeper ||
+      (card.two_card_combo_with && card.two_card_combo_with.length > 0)
+  );
 
   return (
     <Card
       data-card-key={cardKey(card.name)}
-      className="group flex flex-col gap-0 overflow-hidden border-border/80 bg-card p-0 transition-all duration-150 hover:-translate-y-0.5 hover:border-ring/60 hover:shadow-lg motion-reduce:hover:translate-y-0"
+      className="group flex flex-col gap-0 overflow-hidden border-border/75 bg-card p-0 transition-all duration-150 hover:-translate-y-0.5 hover:border-ring/70 hover:shadow-lg motion-reduce:hover:translate-y-0"
     >
-      <button
-        type="button"
-        aria-label={`Inspect ${card.name}`}
-        onClick={(e) => onOpen(index, e.currentTarget)}
-        className="relative aspect-[488/680] w-full overflow-hidden bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        {imgSrc && !imgFailed ? (
-          <img
-            src={imgSrc}
-            alt={card.name}
-            loading={index >= 10 ? "lazy" : "eager"}
-            decoding="async"
-            onError={() => setImgFailed(true)}
-            className="h-full w-full object-cover"
-          />
-        ) : (
-          <span className="flex h-full w-full items-center justify-center p-4 text-center text-sm font-semibold text-muted-foreground">
-            {card.name}
-          </span>
-        )}
-      </button>
+      {/* Full-bleed readable card image (no redundant card name / cost / P&T repeated underneath) */}
+      <div className="relative aspect-[488/680] w-full overflow-hidden bg-muted">
+        <button
+          type="button"
+          aria-label={`Inspect ${card.name}`}
+          onClick={(e) => onOpen(index, e.currentTarget)}
+          className="card-name-btn block h-full w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {imgSrc && !imgFailed ? (
+            <img
+              src={imgSrc}
+              alt={card.name}
+              loading={index >= 12 ? "lazy" : "eager"}
+              decoding="async"
+              onError={() => setImgFailed(true)}
+              className="h-full w-full object-cover"
+            />
+          ) : (
+            <span className="flex h-full w-full items-center justify-center p-4 text-center text-sm font-semibold text-muted-foreground">
+              {card.name}
+            </span>
+          )}
+        </button>
 
-      <div className="flex flex-1 flex-col gap-1.5 p-2.5 sm:p-3">
-        <div className="flex items-start justify-between gap-1.5">
-          <button
+        {card.back_image_url && (
+          <Button
             type="button"
-            onClick={(e) => onOpen(index, e.currentTarget)}
-            className="card-name-btn text-left text-xs font-semibold leading-snug text-foreground hover:text-primary hover:underline sm:text-sm"
+            variant="secondary"
+            size="sm"
+            title="Flip double-faced card"
+            onClick={(e) => {
+              e.stopPropagation();
+              setImgFailed(false);
+              setBack((b) => !b);
+            }}
+            className="absolute right-2 top-2 h-7 gap-1 bg-background/90 px-2 text-[11px] shadow-md backdrop-blur-xs hover:bg-background"
           >
-            {card.name}
-          </button>
-          <ManaSymbols text={card.mana_cost} className="shrink-0 text-sm" />
-        </div>
+            <RotateCw className="size-3" />
+            Flip
+          </Button>
+        )}
+      </div>
 
-        <div className="flex items-center justify-between gap-1 text-xs text-muted-foreground">
-          <span className="truncate">{subBits.join(" · ")}</span>
-          {card.back_image_url && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              title="Flip double-faced card"
-              onClick={(e) => {
-                e.stopPropagation();
-                setImgFailed(false);
-                setBack((b) => !b);
-              }}
-              className="h-6 shrink-0 gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-            >
-              <RotateCw className="size-3" />
-              Flip
-            </Button>
-          )}
-        </div>
+      {/* Compact non-redundant signal strip + 1-row action buttons */}
+      <div className="flex flex-col gap-1.5 p-2">
+        {hasOverlayBadges && (
+          <div className="flex flex-wrap gap-1">
+            {card.sim != null && (
+              <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
+                {Math.round(card.sim * 100)}% similar
+              </Badge>
+            )}
+            {edhBadge && (
+              <Badge
+                variant="outline"
+                title={edhrecTooltip(card)}
+                className="border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
+              >
+                {edhBadge}
+              </Badge>
+            )}
+            {card.game_changer && (
+              <Badge
+                variant="destructive"
+                title="Official Commander Game Changer (Bracket 3 allows up to 3)"
+                className="px-1.5 py-0 text-[10px]"
+              >
+                Game Changer
+              </Badge>
+            )}
+            {card.is_new_release && (
+              <Badge
+                variant="outline"
+                className="border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-400"
+              >
+                New {card.released_at.slice(0, 4)}
+              </Badge>
+            )}
+            {card.is_sleeper && (
+              <Badge
+                variant="outline"
+                title={
+                  card.edhrec_rank
+                    ? `Underplayed in Commander (EDHREC rank #${card.edhrec_rank.toLocaleString()} — outside the top 3,500 staples)`
+                    : "Rarely played / unranked on EDHREC — outside the top 3,500 staples"
+                }
+                className="border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-400"
+              >
+                {card.edhrec_rank ? `#${card.edhrec_rank.toLocaleString()}` : "Underplayed"}
+              </Badge>
+            )}
+            {card.two_card_combo_with && card.two_card_combo_with.length > 0 && (
+              <Badge
+                variant="outline"
+                title={`Completes a known 2-card Commander Spellbook combo with: ${card.two_card_combo_with.join(", ")}`}
+                className="border-amber-500/50 bg-amber-500/15 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
+              >
+                2-card combo w/ {card.two_card_combo_with[0].split(",")[0].split(" // ")[0]}
+              </Badge>
+            )}
+          </div>
+        )}
 
-        <div className="flex flex-wrap gap-1">
-          {matchLabel && (
-            <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
-              {matchLabel}
-            </Badge>
-          )}
-          {card.sim != null && (
-            <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
-              {Math.round(card.sim * 100)}% match
-            </Badge>
-          )}
-          {edhBadge && (
-            <Badge
-              variant="outline"
-              title={edhrecTooltip(card)}
-              className="border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
-            >
-              {edhBadge}
-            </Badge>
-          )}
-          {card.game_changer && (
-            <Badge
-              variant="destructive"
-              title="Official Commander Game Changer (Bracket 3 allows up to 3)"
-              className="px-1.5 py-0 text-[10px]"
-            >
-              Game Changer
-            </Badge>
-          )}
-          {card.is_new_release && (
-            <Badge
-              variant="outline"
-              className="border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-400"
-            >
-              New {card.released_at.slice(0, 4)}
-            </Badge>
-          )}
-          {card.is_sleeper && (
-            <Badge
-              variant="outline"
-              title={
-                card.edhrec_rank
-                  ? `Underplayed in Commander (EDHREC rank #${card.edhrec_rank.toLocaleString()} — outside the top 3,500 staples)`
-                  : "Rarely played / unranked on EDHREC — outside the top 3,500 staples"
-              }
-              className="border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-400"
-            >
-              {card.edhrec_rank ? `Underplayed #${card.edhrec_rank.toLocaleString()}` : "Underplayed"}
-            </Badge>
-          )}
-          {card.two_card_combo_with && card.two_card_combo_with.length > 0 && (
-            <Badge
-              variant="outline"
-              title={`Completes a known 2-card Commander Spellbook combo with: ${card.two_card_combo_with.join(", ")}`}
-              className="border-amber-500/50 bg-amber-500/15 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
-            >
-              2-card combo w/ {card.two_card_combo_with[0].split(",")[0].split(" // ")[0]}
-            </Badge>
-          )}
-        </div>
-
-        {/* Clean 2-button action row: Similar + Save */}
-        <div className="mt-auto grid grid-cols-2 gap-1.5 pt-2">
+        <div className="grid grid-cols-2 gap-1.5">
           <Button
             type="button"
             variant="outline"
@@ -247,6 +245,7 @@ function ListCardRow({
   onToggleSave: (card: CardHit) => void;
   onAddTag: (slug: string) => void;
 }) {
+  const preview = useCardPreview();
   const thumb = smallImageUrl(card.image_url) || card.image_url || "";
   const metaBits = [card.type_line];
   if (card.stats) metaBits.push(card.stats);
@@ -262,7 +261,16 @@ function ListCardRow({
       <button
         type="button"
         aria-label={`Inspect ${card.name}`}
-        onClick={(e) => onOpen(index, e.currentTarget)}
+        onClick={(e) => {
+          preview?.hidePreview();
+          onOpen(index, e.currentTarget);
+        }}
+        onPointerEnter={(e) => {
+          if (e.pointerType !== "touch") {
+            preview?.showPreview(card.name, e.currentTarget.getBoundingClientRect(), card.image_url);
+          }
+        }}
+        onPointerLeave={() => preview?.hidePreview()}
         className="aspect-[488/680] w-14 overflow-hidden rounded bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         {thumb && (
@@ -280,7 +288,16 @@ function ListCardRow({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={(e) => onOpen(index, e.currentTarget)}
+            onClick={(e) => {
+              preview?.hidePreview();
+              onOpen(index, e.currentTarget);
+            }}
+            onPointerEnter={(e) => {
+              if (e.pointerType !== "touch") {
+                preview?.showPreview(card.name, e.currentTarget.getBoundingClientRect(), card.image_url);
+              }
+            }}
+            onPointerLeave={() => preview?.hidePreview()}
             className="card-name-btn text-left text-sm font-semibold text-foreground hover:underline"
           >
             {card.name}
@@ -367,15 +384,15 @@ function ListCardRow({
   );
 }
 
-export function CardGridSkeleton({ count = 10 }: { count?: number }) {
+export function CardGridSkeleton({ count = 12 }: { count?: number }) {
   return (
-    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+    <div className={UNIFIED_CARD_GRID_CLS}>
       {Array.from({ length: count }).map((_, i) => (
         <Card key={i} className="overflow-hidden border-border/60 p-0">
           <Skeleton className="aspect-[488/680] w-full rounded-none" />
-          <div className="space-y-2 p-3">
-            <Skeleton className="h-4 w-3/4" />
-            <Skeleton className="h-3 w-1/2" />
+          <div className="grid grid-cols-2 gap-1.5 p-2">
+            <Skeleton className="h-7 w-full" />
+            <Skeleton className="h-7 w-full" />
           </div>
         </Card>
       ))}
@@ -416,6 +433,11 @@ export const CardResultsView = memo(function CardResultsView({
 
   const handleToggleSave = (card: CardHit) => onDecide(card, "keep");
 
+  const isCardSaved = (name: string) => {
+    const rec = getRecord(name);
+    return Boolean(rec && (rec.decision === "keep" || rec.decision === "spare"));
+  };
+
   if (viewMode === "list") {
     return (
       <div className="flex flex-col gap-2">
@@ -424,7 +446,7 @@ export const CardResultsView = memo(function CardResultsView({
             key={`${card.idx}-${card.name}`}
             card={card}
             index={idx}
-            isSaved={Boolean(getRecord(card.name))}
+            isSaved={isCardSaved(card.name)}
             onOpen={onOpen}
             onSimilar={onSimilar}
             onToggleSave={handleToggleSave}
@@ -436,13 +458,13 @@ export const CardResultsView = memo(function CardResultsView({
   }
 
   return (
-    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3.5 md:grid-cols-4 lg:grid-cols-5">
+    <div className={UNIFIED_CARD_GRID_CLS}>
       {cards.map((card, idx) => (
         <GridCardTile
           key={`${card.idx}-${card.name}`}
           card={card}
           index={idx}
-          isSaved={Boolean(getRecord(card.name))}
+          isSaved={isCardSaved(card.name)}
           onOpen={onOpen}
           onSimilar={onSimilar}
           onToggleSave={handleToggleSave}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PackMeta, SiteManifest, TagItem } from "@/lib/types";
 
 const WORKER_TIMEOUT_MS = 12000;
@@ -111,7 +111,7 @@ export function useScrylensWorker(options: { onSynergyReady?: () => void } = {})
     });
   }, []);
 
-  /** Silently load our built-in Synergy-128 v2 model in the background (cached permanently in browser Cache API). */
+  /** Silently load our built-in Synergy model in the background (cached permanently in browser Cache API). */
   const loadSynergyBackground = useCallback(() => {
     if (!indexReadyRef.current || !workerRef.current) return;
     if (!manifestRef.current?.models?.synergy) return;
@@ -253,20 +253,36 @@ export function useScrylensWorker(options: { onSynergyReady?: () => void } = {})
       .catch(() => {});
   }, [readyCount, allTags.length, call]);
 
-  return {
-    status,
-    statusText,
-    statusDetail,
-    meta,
-    manifest,
-    engineError,
-    setEngineError,
-    allTags,
-    isReady: status === "ready",
-    readyCount,
-    synergyReady,
-    call,
-    ensureCombos,
-    loadSynergyBackground,
-  };
+  return useMemo(
+    () => ({
+      status,
+      statusText,
+      statusDetail,
+      meta,
+      manifest,
+      engineError,
+      setEngineError,
+      allTags,
+      isReady: status === "ready",
+      readyCount,
+      synergyReady,
+      call,
+      ensureCombos,
+      loadSynergyBackground,
+    }),
+    [
+      status,
+      statusText,
+      statusDetail,
+      meta,
+      manifest,
+      engineError,
+      allTags,
+      readyCount,
+      synergyReady,
+      call,
+      ensureCombos,
+      loadSynergyBackground,
+    ]
+  );
 }

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -37,7 +38,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { useCardPreview } from "@/components/CardHoverPreview";
+import { AskAiDialog, type EffectiveBracketInfo } from "@/components/AskAiDialog";
+import { UNIFIED_CARD_GRID_CLS } from "@/components/CardGrid";
+import { CardName, useCardPreview } from "@/components/CardHoverPreview";
 import { ManaSymbols } from "@/components/ManaText";
 import {
   copyToClipboard,
@@ -55,6 +58,8 @@ import type {
   DeckCardEntry,
   DeckCombosReport,
   GapQuerySpec,
+  SiteManifest,
+  TriageRecord,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -63,6 +68,8 @@ interface DeckGapsViewProps {
   onDeckTextChange: (next: string) => void;
   committedDeck: CommittedDeck | null;
   deckCombos: DeckCombosReport | null;
+  savedCards: TriageRecord[];
+  manifest?: SiteManifest | null;
   combosLoading: boolean;
   combosError: string;
   hasCombosManifest: boolean;
@@ -94,23 +101,24 @@ const COLOR_NAMES: Record<string, string> = {
   G: "Green",
 };
 
+// Official Commander Spellbook bracketTag categories (commanderspellbook.com/syntax-guide)
 const SPELLBOOK_TAG_LABELS: Record<string, string> = {
-  R: "Bracket 5 · cEDH",
-  S: "Bracket 4 · Spicy",
-  E: "Bracket 3 · Upgraded",
-  C: "Bracket 2 · Core",
-  P: "Precon",
-  O: "Casual",
-  B: "Special",
+  R: "Ruthless",
+  S: "Spicy",
+  P: "Powerful",
+  O: "Oddball",
+  C: "Core",
+  E: "Exhibition",
+  B: "Banned",
 };
 
 const BRACKET_POWER_RANK: Record<string, number> = {
   R: 6,
   S: 5,
-  E: 4,
-  C: 3,
-  P: 2,
-  O: 1,
+  P: 4,
+  O: 3,
+  C: 2,
+  E: 1,
   B: 0,
 };
 
@@ -214,6 +222,8 @@ export function DeckGapsView({
   onDeckTextChange,
   committedDeck,
   deckCombos,
+  savedCards,
+  manifest,
   combosLoading,
   combosError,
   hasCombosManifest,
@@ -233,6 +243,7 @@ export function DeckGapsView({
   const preview = useCardPreview();
 
   const [editorOpen, setEditorOpen] = useState(false);
+  const [askAiOpen, setAskAiOpen] = useState(false);
   const [subTab, setSubTab] = useState<DeckSubTab>("overview");
   const [expandedRole, setExpandedRole] = useState<string | null>(null);
   const [showExtraRoles, setShowExtraRoles] = useState(false);
@@ -285,7 +296,7 @@ export function DeckGapsView({
   };
 
   const handleShare = async () => {
-    const txt = deckText.trim() || committedDeck?.text || "";
+    const txt = committedDeck?.text || deckText.trim();
     if (!txt) {
       toast.error("Paste or load a decklist first to share.");
       return;
@@ -307,6 +318,73 @@ export function DeckGapsView({
 
   const rep = committedDeck?.report ?? null;
   const deckCards = committedDeck?.cards ?? null;
+
+  // Unified December 14, 2026 Commander Bracket computed in Rust WASM (reconciles async combo load cleanly without contradictory reasons!)
+  const effectiveBracket: EffectiveBracketInfo = useMemo(() => {
+    if (!rep) return { level: 2, label: "Bracket 2 — Battlecruiser", reasons: [], combosChecked: false };
+    const labels: Record<number, string> = {
+      1: "Bracket 1 — Exhibition",
+      2: "Bracket 2 — Battlecruiser",
+      3: "Bracket 3 — Clash",
+      4: "Bracket 4 — High-Power",
+      5: "Bracket 5 — Unlimited",
+    };
+    const wasmBr = rep.bracket;
+    let level = wasmBr?.level ?? (rep.composition.game_changers_count >= 7 ? 5 : rep.composition.game_changers_count >= 4 ? 4 : rep.composition.game_changers_count > 0 ? 3 : 2);
+    const baseReasons = wasmBr?.reasons ? [...wasmBr.reasons] : [];
+    const wasmCheckedCombos = Boolean(wasmBr?.combos_checked);
+
+    // If Rust ran before Spellbook combos finished downloading in the browser, reconcile using untruncated two_card_present_count
+    if (!wasmCheckedCombos) {
+      const cleaned = baseReasons.filter(
+        (r) => !r.includes("combo check unavailable") && !r.includes("Fits estimated minimum Bracket 2")
+      );
+      if (deckCombos) {
+        const nTwo = deckCombos.two_card_present_count;
+        if (nTwo > 0) {
+          level = Math.max(level, 4);
+          const examples = deckCombos.present
+            .filter((c) => c.n_cards === 2)
+            .slice(0, 2)
+            .map((c) => `${c.cards.join(" + ")} (${c.result})`)
+            .join("; ");
+          const extra = nTwo > 2 ? ` (+${nTwo - 2} more)` : "";
+          cleaned.push(
+            `${nTwo} two-card Spellbook combo${nTwo === 1 ? "" : "s"} detected${examples ? ` (${examples}${extra})` : ""} — intentional two-card combos are Bracket 4+.`
+          );
+        } else {
+          cleaned.push("0 two-card combos detected in Commander Spellbook.");
+        }
+        if (level === 2) {
+          cleaned.push(
+            "Fits estimated minimum Bracket 2 (Battlecruiser) based on detected cards; Bracket 1 (Exhibition) depends on theme and table intent."
+          );
+        }
+        return { level, label: labels[level] || `Bracket ${level}`, reasons: cleaned, combosChecked: true };
+      }
+
+      if (combosLoading) {
+        cleaned.push("Checking Commander Spellbook two-card combos…");
+      } else if (combosError) {
+        cleaned.push("Commander Spellbook combo check failed — two-card combos were not verified.");
+      } else {
+        cleaned.push("Commander Spellbook combo check unavailable — two-card combos were not verified.");
+      }
+      if (level === 2) {
+        cleaned.push(
+          "Fits estimated minimum Bracket 2 (Battlecruiser) pending combo verification; Bracket 1 (Exhibition) depends on theme and table intent."
+        );
+      }
+      return { level, label: labels[level] || `Bracket ${level}`, reasons: cleaned, combosChecked: false };
+    }
+
+    return {
+      level,
+      label: wasmBr?.label || labels[level] || `Bracket ${level}`,
+      reasons: baseReasons,
+      combosChecked: true,
+    };
+  }, [rep, deckCombos, combosLoading, combosError]);
 
   // Build grouped decklist for the "Decklist" sub-tab
   const groupedDeckSections = useMemo(() => {
@@ -486,10 +564,10 @@ export function DeckGapsView({
 
   const activeGuide = IMPORT_GUIDES.find((g) => g.id === importGuide) ?? IMPORT_GUIDES[0];
 
-  // EMPTY STATE: Clean, friendly deck import card
+  // EMPTY STATE: Full-width deck import card
   if (!rep) {
     return (
-      <div className="mx-auto max-w-3xl space-y-4">
+      <div className="w-full space-y-4">
         {hiddenFileInput}
         <Card
           onDragOver={(e) => {
@@ -614,9 +692,14 @@ export function DeckGapsView({
   }
 
   const totalManaSources = rep.composition.lands + rep.composition.mdfc_lands;
-  const gcOverCap = rep.composition.game_changers_count > 3;
   const hasLegalityIssues = rep.legality_issues.length > 0 || rep.missing_from_oracle.length > 0;
   const commanderShortNames = rep.commanders.map((c) => c.split(",")[0].split(" // ")[0]).join(" / ");
+  const bracketBadgeCls =
+    effectiveBracket.level >= 4
+      ? "border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-300"
+      : effectiveBracket.level === 3
+      ? "border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300"
+      : "border-sky-500/45 bg-sky-500/15 text-sky-800 dark:text-sky-300";
 
   return (
     <div className="space-y-4">
@@ -729,7 +812,16 @@ export function DeckGapsView({
                     <button
                       key={cmdr.name}
                       type="button"
-                      onClick={(e) => onInspectCardHits(deckCards.commanders, i, e.currentTarget)}
+                      onClick={(e) => {
+                        preview?.hidePreview();
+                        onInspectCardHits(deckCards.commanders, i, e.currentTarget);
+                      }}
+                      onPointerEnter={(e) => {
+                        if (e.pointerType !== "touch") {
+                          preview?.showPreview(cmdr.name, e.currentTarget.getBoundingClientRect(), cmdr.image_url);
+                        }
+                      }}
+                      onPointerLeave={() => preview?.hidePreview()}
                       title={`Inspect ${cmdr.name}`}
                       className="relative aspect-[488/680] w-16 overflow-hidden rounded-md border border-border/80 bg-muted shadow-md transition-transform hover:z-10 hover:scale-105 sm:w-[74px]"
                     >
@@ -747,8 +839,30 @@ export function DeckGapsView({
 
               <div className="min-w-0 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h1 className="text-xl font-bold tracking-tight text-foreground sm:text-2xl">
-                    {rep.commanders.join(" + ") || "Commander Deck"}
+                  <h1 className="flex flex-wrap items-center gap-1.5 text-xl font-bold tracking-tight text-foreground sm:text-2xl">
+                    {rep.commanders.length > 0
+                      ? rep.commanders.map((cmdrName, ci) => {
+                          const cmdrHit = deckCards?.commanders.find((c) => c.name === cmdrName);
+                          return (
+                            <span key={cmdrName} className="inline-flex items-center gap-1.5">
+                              {ci > 0 && <span className="text-muted-foreground">+</span>}
+                              <CardName
+                                name={cmdrName}
+                                imageUrl={cmdrHit?.image_url}
+                                onInspect={() => {
+                                  if (deckCards && cmdrHit) {
+                                    const idx = deckCards.commanders.indexOf(cmdrHit);
+                                    onInspectCardHits(deckCards.commanders, Math.max(0, idx), null);
+                                  } else {
+                                    onInspectRoleCards(rep.commanders, ci, null);
+                                  }
+                                }}
+                                className="font-bold"
+                              />
+                            </span>
+                          );
+                        })
+                      : "Commander Deck"}
                   </h1>
                   <ManaSymbols
                     text={rep.color_identity.split("").map((c) => `{${c}}`).join("")}
@@ -756,7 +870,7 @@ export function DeckGapsView({
                   />
                 </div>
 
-                {/* Clear status badges */}
+                {/* Concise status pills (full Bracket & Game Changer details live once in Overview Bracket card! Opus 3.4) */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   {hasLegalityIssues ? (
                     <Badge variant="destructive" className="gap-1 text-xs font-medium">
@@ -774,49 +888,23 @@ export function DeckGapsView({
                   )}
 
                   <Badge
-                    variant={gcOverCap ? "destructive" : "secondary"}
-                    title={
-                      rep.composition.game_changers.length > 0
-                        ? `Game Changers: ${rep.composition.game_changers.join(", ")}`
-                        : "No Game Changers in deck"
-                    }
-                    className="text-xs font-medium"
+                    variant="outline"
+                    title={effectiveBracket.reasons.join(" ")}
+                    className={cn("text-xs font-semibold", bracketBadgeCls)}
                   >
-                    Game Changers: {rep.composition.game_changers_count} / 3
+                    {effectiveBracket.label}
                   </Badge>
 
-                  {rep.composition.game_changers.length > 0 && (
-                    <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-                      (
-                      {rep.composition.game_changers.map((gc, idx) => (
-                        <span key={gc} className="inline-flex items-center">
-                          {idx > 0 && <span className="mr-1">,</span>}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              preview?.hidePreview();
-                              onInspectRoleCards(rep.composition.game_changers, idx, e.currentTarget);
-                            }}
-                            onPointerEnter={(e) => {
-                              if (e.pointerType !== "touch") {
-                                preview?.showPreview(gc, e.currentTarget.getBoundingClientRect());
-                              }
-                            }}
-                            onPointerLeave={() => preview?.hidePreview()}
-                            className="underline decoration-border underline-offset-2 hover:text-foreground"
-                          >
-                            {gc}
-                          </button>
-                        </span>
-                      ))}
-                      )
-                    </span>
+                  {!effectiveBracket.combosChecked && hasCombosManifest && (
+                    <Badge variant="secondary" className="text-[11px] font-normal text-muted-foreground">
+                      {combosLoading ? "Checking combos…" : "Combos unverified"}
+                    </Badge>
                   )}
                 </div>
               </div>
             </div>
 
-            {/* Right: 3 Clean Primary Actions */}
+            {/* Right: Clean Primary Actions */}
             <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
               <Button
                 type="button"
@@ -826,6 +914,16 @@ export function DeckGapsView({
               >
                 <Sparkles className="size-3.5" />
                 Find Upgrades
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => setAskAiOpen(true)}
+                className="gap-1.5"
+              >
+                <Bot className="size-3.5" />
+                Ask AI
               </Button>
               <Button type="button" variant="outline" size="sm" onClick={handleShare} className="gap-1.5">
                 <Share2 className="size-3.5" />
@@ -843,6 +941,18 @@ export function DeckGapsView({
               </Button>
             </div>
           </div>
+
+          {committedDeck && (
+            <AskAiDialog
+              open={askAiOpen}
+              onOpenChange={setAskAiOpen}
+              committedDeck={committedDeck}
+              deckCombos={deckCombos}
+              effectiveBracket={effectiveBracket}
+              savedCards={savedCards}
+              manifest={manifest}
+            />
+          )}
 
           {shareFallbackUrl && (
             <div className="flex items-center gap-2">
@@ -885,19 +995,25 @@ export function DeckGapsView({
             </div>
             <button
               type="button"
-              onClick={() => setSubTab("combos")}
-              className="rounded-lg border bg-secondary/35 px-3 py-2.5 text-left transition-colors hover:border-ring"
+              disabled={!hasCombosManifest}
+              onClick={() => hasCombosManifest && setSubTab("combos")}
+              className={cn(
+                "rounded-lg border bg-secondary/35 px-3 py-2.5 text-left transition-colors",
+                hasCombosManifest ? "hover:border-ring" : "cursor-default opacity-70"
+              )}
             >
               <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Combos</p>
               <p className="mt-0.5 text-lg font-bold text-foreground">
-                {combosLoading ? "…" : deckCombos ? deckCombos.present_count : "—"}
+                {!hasCombosManifest ? "N/A" : combosLoading ? "…" : deckCombos ? deckCombos.present_count : "—"}
               </p>
               <p className="text-xs text-muted-foreground">
-                {combosLoading
-                  ? "checking…"
-                  : deckCombos
-                  ? `${deckCombos.one_card_away_count} one card away`
-                  : "click to inspect"}
+                {!hasCombosManifest
+                  ? "combo pack unavailable"
+                  : combosLoading
+                    ? "checking…"
+                    : deckCombos
+                      ? `${deckCombos.one_card_away_count} one card away`
+                      : "click to inspect"}
               </p>
             </button>
           </div>
@@ -918,9 +1034,11 @@ export function DeckGapsView({
       )}
 
       {/* SUB-TAB NAVIGATION: Overview | Decklist (100) | Combos */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b pb-2.5">
+      <div role="tablist" aria-label="Deck views" className="flex flex-wrap items-center gap-1.5 border-b pb-2.5">
         <Button
           type="button"
+          role="tab"
+          aria-selected={subTab === "overview"}
           size="sm"
           variant={subTab === "overview" ? "default" : "ghost"}
           onClick={() => setSubTab("overview")}
@@ -930,6 +1048,8 @@ export function DeckGapsView({
         </Button>
         <Button
           type="button"
+          role="tab"
+          aria-selected={subTab === "cards"}
           size="sm"
           variant={subTab === "cards" ? "default" : "ghost"}
           onClick={() => setSubTab("cards")}
@@ -943,6 +1063,8 @@ export function DeckGapsView({
         {hasCombosManifest && (
           <Button
             type="button"
+            role="tab"
+            aria-selected={subTab === "combos"}
             size="sm"
             variant={subTab === "combos" ? "default" : "ghost"}
             onClick={() => setSubTab("combos")}
@@ -965,6 +1087,45 @@ export function DeckGapsView({
       {/* SUB-TAB 1: OVERVIEW */}
       {subTab === "overview" && (
         <div className="space-y-4">
+          {/* Estimated Commander Bracket + Clear Justification (single unified card with hoverable Game Changers) */}
+          <Card>
+            <CardContent className="space-y-2.5 p-4 sm:p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold text-foreground">Estimated Minimum Bracket:</span>
+                  <Badge variant="outline" className={cn("px-2.5 py-0.5 text-xs font-semibold", bracketBadgeCls)}>
+                    {effectiveBracket.label}
+                  </Badge>
+                </div>
+                <span className="text-[11px] text-muted-foreground">
+                  Dec 2026 Brackets · Game Changers, Permanent Fast Mana, MLD, extra turns{effectiveBracket.combosChecked ? " & Spellbook 2-card combos" : ""}
+                </span>
+              </div>
+              {rep.composition.game_changers.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="font-medium text-muted-foreground">
+                    Game Changers ({rep.composition.game_changers_count}):
+                  </span>
+                  {rep.composition.game_changers.map((gc, idx) => (
+                    <Badge key={gc} variant="secondary" className="h-5 px-2 text-[11px] font-normal">
+                      <CardName
+                        name={gc}
+                        onInspect={() => onInspectRoleCards(rep.composition.game_changers, idx, null)}
+                      />
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+                {effectiveBracket.reasons.map((reason, idx) => (
+                  <li key={idx} className="leading-relaxed">
+                    {reason}
+                  </li>
+                ))}
+              </ul>
+            </CardContent>
+          </Card>
+
           {/* Mana Curve + Color Breakdown */}
           <Card>
             <CardContent className="grid grid-cols-1 gap-6 p-5 md:grid-cols-[1.4fr_1fr]">
@@ -1255,7 +1416,7 @@ export function DeckGapsView({
                     New Releases
                   </span>
                   <span className="text-[11px] leading-snug text-muted-foreground">
-                    Recent 2025–2026 cards that fit your deck.
+                    Recent first-time printings that fit your deck.
                   </span>
                 </button>
               </div>
@@ -1345,7 +1506,7 @@ export function DeckGapsView({
               No cards in this deck matched &ldquo;{cardFilter}&rdquo;.
             </Card>
           ) : deckCardView === "list" ? (
-            <div className="columns-1 gap-4 space-y-4 md:columns-2">
+            <div className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3 2xl:columns-4">
               {groupedDeckSections.sections.map((sec) => (
                 <Card key={sec.title} className="break-inside-avoid">
                   <CardHeader className="flex flex-row items-center justify-between space-y-0 px-4 py-2.5">
@@ -1412,15 +1573,18 @@ export function DeckGapsView({
                       {sec.count}
                     </Badge>
                   </div>
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
+                  <div className={UNIFIED_CARD_GRID_CLS}>
                     {sec.entries.map((entry) => {
                       const flatIdx = groupedDeckSections.flatCards.findIndex((c) => c.name === entry.card.name);
                       return (
                         <button
                           key={entry.card.name}
                           type="button"
-                          onClick={(e) => onInspectCardHits(groupedDeckSections.flatCards, Math.max(0, flatIdx), e.currentTarget)}
-                          className="group relative flex flex-col overflow-hidden rounded-lg border border-border/70 bg-card text-left transition-transform hover:-translate-y-0.5 hover:border-ring"
+                          onClick={(e) => {
+                            preview?.hidePreview();
+                            onInspectCardHits(groupedDeckSections.flatCards, Math.max(0, flatIdx), e.currentTarget);
+                          }}
+                          className="group relative flex flex-col overflow-hidden rounded-lg border border-border/75 bg-card text-left transition-all duration-150 hover:-translate-y-0.5 hover:border-ring hover:shadow-lg"
                         >
                           <div className="relative aspect-[488/680] w-full bg-muted">
                             {entry.card.image_url ? (
@@ -1576,15 +1740,29 @@ export function DeckGapsView({
                   return b.popularity - a.popularity || bb - ba;
                 });
 
+                const totalSectionCount =
+                  comboTab === "present"
+                    ? deckCombos.present_count
+                    : comboTab === "conditional"
+                    ? deckCombos.conditional_count
+                    : deckCombos.one_card_away_count;
+
                 return (
                   <>
-                    <p className="rounded-md bg-muted/45 px-3 py-2 text-xs text-muted-foreground">
-                      {comboTab === "present"
-                        ? "All cards below are in your deck. Hover any card to preview it, or click Guide to read the exact turn-by-turn steps on Commander Spellbook."
-                        : comboTab === "one_card_away"
-                        ? "You already own the gray cards. Adding the highlighted amber card (+ Card) completes the combo."
-                        : "Requires an additional generic permanent on board (such as any sacrifice outlet or extra creature)."}
-                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/45 px-3 py-2 text-xs text-muted-foreground">
+                      <span>
+                        {comboTab === "present"
+                          ? "All cards below are in your deck. Hover any card to preview it, or click Guide to read the exact turn-by-turn steps on Commander Spellbook."
+                          : comboTab === "one_card_away"
+                          ? "You already own the gray cards. Adding the highlighted amber card (+ Card) completes the combo."
+                          : "Requires an additional generic permanent on board (such as any sacrifice outlet or extra creature)."}
+                      </span>
+                      {totalSectionCount > activeList.length && (
+                        <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
+                          Showing {activeList.length} of {totalSectionCount}
+                        </Badge>
+                      )}
+                    </div>
 
                     {activeList.length === 0 ? (
                       <p className="py-2 text-xs text-muted-foreground">

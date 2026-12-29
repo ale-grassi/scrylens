@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { ChevronLeft, ChevronRight, Copy, ExternalLink, RotateCw, Sparkles } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Copy, ExternalLink, RotateCw, Sparkles, X, ZoomIn } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,7 +13,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { SaveCardButton } from "@/components/CardGrid";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
-import { copyToClipboard, formatChannelSummary } from "@/lib/deckCodec";
+import { copyToClipboard, formatChannelSummary, largeImageUrl } from "@/lib/deckCodec";
 import { formatEdhrecBadge, slugifyCardName } from "@/lib/edhrec";
 import type { CardHit, TriageDecision, TriageRecord } from "@/lib/types";
 
@@ -42,32 +42,43 @@ export function CardDetailModal({
 }: CardDetailModalProps) {
   const card = cards[index];
   const [backFace, setBackFace] = useState(false);
+  const [largeFailed, setLargeFailed] = useState(false);
+  const [zoomOpen, setZoomOpen] = useState(false);
+  const detailsRef = useRef<HTMLDivElement | null>(null);
 
   const rec = card ? getRecord(card.name) : undefined;
+  const isSaved = Boolean(rec && rec.decision !== "reject");
   const [note, setNote] = useState(rec?.reason || "");
 
-  // Reset face only when switching to a different card
+  // Reset face, large fallback, and details scroll position when stepping across cards
   useEffect(() => {
     setBackFace(false);
+    setLargeFailed(false);
+    if (detailsRef.current) detailsRef.current.scrollTop = 0;
   }, [card?.name]);
+
+  // Close zoom lightbox if main dialog closes
+  useEffect(() => {
+    if (!open) setZoomOpen(false);
+  }, [open]);
 
   // Sync note whenever card or saved triage note changes
   useEffect(() => {
     setNote(rec?.reason || "");
   }, [card?.name, rec?.reason]);
 
-  // Preload neighboring card images
+  // Preload neighboring high-res card images
   useEffect(() => {
     if (!open || !cards.length) return;
     for (const neighbor of [cards[index - 1], cards[index + 1]]) {
       if (neighbor?.image_url) {
         const img = new Image();
-        img.src = neighbor.image_url;
+        img.src = largeImageUrl(neighbor.image_url) || neighbor.image_url;
       }
     }
   }, [open, cards, index]);
 
-  // Modal keyboard shortcuts: Left/Right, K/S/R (idempotent, ignore repeats & input focus)
+  // Modal keyboard shortcuts: Left/Right, S/K to save, Z to toggle zoom
   useEffect(() => {
     if (!open || !card) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -75,20 +86,23 @@ export function CardDetailModal({
       const tag = (document.activeElement?.tagName || "").toUpperCase();
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
-      if (e.key === "ArrowLeft" && index > 0) {
+      if (e.key === "ArrowLeft" && index > 0 && !zoomOpen) {
         e.preventDefault();
         onIndexChange(index - 1);
-      } else if (e.key === "ArrowRight" && index < cards.length - 1) {
+      } else if (e.key === "ArrowRight" && index < cards.length - 1 && !zoomOpen) {
         e.preventDefault();
         onIndexChange(index + 1);
-      } else if (e.key.toLowerCase() === "s" || e.key.toLowerCase() === "k") {
+      } else if ((e.key.toLowerCase() === "s" || e.key.toLowerCase() === "k") && !zoomOpen) {
         e.preventDefault();
         onDecide(card, "keep", { toggleOff: true });
+      } else if (e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        setZoomOpen((z) => !z);
       }
     };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, card, index, cards.length, onIndexChange, onDecide]);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [open, card, index, cards.length, zoomOpen, onIndexChange, onDecide]);
 
   if (!card) return null;
 
@@ -136,202 +150,305 @@ export function CardDetailModal({
     scoreBits.push(`${edhMeta}${decksBit}`);
   }
 
-  const imgSrc = backFace && card.back_image_url ? card.back_image_url : card.image_url || "";
+  const baseImg = backFace && card.back_image_url ? card.back_image_url : card.image_url || "";
+  const imgSrc = !largeFailed && baseImg ? largeImageUrl(baseImg) || baseImg : baseImg;
 
   const isInsideSonner = (target: EventTarget | null) =>
     target instanceof Element && Boolean(target.closest("[data-sonner-toaster]"));
 
   return (
-    <Dialog open={open} onOpenChange={(nextOpen) => !nextOpen && onClose()}>
-      <DialogContent
-        onPointerDownOutside={(e) => {
-          if (isInsideSonner(e.target)) e.preventDefault();
-        }}
-        onInteractOutside={(e) => {
-          if (isInsideSonner(e.target)) e.preventDefault();
-        }}
-        className="max-h-[92vh] max-w-3xl overflow-y-auto p-5 sm:max-w-3xl"
-      >
-        <div className="grid grid-cols-1 gap-5 sm:grid-cols-[260px_minmax(0,1fr)]">
-          {/* Left column: card image + flip + Prev/Next */}
-          <div className="mx-auto flex w-full max-w-[260px] flex-col gap-2">
-            {imgSrc && (
-              <img
-                src={imgSrc}
-                alt={card.name}
-                className="aspect-[488/680] w-full rounded-lg border border-border/70 object-cover shadow-md"
-              />
-            )}
-            {card.back_image_url && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setBackFace((b) => !b)}
-                className="w-full gap-1.5"
-              >
-                <RotateCw className="size-3.5" />
-                Flip Card Face
-              </Button>
-            )}
-            {cards.length > 1 && (
-              <div className="flex items-center justify-between gap-2 pt-1">
+    <>
+      <Dialog open={open} onOpenChange={(nextOpen) => !nextOpen && onClose()}>
+        <DialogContent
+          onEscapeKeyDown={(e) => {
+            if (zoomOpen) {
+              e.preventDefault();
+              setZoomOpen(false);
+            }
+          }}
+          onPointerDownOutside={(e) => {
+            if (isInsideSonner(e.target) || zoomOpen) e.preventDefault();
+          }}
+          onInteractOutside={(e) => {
+            if (isInsideSonner(e.target) || zoomOpen) e.preventDefault();
+          }}
+          // Fixed-height grid so Next/Prev buttons NEVER shift vertically or horizontally regardless of text length or viewport height!
+          className="grid h-[min(90dvh,780px)] w-[96vw] max-w-5xl grid-rows-[minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 sm:max-w-5xl"
+        >
+          {/* Main two-column body (bounded height so short screens never clip Zoom/Flip buttons!) */}
+          <div className="grid min-h-0 grid-cols-1 overflow-y-auto md:grid-cols-[minmax(300px,420px)_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:overflow-hidden">
+            {/* Left column: responsive crisp high-res card art + Zoom / Flip controls */}
+            <div className="flex min-h-0 flex-col items-center justify-center gap-2.5 border-b bg-muted/20 p-4 md:border-r md:border-b-0 md:p-5">
+              {imgSrc && (
+                <button
+                  type="button"
+                  onClick={() => setZoomOpen(true)}
+                  title="Click to zoom full-size card (Z)"
+                  className="group relative flex min-h-0 max-h-full w-full max-w-[340px] flex-1 items-center justify-center md:max-w-[385px]"
+                >
+                  <img
+                    src={imgSrc}
+                    alt={card.name}
+                    onError={() => {
+                      if (!largeFailed) setLargeFailed(true);
+                    }}
+                    className="max-h-full max-w-full rounded-xl border border-border/80 bg-muted object-contain shadow-lg transition-transform group-hover:scale-[1.01]"
+                  />
+                  <span className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md bg-black/75 px-2 py-1 text-[11px] font-medium text-white opacity-0 transition-opacity group-hover:opacity-100">
+                    <ZoomIn className="size-3.5" />
+                    Zoom
+                  </span>
+                </button>
+              )}
+              <div className="flex w-full max-w-[340px] shrink-0 items-center justify-center gap-2 md:max-w-[385px]">
+                {imgSrc && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setZoomOpen(true)}
+                    className="h-8 flex-1 gap-1.5 text-xs"
+                  >
+                    <ZoomIn className="size-3.5" />
+                    Zoom Full Size
+                  </Button>
+                )}
+                {card.back_image_url && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setLargeFailed(false);
+                      setBackFace((b) => !b);
+                    }}
+                    className="h-8 flex-1 gap-1.5 text-xs"
+                  >
+                    <RotateCw className="size-3.5" />
+                    Flip Face
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {/* Right column: independently scrollable details (resets scrollTop on card change) */}
+            <div ref={detailsRef} className="flex min-h-0 flex-col gap-3.5 p-5 md:overflow-y-auto">
+              <DialogHeader className="min-w-0 space-y-1 text-left">
+                <DialogTitle className="flex flex-wrap items-center gap-2 pr-8 text-xl leading-tight">
+                  <span>{card.name}</span>
+                  <ManaSymbols text={card.mana_cost} className="text-base" />
+                </DialogTitle>
+                <DialogDescription className="text-xs text-muted-foreground">
+                  {metaBits.join(" · ")}
+                </DialogDescription>
+              </DialogHeader>
+
+              {/* Simple Save + Note */}
+              <div className="flex flex-col gap-2 rounded-lg border bg-muted/35 p-2.5 sm:flex-row sm:items-center">
+                <SaveCardButton
+                  card={card}
+                  isSaved={isSaved}
+                  onToggleSave={(c) => onDecide(c, "keep", { toggleOff: true })}
+                  className="h-8 shrink-0 px-3"
+                />
+                <Input
+                  type="text"
+                  value={note}
+                  placeholder="Optional personal note about this card…"
+                  onChange={(e) => setNote(e.target.value)}
+                  onBlur={() => {
+                    if (note !== (rec?.reason || "")) {
+                      onDecide(card, rec?.decision && rec.decision !== "reject" ? rec.decision : "keep", {
+                        reason: note,
+                        toggleOff: false,
+                      });
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      onDecide(card, rec?.decision && rec.decision !== "reject" ? rec.decision : "keep", {
+                        reason: note,
+                        toggleOff: false,
+                      });
+                      toast.success("Saved note.");
+                    }
+                  }}
+                  className="h-8 flex-1 text-xs"
+                />
+              </div>
+
+              {/* Oracle Text */}
+              <div className="rounded-lg border bg-background/70 p-3.5">
+                <OracleText text={card.oracle} className="text-sm leading-relaxed" />
+              </div>
+
+              {/* Tags */}
+              {card.functional_tags.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {card.functional_tags.map((slug) => (
+                    <Badge
+                      key={slug}
+                      variant="secondary"
+                      asChild
+                      className="cursor-pointer font-mono text-[11px] hover:bg-accent"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onAddTag(slug);
+                        }}
+                      >
+                        + {slug}
+                      </button>
+                    </Badge>
+                  ))}
+                </div>
+              )}
+
+              {scoreBits.length > 0 && (
+                <p className="text-xs text-muted-foreground">{scoreBits.join(" · ")}</p>
+              )}
+
+              {/* Quick actions & external links */}
+              <div className="mt-auto space-y-2.5 pt-2">
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      onClose();
+                      onSimilar(card.name);
+                    }}
+                    className="gap-1.5"
+                  >
+                    <Sparkles className="size-3.5" />
+                    Find Similar
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={async () => {
+                      if (await copyToClipboard(card.name)) toast.success(`Copied "${card.name}"`);
+                    }}
+                    className="gap-1.5"
+                  >
+                    <Copy className="size-3.5" />
+                    Copy Name
+                  </Button>
+                </div>
+
+                <div className="space-y-1.5 border-t border-border/60 pt-2.5">
+                  <div className="text-[11px] font-medium text-muted-foreground">Open card on</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {externalLinks.map((link) => (
+                      <Button
+                        key={link.label}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        asChild
+                        className="h-7 gap-1 px-2 text-xs"
+                      >
+                        <a href={link.href} target="_blank" rel="noopener noreferrer">
+                          {link.label}
+                          <ExternalLink className="size-3 text-muted-foreground" />
+                        </a>
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Permanent 3-column fixed-height footer: Prev (left), tabular counter (center), Next (right) NEVER shift */}
+          {cards.length > 1 && (
+            <div className="grid h-14 shrink-0 grid-cols-[1fr_auto_1fr] items-center border-t bg-muted/40 px-4 sm:px-5">
+              <div className="flex justify-start">
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
                   disabled={index === 0}
                   onClick={() => onIndexChange(index - 1)}
-                  className="h-7 gap-1 px-2 text-xs"
+                  className="h-8 w-24 gap-1 text-xs"
                 >
-                  <ChevronLeft className="size-3.5" />
-                  Prev
+                  <ChevronLeft className="size-4" />
+                  Previous
                 </Button>
-                <span className="text-xs text-muted-foreground">
-                  {index + 1} / {cards.length}
-                </span>
+              </div>
+              <span className="whitespace-nowrap px-2 text-center text-xs font-medium text-muted-foreground tabular-nums">
+                {index + 1} / {cards.length}
+                <span className="hidden sm:inline"> · ← / →</span>
+              </span>
+              <div className="flex justify-end">
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
                   disabled={index >= cards.length - 1}
                   onClick={() => onIndexChange(index + 1)}
-                  className="h-7 gap-1 px-2 text-xs"
+                  className="h-8 w-24 gap-1 text-xs"
                 >
                   Next
-                  <ChevronRight className="size-3.5" />
+                  <ChevronRight className="size-4" />
                 </Button>
               </div>
-            )}
-          </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
 
-          {/* Right column: title, inline triage, oracle, tags, actions */}
-          <div className="flex min-w-0 flex-col gap-3">
-            <DialogHeader className="space-y-1 text-left">
-              <DialogTitle className="flex flex-wrap items-center gap-2 pr-6 text-xl leading-tight">
-                <span>{card.name}</span>
-                <ManaSymbols text={card.mana_cost} className="text-base" />
-              </DialogTitle>
-              <DialogDescription className="text-xs text-muted-foreground">
-                {metaBits.join(" · ")}
-              </DialogDescription>
+      {/* Portaled full-viewport high-resolution zoom dialog (never clipped by parent dialog; Escape closes ONLY zoom!) */}
+      {imgSrc && (
+        <Dialog open={open && zoomOpen} onOpenChange={setZoomOpen}>
+          <DialogContent
+            showCloseButton={false}
+            className="flex max-h-[96dvh] w-auto max-w-[96vw] flex-col items-center justify-center gap-3 border-0 bg-transparent p-2 shadow-none sm:max-w-[96vw]"
+          >
+            <DialogHeader className="sr-only">
+              <DialogTitle>{card.name} full-size zoom</DialogTitle>
+              <DialogDescription>High-resolution card artwork view</DialogDescription>
             </DialogHeader>
-
-            {/* Simple Save + Note */}
-            <div className="flex flex-col gap-2 rounded-lg border bg-muted/35 p-2.5 sm:flex-row sm:items-center">
-              <SaveCardButton
-                card={card}
-                isSaved={Boolean(rec)}
-                onToggleSave={(c) => onDecide(c, "keep", { toggleOff: true })}
-                className="h-8 shrink-0 px-3"
-              />
-              <Input
-                type="text"
-                value={note}
-                placeholder="Optional personal note about this card…"
-                onChange={(e) => setNote(e.target.value)}
-                onBlur={() => {
-                  if (note !== (rec?.reason || "")) {
-                    onDecide(card, rec?.decision || "keep", { reason: note, toggleOff: false });
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    onDecide(card, rec?.decision || "keep", { reason: note, toggleOff: false });
-                    toast.success("Saved note.");
-                  }
-                }}
-                className="h-8 flex-1 text-xs"
-              />
-            </div>
-
-            {/* Oracle Text */}
-            <div className="rounded-lg border bg-background/70 p-3">
-              <OracleText text={card.oracle} />
-            </div>
-
-            {/* Tags */}
-            {card.functional_tags.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {card.functional_tags.map((slug) => (
-                  <Badge
-                    key={slug}
-                    variant="secondary"
-                    asChild
-                    className="cursor-pointer font-mono text-[11px] hover:bg-accent"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onAddTag(slug);
-                      }}
-                    >
-                      + {slug}
-                    </button>
-                  </Badge>
-                ))}
-              </div>
-            )}
-
-            {scoreBits.length > 0 && (
-              <p className="text-xs text-muted-foreground">{scoreBits.join(" · ")}</p>
-            )}
-
-            {/* Footer actions & external links */}
-            <div className="mt-auto space-y-2.5 pt-2">
-              <div className="flex flex-wrap gap-2">
+            <img
+              src={imgSrc}
+              alt={card.name}
+              onClick={() => setZoomOpen(false)}
+              className="max-h-[85dvh] w-auto max-w-[92vw] cursor-zoom-out rounded-2xl border border-white/15 object-contain shadow-2xl"
+            />
+            <div className="flex items-center gap-2">
+              {card.back_image_url && (
                 <Button
                   type="button"
                   variant="secondary"
                   size="sm"
                   onClick={() => {
-                    onClose();
-                    onSimilar(card.name);
+                    setLargeFailed(false);
+                    setBackFace((b) => !b);
                   }}
                   className="gap-1.5"
                 >
-                  <Sparkles className="size-3.5" />
-                  Find Similar
+                  <RotateCw className="size-3.5" />
+                  Flip Face
                 </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={async () => {
-                    if (await copyToClipboard(card.name)) toast.success(`Copied "${card.name}"`);
-                  }}
-                  className="gap-1.5"
-                >
-                  <Copy className="size-3.5" />
-                  Copy Name
-                </Button>
-              </div>
-
-              <div className="space-y-1.5 border-t border-border/60 pt-2.5">
-                <div className="text-[11px] font-medium text-muted-foreground">Open card on</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {externalLinks.map((link) => (
-                    <Button
-                      key={link.label}
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      asChild
-                      className="h-7 gap-1 px-2 text-xs"
-                    >
-                      <a href={link.href} target="_blank" rel="noopener noreferrer">
-                        {link.label}
-                        <ExternalLink className="size-3 text-muted-foreground" />
-                      </a>
-                    </Button>
-                  ))}
-                </div>
-              </div>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setZoomOpen(false)}
+                className="gap-1.5 bg-background/95"
+              >
+                <X className="size-3.5" />
+                Close Zoom (Esc)
+              </Button>
             </div>
-          </div>
-        </div>
-      </DialogContent>
-    </Dialog>
+          </DialogContent>
+        </Dialog>
+      )}
+    </>
   );
 }
