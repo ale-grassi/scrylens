@@ -26,10 +26,12 @@ export interface Env {
 const DEFAULT_PAGES_BASE_URL = "https://ale-grassi.github.io/scrylens";
 
 // Strict allowlist of static Web UI + pack paths proxied from GitHub Pages (blocks path traversal / open proxy)
-const STATIC_WEB_PATH_RE =
-  /^\/(?:$|(?:index\.html|manifest\.json|worker\.js|favicon\.[a-z0-9]+|(?:pack|synergy|combos|svd|potion)-[a-f0-9]+\.bin\.gz|scrylens-[a-f0-9]+\.wasm|assets\/[A-Za-z0-9._-]+))$/;
+export const STATIC_WEB_PATH_RE =
+  /^\/(?:$|(?:index\.html|manifest\.json|worker\.js|sample-deck\.txt|favicon\.[a-z0-9]+|(?:pack|synergy|combos|svd|potion)-[a-f0-9]+\.bin\.gz|scrylens-[a-f0-9]+\.wasm|assets\/[A-Za-z0-9._-]+))$/;
 const IMMUTABLE_ASSET_RE =
   /^\/(?:assets\/|(?:pack|synergy|combos|svd|potion)-[a-f0-9]+\.bin\.gz$|scrylens-[a-f0-9]+\.wasm$)/;
+const PROXY_TIMEOUT_MS = 15_000;
+const CACHEABLE_API_PATHS = new Set(["/api/card", "/api/search", "/api/similar", "/api/tags"]);
 
 let cachedEngine: ScrylensWasmEngine | null = null;
 let cachedKey = "";
@@ -50,28 +52,63 @@ async function proxyStaticWebAsset(request: Request, pathname: string, pagesBase
   const upstreamUrl = `${cleanBase}${pathname}`;
   const isImmutable = IMMUTABLE_ASSET_RE.test(pathname);
   const edgeTtl = isImmutable ? 86400 * 30 : 300;
-  const upstream = await fetch(upstreamUrl, {
-    method: request.method === "HEAD" ? "HEAD" : "GET",
-    headers: { "User-Agent": "scrylens-worker/0.3 (+https://scrylens.agras.si)" },
-    cf: {
-      cacheEverything: true,
-      cacheTtlByStatus: { "200-299": edgeTtl, "404": 60 },
-    },
-  } as RequestInit);
+  const reqHeaders: Record<string, string> = {
+    "User-Agent": "scrylens-worker/0.3 (+https://scrylens.agras.si)",
+  };
+  const inm = request.headers.get("If-None-Match");
+  if (inm) reqHeaders["If-None-Match"] = inm;
+  const ims = request.headers.get("If-Modified-Since");
+  if (ims) reqHeaders["If-Modified-Since"] = ims;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), PROXY_TIMEOUT_MS);
+  let upstream: Response;
+  try {
+    upstream = await fetch(upstreamUrl, {
+      method: request.method === "HEAD" ? "HEAD" : "GET",
+      headers: reqHeaders,
+      signal: ctrl.signal,
+      cf: {
+        cacheEverything: true,
+        cacheTtlByStatus: { "200-299": edgeTtl, "404": 60 },
+      },
+    } as RequestInit);
+  } catch {
+    return new Response("Upstream static asset temporarily unavailable", {
+      status: 502,
+      headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 
   const headers = new Headers();
   for (const h of ["content-type", "etag", "last-modified", "content-length", "content-encoding"]) {
     const val = upstream.headers.get(h);
     if (val) headers.set(h, val);
   }
-  headers.set(
-    "Cache-Control",
-    isImmutable ? "public, max-age=31536000, immutable" : "public, max-age=300"
-  );
+  headers.set("X-Content-Type-Options", "nosniff");
+  if (upstream.ok || upstream.status === 304) {
+    headers.set(
+      "Cache-Control",
+      isImmutable ? "public, max-age=31536000, immutable" : "public, max-age=300"
+    );
+  } else {
+    // NEVER cache 404/5xx responses as immutable (Opus P1 #1)
+    headers.set("Cache-Control", "no-store");
+  }
   if (pathname === "/" || pathname === "/index.html") {
     headers.set("Vary", "Accept");
+    if (upstream.ok) {
+      headers.set("X-Frame-Options", "DENY");
+      headers.set(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' https://cards.scryfall.io data:; connect-src 'self' https://json.edhrec.com https://scrylens.agras.si; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
+      );
+    }
   }
-  return new Response(request.method === "HEAD" ? null : upstream.body, {
+  const dropBody = request.method === "HEAD" || upstream.status === 304 || upstream.status === 204;
+  return new Response(dropBody ? null : upstream.body, {
     status: upstream.status,
     statusText: upstream.statusText,
     headers,
@@ -118,8 +155,24 @@ export default {
       return handleMcpRequest(request, engine, { allowedOrigins: env.ALLOWED_ORIGINS, waitUntil });
     }
 
+    const isCacheableGetApi = request.method === "GET" && CACHEABLE_API_PATHS.has(url.pathname);
+    const edgeCache =
+      isCacheableGetApi && typeof caches !== "undefined"
+        ? (caches as unknown as { default?: Cache }).default
+        : undefined;
+    const cacheKey = edgeCache ? new Request(url.toString(), { method: "GET" }) : undefined;
+    if (edgeCache && cacheKey) {
+      const hit = await edgeCache.match(cacheKey);
+      if (hit) return hit;
+    }
+
     const apiResp = await handleHttpApiRequest(request, url, engine, waitUntil);
     if (apiResp !== null) {
+      if (edgeCache && cacheKey && apiResp.ok) {
+        const toCache = apiResp.clone();
+        const putP = edgeCache.put(cacheKey, toCache).catch(() => {});
+        if (waitUntil) waitUntil(putP);
+      }
       return apiResp;
     }
 

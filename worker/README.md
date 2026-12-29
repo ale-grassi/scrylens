@@ -2,7 +2,7 @@
 
 Serves the **ScryLens Rust/WASM Web UI** (`/`), stateless **Streamable HTTP MCP (`2025-03-26`)** (`/mcp`), and **zero-auth public HTTP REST API** (`/llms.txt`, `/openapi.json`, `/api/*`) on a single clean domain powered by the compiled `scrylens_wasm.wasm` Rust engine.
 
-- **Measured WASM linear memory:** **30.75 MiB** constant across every endpoint (`card`, `search`, `similar`, `gaps`, `combos`, `discover`, `deck`, and all 8 MCP tools) — uses a zero-build Pack-direct lexical + Tag-IDF + `Synergy-192 v3` (`B2_attn4`) fast path so even **Cloudflare Workers Free ($0/mo)** runs every route cleanly without building the multi-second browser TF-IDF index.
+- **Measured WASM linear memory:** **30.75 MiB** constant across every endpoint (`card`, `search`, `similar`, `gaps`, `combos`, `discover`, `deck`, and all 8 MCP tools) — uses a zero-build Pack-direct lexical + hierarchical Tag-IDF + `Synergy-192 v3` (`B2_attn4`) fast path plus edge `caches.default` caching for `GET /api/*`. Note: cold loads and uncached text search exceed Cloudflare Workers Free's documented 10 ms CPU ceiling (tolerated in light bursts today, so **Workers Paid $5/mo** is recommended for heavy traffic).
 - **Daily fresh data:** Edge-caches the daily static Web UI & packs (`manifest.json`, `pack-*.bin.gz`, `synergy-*.bin.gz`, `combos-*.bin.gz`) directly from GitHub Pages with automatic stale fallback and per-artifact retry.
 
 ## Endpoints
@@ -35,7 +35,7 @@ npm run deploy
 ### Option 2: Automatic GitHub Actions deploy
 1. In GitHub repo **Settings → Secrets and variables → Actions**:
    - **Secrets:** `CLOUDFLARE_API_TOKEN` (Workers Scripts Edit permission) and `CLOUDFLARE_ACCOUNT_ID`.
-   - **Variables:** `DEPLOY_WORKER` = `true`, and `SCRYLENS_MCP_URL` = `https://scrylens-mcp.<your-subdomain>.workers.dev`.
+   - **Variables:** `DEPLOY_WORKER` = `true`, and `SCRYLENS_MCP_URL` = `https://scrylens.agras.si`.
 2. Every push to `worker/` or `wasm/` tests & deploys your Worker automatically, and GitHub Pages builds pre-wire your live Worker URL into the **Ask AI** modal out of the box!
 
 ## Local Integration & Memory Budget Test (No Cloudflare Account Needed)

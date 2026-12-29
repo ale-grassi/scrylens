@@ -168,4 +168,80 @@ const openapi = await (await callApi("GET", "/openapi.json")).json();
 assert.ok(openapi.paths["/api/gaps"].post.requestBody, "Missing /api/gaps requestBody schema");
 assert.ok(openapi.paths["/api/discover"].post.requestBody, "Missing /api/discover requestBody schema");
 
-console.log("ALL WORKER MCP + HTTP + MEMORY + BRACKET + STRICT-FILTER TESTS PASSED!");
+// 10. Opus 5.6 audit regressions:
+// 10a. Every static file in web/public MUST match STATIC_WEB_PATH_RE (P1 #2)
+const indexSrc = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), "src/index.ts"), "utf8");
+const reMatch = indexSrc.match(/STATIC_WEB_PATH_RE\s*=\s*\n?\s*(\/[^\n;]+\/);/);
+assert.ok(reMatch, "Could not locate STATIC_WEB_PATH_RE in worker/src/index.ts");
+const staticPathRe = new RegExp(reMatch[1].slice(1, -1));
+for (const pubFile of fs.readdirSync(path.resolve("../web/public"))) {
+  assert.ok(staticPathRe.test(`/${pubFile}`), `web/public/${pubFile} is NOT matched by STATIC_WEB_PATH_RE!`);
+}
+
+// 10b. Repeated `.?` / `{0,12}` variable quantifier ReDoS MUST be rejected with 400 (P1 #3)
+const redosResp = await callApi("POST", "/api/discover", {
+  oracle_regex: "a?".repeat(20) + "a".repeat(20),
+});
+assert.equal(redosResp.status, 400, "Repeated `.?` ReDoS pattern must be rejected with 400");
+const braceRedosResp = await callApi("POST", "/api/discover", {
+  oracle_regex: "a{0,8}b{0,8}c{0,8}d{0,8}",
+});
+assert.equal(braceRedosResp.status, 400, "Repeated {0,8} ReDoS pattern must be rejected with 400");
+
+// 10c. `+1/+1` and `-1/-1` tokens MUST work in zero-build light search (P1 #5)
+const p1Search = await (await callApi("GET", "/api/search?q=%2B1%2F%2B1&top=5")).json();
+assert.ok(p1Search.top.length >= 3, `Expected +1/+1 hits in light mode, got ${p1Search.top.length}`);
+assert.ok(
+  p1Search.top.some((c) => (c.oracle || "").includes("+1/+1")),
+  `Top hits for +1/+1 did not contain +1/+1: ${p1Search.top.map((c) => c.name)}`
+);
+
+// 10d. Parent-hierarchy queries (`mana rock`, `removal`) MUST return actual mana rocks / removal (P1 #4)
+const rockSearch = await (await callApi("GET", "/api/search?q=mana+rock&top=10")).json();
+assert.ok(
+  rockSearch.top.slice(0, 5).some((c) => (c.functional_tags || []).includes("mana-rock") || (c.type_line || "").includes("Artifact")),
+  `Expected mana rocks for 'mana rock', got: ${rockSearch.top.slice(0, 5).map((c) => c.name)}`
+);
+assert.notEqual(rockSearch.top[0]?.name, "Boiling Rock Rioter", "Must not rank Boiling Rock Rioter #1 for mana rock");
+
+// 10e. `similar` in light mode MUST stay mechanical (no Synergy staple leak like Sol Ring on Swords to Plowshares! P2 #9)
+const simSwords = await (await callApi("GET", "/api/similar?cards=Swords+to+Plowshares&top=8")).json();
+const simSwordsNames = simSwords.top.map((c) => c.name);
+assert.ok(!simSwordsNames.includes("Sol Ring"), `similar(Swords to Plowshares) leaked Sol Ring: ${simSwordsNames}`);
+assert.ok(!simSwordsNames.includes("Arcane Signet"), `similar(Swords to Plowshares) leaked Arcane Signet: ${simSwordsNames}`);
+
+// 10f. Card tags in light mode MUST sort by Tag-IDF (Cyclonic Rift keeps sweeper-one-sided, P3)
+const cycCard = await (await callApi("GET", "/api/card?name=Cyclonic+Rift")).json();
+assert.ok(
+  (cycCard.functional_tags || []).includes("sweeper-one-sided"),
+  `Cyclonic Rift missing high-IDF tag sweeper-one-sided: ${JSON.stringify(cycCard.functional_tags)}`
+);
+
+// 10g. Failed pack fetch after TTL expiry MUST keep healthy warm engine alive (P2 #6)
+let failPackFetch = false;
+const refreshEngine = new ScrylensWasmEngine(
+  wasmModule,
+  {
+    async fetchJson(rel) {
+      const m = JSON.parse(fs.readFileSync(path.join(distDir, rel), "utf8"));
+      return failPackFetch && rel === "manifest.json" ? { ...m, pack_file: "pack-missing-gone.bin.gz" } : m;
+    },
+    async fetchBytes(rel) {
+      if (failPackFetch && rel === "pack-missing-gone.bin.gz") {
+        throw new Error("Simulated 404 on vanished pack");
+      }
+      return new Uint8Array(fs.readFileSync(path.join(distDir, rel)));
+    },
+  },
+  1
+);
+await refreshEngine.ensureReady();
+assert.equal(refreshEngine.getStatus().ready, true);
+failPackFetch = true;
+await new Promise((r) => setTimeout(r, 10));
+await refreshEngine.ensureReady();
+assert.equal(refreshEngine.getStatus().ready, true, "Healthy warm engine must survive failed pack refresh!");
+const keptCard = await refreshEngine.cardDetail("Sol Ring");
+assert.equal(keptCard.name, "Sol Ring");
+
+console.log("ALL WORKER MCP + HTTP + MEMORY + BRACKET + STRICT-FILTER + OPUS-AUDIT TESTS PASSED!");

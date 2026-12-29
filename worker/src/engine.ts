@@ -81,6 +81,7 @@ const decoder = new TextDecoder();
 const USER_AGENT = "scrylens-mcp-worker/0.3 (+https://github.com/ale-grassi/scrylens)";
 const MAX_REGEX_LEN = 120;
 const MAX_UNBOUNDED_QUANTIFIERS = 2;
+const MAX_TOTAL_VARIABLE_QUANTIFIERS = 3;
 const FETCH_TIMEOUT_MS = 15_000;
 const MAX_ASSET_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
 const PARTIAL_RETRY_BACKOFF_MS = 60_000;
@@ -170,6 +171,16 @@ export function validateSafeRegex(pattern: string): void {
   const stack: Array<[boolean, boolean]> = [];
   let inClass = false;
   let unboundedCount = 0;
+  let variableQuantCount = 0;
+  const bumpVarQuant = () => {
+    variableQuantCount++;
+    if (variableQuantCount > MAX_TOTAL_VARIABLE_QUANTIFIERS) {
+      throw new EngineError(
+        `Unsafe oracle_regex (at most ${MAX_TOTAL_VARIABLE_QUANTIFIERS} variable quantifiers allowed); use simpler fragments or tags.`,
+        400
+      );
+    }
+  };
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
     if (ch === "\\" && i + 1 < pattern.length) {
@@ -212,9 +223,15 @@ export function validateSafeRegex(pattern: string): void {
           400
         );
       }
+      bumpVarQuant();
       if (stack.length > 0) stack[stack.length - 1][0] = true;
     } else if (ch === "?" || ch === "{") {
-      if (ch === "{") {
+      if (ch === "?") {
+        const prev = i > 0 ? pattern[i - 1] : "";
+        if (prev !== "*" && prev !== "+" && prev !== "}" && prev !== "?") {
+          bumpVarQuant();
+        }
+      } else {
         const close = pattern.indexOf("}", i + 1);
         if (close > i) {
           const inner = pattern.slice(i + 1, close);
@@ -230,6 +247,9 @@ export function validateSafeRegex(pattern: string): void {
           const parts = inner.split(",").map((x) => Number(x.trim()));
           if (parts.some((n) => Number.isFinite(n) && n > 12)) {
             throw new EngineError("Unsafe oracle_regex (brace quantifier limit is 12); use simpler fragments or tags.", 400);
+          }
+          if (inner.includes(",") && (parts.length < 2 || parts[0] !== parts[1])) {
+            bumpVarQuant();
           }
         }
       }
@@ -359,7 +379,20 @@ export class ScrylensWasmEngine {
     // If pack itself is unchanged and only an optional asset failed previously, retry just the missing asset(s)!
     const packChanged = !this.wasm || this.manifest?.pack_file !== manifest.pack_file;
     if (packChanged) {
-      // Drop prior WASM instance BEFORE instantiating a new one so two instances never overlap in 128 MB RAM (Opus 1.5)
+      // Fetch & decompress the new pack BEFORE dropping a healthy warm WASM instance (Opus P2 #6)
+      let packRaw: Uint8Array;
+      try {
+        const packGz = await this.fetcher.fetchBytes(manifest.pack_file);
+        packRaw = await gunzipBytes(packGz);
+      } catch (err) {
+        if (this.wasm && this.manifest) {
+          this.lastCheckedAt = now - this.ttlMs + STALE_REFRESH_BACKOFF_MS;
+          return;
+        }
+        throw err instanceof EngineError ? err : new EngineError(String((err as Error)?.message || err), 503);
+      }
+
+      // Now drop prior WASM instance BEFORE instantiating a new one so two instances never overlap in 128 MB RAM (Opus 1.5)
       this.wasm = null;
       this.oracles = null;
       this.synergyLoaded = false;
@@ -368,9 +401,6 @@ export class ScrylensWasmEngine {
 
       const inst = await WebAssembly.instantiate(this.wasmModule, {});
       const exports = inst.exports as unknown as WasmExports;
-
-      const packGz = await this.fetcher.fetchBytes(manifest.pack_file);
-      const packRaw = await gunzipBytes(packGz);
       this.wasm = exports;
 
       const pPtr = this.writeBytes(packRaw);
@@ -386,7 +416,6 @@ export class ScrylensWasmEngine {
         throw new EngineError(String(packMeta.error || "Failed to load SLPK pack"), 503);
       }
       this.nCards = Number(packMeta.n_cards || manifest.n_cards || 0);
-      // NOTE: SearchIndex is built lazily on first discover/similar call (H1), keeping card/deck/gaps/combos at ~25.5 MiB!
     }
 
     // Load Synergy model if advertised and not yet loaded

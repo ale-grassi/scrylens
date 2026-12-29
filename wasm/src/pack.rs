@@ -106,6 +106,9 @@ pub struct Pack {
     pub tag_children: Vec<Vec<u32>>,
     pub tag_postings: Vec<Vec<u32>>,
     pub card_direct_tags: Vec<Vec<u32>>,
+    pub tag_ancestors: Vec<Vec<u32>>,
+    pub tag_idf_light: Vec<f32>,
+    pub card_tag_norm: Vec<f32>,
     pub slug_to_tid: HashMap<String, u32>,
     pub alias_to_tid: HashMap<String, u32>,
 
@@ -398,6 +401,75 @@ impl Pack {
             }
         }
 
+        // Precompute lightweight hierarchical Tag-IDF and exact L2 norms per card (~3 ms, ~130 KB)
+        // so zero-build light mode matches full SearchIndex tag hierarchy & cosine scale 1:1.
+        let n_tags_u = tag_slugs.len();
+        let mut tag_ancestors: Vec<Vec<u32>> = Vec::with_capacity(n_tags_u);
+        for tid in 0..n_tags_u {
+            let mut seen = HashSet::new();
+            let mut stack = tag_parents[tid].clone();
+            while let Some(cur) = stack.pop() {
+                if (cur as usize) == tid || !seen.insert(cur) {
+                    continue;
+                }
+                if let Some(ps) = tag_parents.get(cur as usize) {
+                    for &p in ps {
+                        if !seen.contains(&p) {
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+            let mut anc: Vec<u32> = seen.into_iter().collect();
+            anc.sort_unstable();
+            tag_ancestors.push(anc);
+        }
+
+        let mut tag_exp_df = vec![0u32; n_tags_u];
+        let mut card_seen_tags: HashMap<u32, u8> = HashMap::with_capacity(64);
+        for i in 0..n_cards {
+            card_seen_tags.clear();
+            for &tid in &card_direct_tags[i] {
+                card_seen_tags.insert(tid, 2);
+                if let Some(ancs) = tag_ancestors.get(tid as usize) {
+                    for &anc in ancs {
+                        card_seen_tags.entry(anc).or_insert(1);
+                    }
+                }
+            }
+            for &t in card_seen_tags.keys() {
+                if let Some(slot) = tag_exp_df.get_mut(t as usize) {
+                    *slot += 1;
+                }
+            }
+        }
+        let n_f = n_cards as f32;
+        let tag_idf_light: Vec<f32> = tag_exp_df
+            .iter()
+            .map(|&df| ((n_f + 1.0) / (df as f32 + 1.0)).ln() + 1.0)
+            .collect();
+        let mut card_tag_norm = vec![1.0f32; n_cards];
+        for i in 0..n_cards {
+            card_seen_tags.clear();
+            for &tid in &card_direct_tags[i] {
+                card_seen_tags.insert(tid, 2);
+                if let Some(ancs) = tag_ancestors.get(tid as usize) {
+                    for &anc in ancs {
+                        card_seen_tags.entry(anc).or_insert(1);
+                    }
+                }
+            }
+            let mut norm2 = 0.0f32;
+            for (&t, &lvl) in &card_seen_tags {
+                let w = if lvl >= 2 { 1.0f32 } else { 0.5f32 };
+                let v = w * tag_idf_light.get(t as usize).copied().unwrap_or(1.0);
+                norm2 += v * v;
+            }
+            if norm2 > 1e-12 {
+                card_tag_norm[i] = norm2.sqrt();
+            }
+        }
+
         Ok(Self {
             meta,
             n_cards,
@@ -426,6 +498,9 @@ impl Pack {
             tag_children,
             tag_postings,
             card_direct_tags,
+            tag_ancestors,
+            tag_idf_light,
+            card_tag_norm,
             slug_to_tid,
             alias_to_tid,
             name_to_idx,

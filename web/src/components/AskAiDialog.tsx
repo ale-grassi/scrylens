@@ -82,19 +82,30 @@ function normalizeWorkerBase(raw: string): string {
   }
 }
 
-function loadSavedWorkerBase(): string {
-  // User-saved localStorage value takes priority over build-time env default (Opus 2)
-  try {
-    const stored = localStorage.getItem(WORKER_URL_STORAGE_KEY);
-    if (stored !== null) return stored;
-  } catch {
-    // ignore storage errors
-  }
+function defaultWorkerBase(): string {
   if (ENV_MCP_URL) return normalizeWorkerBase(ENV_MCP_URL);
   if (typeof window !== "undefined" && window.location.hostname === "scrylens.agras.si") {
     return window.location.origin;
   }
   return "";
+}
+
+function loadSavedWorkerBase(): string {
+  const fallback = defaultWorkerBase();
+  try {
+    const stored = localStorage.getItem(WORKER_URL_STORAGE_KEY);
+    if (stored !== null) {
+      // Auto-migrate stale legacy *.workers.dev URLs to the current live gateway (Opus P2 #10)
+      if (/\.workers\.dev(?:\/|$)/i.test(stored) && fallback) {
+        localStorage.setItem(WORKER_URL_STORAGE_KEY, fallback);
+        return fallback;
+      }
+      return stored;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
 }
 
 export interface EffectiveBracketInfo {
@@ -194,15 +205,21 @@ export function AskAiDialog({
     };
   }, [open, cleanBase]);
 
-  const handleWorkerInputChange = (val: string) => {
-    setWorkerInput(val);
+  const persistWorkerInput = (val: string) => {
     try {
       const cleaned = normalizeWorkerBase(val);
-      if (val.trim() === "") localStorage.setItem(WORKER_URL_STORAGE_KEY, "");
-      else if (cleaned) localStorage.setItem(WORKER_URL_STORAGE_KEY, cleaned);
+      if (val.trim() === "") {
+        localStorage.setItem(WORKER_URL_STORAGE_KEY, "");
+      } else if (cleaned && new URL(cleaned).hostname.includes(".")) {
+        localStorage.setItem(WORKER_URL_STORAGE_KEY, cleaned);
+      }
     } catch {
       // ignore storage errors
     }
+  };
+
+  const handleWorkerInputChange = (val: string) => {
+    setWorkerInput(val);
   };
 
   const oneLineConnectPrompt = useMemo(() => {
@@ -229,8 +246,9 @@ export function AskAiDialog({
       lines.push(`Notes: ${customGoal.trim()}`);
     }
 
-    // Live Gateway mode: super-compact 1-click prompt referencing live API + MCP directly
-    if (cleanBase && deckApiUrl) {
+    // Live Gateway mode: super-compact 1-click prompt referencing live API + MCP directly.
+    // If the gateway health check failed (unreachable), fall back cleanly to standalone mode (Opus P2 #10).
+    if (cleanBase && deckApiUrl && workerHealth !== "unreachable") {
       lines.push("");
       lines.push(`Live deck JSON (decklist + bracket + gaps + combos): ${deckApiUrl}`);
       lines.push(`ScryLens MCP: ${mcpUrl} | HTTP guide: ${llmsUrl}`);
@@ -293,6 +311,7 @@ export function AskAiDialog({
     mcpUrl,
     modelLabel,
     preset,
+    workerHealth,
   ]);
 
   const finalPrompt = editedPrompt ?? generatedPrompt;
@@ -540,6 +559,10 @@ export function AskAiDialog({
                         id="scrylens-worker-url"
                         value={workerInput}
                         onChange={(e) => handleWorkerInputChange(e.target.value)}
+                        onBlur={(e) => persistWorkerInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") persistWorkerInput(workerInput);
+                        }}
                         placeholder="https://scrylens.agras.si"
                         className="h-8 min-w-0 font-mono text-xs"
                       />
