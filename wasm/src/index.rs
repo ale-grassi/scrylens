@@ -352,16 +352,20 @@ impl SearchIndex {
     }
 
     pub fn quality_tiebreak_order(&self, pack: &Pack, cands: &[usize]) -> Vec<usize> {
-        let mut uniq: Vec<usize> = cands.to_vec();
-        uniq.sort_unstable();
-        uniq.dedup();
-        uniq.sort_by(|&a, &b| {
-            let ka = eff_rank_key(pack, a);
-            let kb = eff_rank_key(pack, b);
-            ka.0.total_cmp(&kb.0).then_with(|| ka.1.cmp(&kb.1)).then_with(|| a.cmp(&b))
-        });
-        uniq
+        quality_tiebreak_order_pack(pack, cands)
     }
+}
+
+pub fn quality_tiebreak_order_pack(pack: &Pack, cands: &[usize]) -> Vec<usize> {
+    let mut uniq: Vec<usize> = cands.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    uniq.sort_by(|&a, &b| {
+        let ka = eff_rank_key(pack, a);
+        let kb = eff_rank_key(pack, b);
+        ka.0.total_cmp(&kb.0).then_with(|| ka.1.cmp(&kb.1)).then_with(|| a.cmp(&b))
+    });
+    uniq
 }
 
 fn build_tag_index(pack: &Pack) -> (Vec<f32>, InvertedPostings, Vec<u32>, Vec<u32>, Vec<u16>) {

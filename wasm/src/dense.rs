@@ -948,6 +948,10 @@ impl DenseModels {
             .map(|m| m.score_deck_synergy(cmdr_idxs, nonland_idxs, deck_ci_bits, mask, beta_k))
     }
 
+    pub fn score_synergy_seeds(&self, seeds: &[usize]) -> Option<Vec<f32>> {
+        self.synergy.as_ref().map(|m| m.score_seeds(seeds))
+    }
+
     pub fn score_svd_seeds(&self, seeds: &[usize]) -> Option<Vec<f32>> {
         self.svd.as_ref().map(|m| m.score_seeds(seeds))
     }

@@ -39,17 +39,6 @@ impl EngineState {
         }
     }
 
-    fn ensure_index(&mut self) -> Result<(), &'static str> {
-        if self.index.is_some() {
-            return Ok(());
-        }
-        let Some(ref p) = self.pack else {
-            return Err("Pack not loaded");
-        };
-        self.index = Some(SearchIndex::build(p));
-        Ok(())
-    }
-
     fn model_status_json(&self) -> serde_json::Value {
         let mut active: Vec<&'static str> = Vec::new();
         if self.dense.has_synergy() {
@@ -434,13 +423,10 @@ pub extern "C" fn discover(ptr: *const u8, len: usize) -> i32 {
             Ok(r) => r,
             Err(e) => return s.set_err(&format!("Invalid query JSON: {e}")),
         };
-        if let Err(e) = s.ensure_index() {
-            return s.set_err(e);
-        }
-        let (Some(ref p), Some(ref idx)) = (&s.pack, &s.index) else {
-            return s.set_err("Index not ready yet");
+        let Some(ref p) = s.pack else {
+            return s.set_err("Pack not loaded");
         };
-        let res = query::run_discover(p, idx, &s.dense, s.combos.as_ref(), &req, s.js_mask.as_deref());
+        let res = query::run_discover(p, s.index.as_ref(), &s.dense, s.combos.as_ref(), &req, s.js_mask.as_deref());
         match res {
             Ok(val) => s.set_ok(&val),
             Err(e) => s.set_err(&e),
@@ -457,13 +443,10 @@ pub extern "C" fn similar(ptr: *const u8, len: usize) -> i32 {
             Ok(r) => r,
             Err(e) => return s.set_err(&format!("Invalid query JSON: {e}")),
         };
-        if let Err(e) = s.ensure_index() {
-            return s.set_err(e);
-        }
-        let (Some(ref p), Some(ref idx)) = (&s.pack, &s.index) else {
-            return s.set_err("Index not ready yet");
+        let Some(ref p) = s.pack else {
+            return s.set_err("Pack not loaded");
         };
-        let res = query::run_similar(p, idx, &s.dense, &req, s.js_mask.as_deref());
+        let res = query::run_similar(p, s.index.as_ref(), &s.dense, &req, s.js_mask.as_deref());
         match res {
             Ok(val) => s.set_ok(&val),
             Err(e) => s.set_err(&e),
@@ -770,16 +753,22 @@ mod tests {
             top: Some(3),
             ..Default::default()
         };
-        let disc = query::run_discover(&p, &sidx, &DenseModels::new(), None, &req, None).expect("discover ok");
+        let disc = query::run_discover(&p, Some(&sidx), &DenseModels::new(), None, &req, None).expect("discover ok");
         assert_eq!(disc.top[0].name, "Gixian Puppeteer");
+
+        // Zero-build lightweight mode (no SearchIndex — used on Cloudflare Workers Free!)
+        let disc_light = query::run_discover(&p, None, &DenseModels::new(), None, &req, None).expect("discover light ok");
+        assert_eq!(disc_light.top[0].name, "Gixian Puppeteer");
 
         let sim_req = QueryRequest {
             like: Some(vec!["Gixian Puppeteer".into()]),
             top: Some(2),
             ..Default::default()
         };
-        let sim = query::run_similar(&p, &sidx, &DenseModels::new(), &sim_req, None).expect("similar ok");
+        let sim = query::run_similar(&p, Some(&sidx), &DenseModels::new(), &sim_req, None).expect("similar ok");
         assert!(!sim.top.is_empty());
+        let sim_light = query::run_similar(&p, None, &DenseModels::new(), &sim_req, None).expect("similar light ok");
+        assert!(!sim_light.top.is_empty());
 
         // Test QuantizedMatrix (SLMV v1) + DenseModels SVD & Potion scoring + hash validation
         fn make_slmv(rows: &[Vec<f32>], key_hash: &str) -> Vec<u8> {
@@ -823,7 +812,7 @@ mod tests {
 
         let mut dm = DenseModels::new();
         dm.svd = Some(QuantizedMatrix::from_slmv_owned(svd_buf, Some(3), Some("abc123def456")).unwrap());
-        let sim_svd = query::run_similar(&p, &sidx, &dm, &sim_req, None).expect("similar with svd");
+        let sim_svd = query::run_similar(&p, Some(&sidx), &dm, &sim_req, None).expect("similar with svd");
         assert_eq!(sim_svd.active_models, vec!["svd"]);
         assert_eq!(sim_svd.top[0].name, "Ominous Seas");
 
@@ -845,7 +834,7 @@ mod tests {
             top: Some(3),
             ..Default::default()
         };
-        let disc_pot = query::run_discover(&p, &sidx, &dm, None, &pot_req, None).expect("discover with potion");
+        let disc_pot = query::run_discover(&p, Some(&sidx), &dm, None, &pot_req, None).expect("discover with potion");
         assert_eq!(disc_pot.active_models, vec!["potion"]);
         assert_eq!(disc_pot.top[0].name, "Ominous Seas");
 
@@ -857,7 +846,7 @@ mod tests {
             top: Some(5),
             ..Default::default()
         };
-        let disc_deck = query::run_discover(&p, &sidx, &dm, None, &deck_ci_req, None).expect("discover deck ci ok");
+        let disc_deck = query::run_discover(&p, Some(&sidx), &dm, None, &deck_ci_req, None).expect("discover deck ci ok");
         assert!(
             disc_deck.top.iter().all(|c| !c.color_identity.contains('U')),
             "Off-color card leaked when explicit ci=WUBRG combined with WB commander: {:?}",
@@ -866,7 +855,7 @@ mod tests {
 
         // Synergy-128 gate: (a) `similar` must be 100% byte-identical with synergy loaded vs unloaded,
         // (b) `discover` with `for_deck_text` activates "synergy" and keeps `channel_groups = ["for_deck"]`!
-        let sim_before = serde_json::to_string(&query::run_similar(&p, &sidx, &dm, &sim_req, None).unwrap()).unwrap();
+        let sim_before = serde_json::to_string(&query::run_similar(&p, Some(&sidx), &dm, &sim_req, None).unwrap()).unwrap();
         let syn_buf = make_slmv(
             &[
                 vec![1.0, 0.0, 0.0, 0.0],
@@ -876,12 +865,15 @@ mod tests {
             "abc123def456",
         );
         dm.synergy = Some(QuantizedMatrix::from_slmv_owned(syn_buf, Some(3), Some("abc123def456")).unwrap());
-        let sim_after = serde_json::to_string(&query::run_similar(&p, &sidx, &dm, &sim_req, None).unwrap()).unwrap();
+        let sim_after = serde_json::to_string(&query::run_similar(&p, Some(&sidx), &dm, &sim_req, None).unwrap()).unwrap();
         assert_eq!(sim_before, sim_after, "Synergy-128 must have zero effect on `similar`");
-        let disc_syn = query::run_discover(&p, &sidx, &dm, None, &deck_ci_req, None).expect("discover with synergy ok");
+        let disc_syn = query::run_discover(&p, Some(&sidx), &dm, None, &deck_ci_req, None).expect("discover with synergy ok");
         assert!(disc_syn.active_models.iter().any(|m| m == "synergy"));
         assert_eq!(disc_syn.channel_groups, vec!["for_deck"]);
         assert_eq!(disc_syn.top[0].name, "Gixian Puppeteer");
+        let disc_syn_light = query::run_discover(&p, None, &dm, None, &deck_ci_req, None).expect("discover light synergy ok");
+        assert!(disc_syn_light.active_models.iter().any(|m| m == "synergy"));
+        assert_eq!(disc_syn_light.top[0].name, "Gixian Puppeteer");
 
         let rep = gaps::analyze_gaps(&p, None, "Commander\n1 Tymna the Weaver\n\nDeck\n1 Black Lotus\n").expect("gaps ok");
         assert!(rep.missing_from_oracle.is_empty());
@@ -976,7 +968,7 @@ mod tests {
             top: Some(5),
             ..Default::default()
         };
-        let disc_no2c = query::run_discover(&p, &sidx, &dm, Some(&cidx), &no2c_req, None).expect("discover no2c");
+        let disc_no2c = query::run_discover(&p, Some(&sidx), &dm, Some(&cidx), &no2c_req, None).expect("discover no2c");
         assert!(disc_no2c.top.iter().all(|c| c.name != "Gixian Puppeteer"));
 
         // With exclude_two_card_combos=false, Gixian Puppeteer is kept AND annotated with two_card_combo_with=["Tymna the Weaver"]

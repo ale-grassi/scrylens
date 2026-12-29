@@ -2,8 +2,7 @@
 
 Stateless **Streamable HTTP MCP (`2025-03-26`)** + **zero-auth public HTTP REST API** (`/llms.txt`, `/openapi.json`, `/api/*`) powered by the compiled `scrylens_wasm.wasm` Rust engine.
 
-- **Measured WASM linear memory:** ~25.5 MiB for pack + 130k Spellbook combos (`card`, `gaps`, `combos`, `tags` run without building the search index), and ~70–76 MiB with the full lazy Apriori TF-IDF/BM25/Tag-IDF index + Synergy-192 v3 loaded — comfortably inside Cloudflare Workers' 128 MB isolate budget.
-- **Plan note:** Cold initialization of the full ranked search index takes ~2–3s of CPU on the first search request in a fresh isolate, so **Cloudflare Workers Paid ($5/mo, up to 30s CPU)** is recommended for reliable ranked discovery (Workers Free has a 10 ms CPU cap).
+- **Measured WASM linear memory:** **30.75 MiB** constant across every endpoint (`card`, `search`, `similar`, `gaps`, `combos`, `discover`, `deck`, and all 8 MCP tools) — uses a zero-build Pack-direct lexical + Tag-IDF + `Synergy-192 v3` (`B2_attn4`) fast path so even **Cloudflare Workers Free ($0/mo)** runs every route cleanly without building the multi-second browser TF-IDF index.
 - **Daily fresh data:** Fetches the daily static pack (`manifest.json`, `pack-*.bin.gz`, `synergy-*.bin.gz`, `combos-*.bin.gz`) directly from your GitHub Pages deployment with automatic stale fallback and per-artifact retry.
 
 ## Endpoints

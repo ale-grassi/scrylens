@@ -3,7 +3,9 @@
 use crate::combos::ComboIndex;
 use crate::dense::DenseModels;
 use crate::gaps::parse_decklist_text;
-use crate::index::{rrf_fuse, top_indices, SearchIndex, DEFAULT_POP_TIEBREAK_WEIGHT, DEFAULT_RRF_K};
+use crate::index::{
+    quality_tiebreak_order_pack, rrf_fuse, top_indices, SearchIndex, DEFAULT_POP_TIEBREAK_WEIGHT, DEFAULT_RRF_K,
+};
 use crate::lexicon::{
     build_same_ability_spec, expand_concept_query, has_same_ability_fit, normalize_query_for_bm25, Polarity,
 };
@@ -153,6 +155,318 @@ fn parse_date_floor(s: &str) -> Result<u32, String> {
         return Err(format!("Invalid date '{s}'; expected YYYY-MM-DD."));
     }
     digits.parse::<u32>().map_err(|_| format!("Invalid date '{s}'"))
+}
+
+fn tag_idf_light(pack: &Pack, tid: u32) -> f32 {
+    let df = pack.tag_postings.get(tid as usize).map_or(0, |v| v.len()) as f32;
+    ((pack.n_cards as f32 + 1.0) / (df + 1.0)).ln() + 1.0
+}
+
+fn score_tag_query_light(pack: &Pack, tag_weights: &[(u32, f32)]) -> Vec<f32> {
+    let mut scores = vec![0.0f32; pack.n_cards];
+    if tag_weights.is_empty() || pack.tag_postings.is_empty() {
+        return scores;
+    }
+    let mut weighted: Vec<(u32, f32)> = Vec::with_capacity(tag_weights.len());
+    let mut norm2 = 0.0f32;
+    for &(tid, w) in tag_weights {
+        if w > 0.0 && (tid as usize) < pack.tag_postings.len() {
+            let v = w * tag_idf_light(pack, tid);
+            norm2 += v * v;
+            weighted.push((tid, v));
+        }
+    }
+    if norm2 <= 1e-16 {
+        return scores;
+    }
+    let inv = 1.0 / norm2.sqrt();
+    for (tid, v) in weighted {
+        let qv = v * inv;
+        let idf = tag_idf_light(pack, tid);
+        for &doc in &pack.tag_postings[tid as usize] {
+            let d = doc as usize;
+            if d < scores.len() {
+                scores[d] += qv * idf;
+            }
+        }
+    }
+    for (i, s) in scores.iter_mut().enumerate() {
+        if *s > 0.0 {
+            let n_t = (pack.card_direct_tags[i].len() as f32).max(1.0);
+            *s /= (n_t + 2.0).sqrt();
+        }
+    }
+    scores
+}
+
+fn score_tag_seeds_light(pack: &Pack, seeds: &[usize]) -> Vec<f32> {
+    if seeds.is_empty() || pack.tag_postings.is_empty() {
+        return vec![0.0f32; pack.n_cards];
+    }
+    let mut centroid: HashMap<u32, f32> = HashMap::new();
+    for &seed in seeds {
+        if seed >= pack.n_cards {
+            continue;
+        }
+        let direct = &pack.card_direct_tags[seed];
+        if direct.is_empty() {
+            continue;
+        }
+        let inv_n = 1.0 / (direct.len() as f32 + 2.0).sqrt();
+        for &tid in direct {
+            let w = tag_idf_light(pack, tid) * inv_n;
+            *centroid.entry(tid).or_insert(0.0) += w;
+            for &par in &pack.tag_parents[tid as usize] {
+                *centroid.entry(par).or_insert(0.0) += 0.45 * tag_idf_light(pack, par) * inv_n;
+            }
+        }
+    }
+    let mut pairs: Vec<(u32, f32)> = centroid.into_iter().collect();
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    pairs.truncate(48);
+    score_tag_query_light(pack, &pairs)
+}
+
+fn score_seed_blend_light(pack: &Pack, seeds: &[usize], dense: &DenseModels) -> (Vec<f32>, Vec<String>) {
+    let s_tag = score_tag_seeds_light(pack, seeds);
+    let s_svd = dense.score_svd_seeds(seeds);
+    let s_pot = dense.score_potion_seeds(seeds);
+    let s_syn = dense.score_synergy_seeds(seeds);
+
+    let max_tag = s_tag.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+    let mut used = Vec::new();
+    if s_svd.is_some() {
+        used.push("svd".to_string());
+    }
+    if s_pot.is_some() {
+        used.push("potion".to_string());
+    }
+    if s_svd.is_none() && s_pot.is_none() && s_syn.is_some() {
+        used.push("synergy".to_string());
+    }
+
+    let scores = (0..pack.n_cards)
+        .map(|i| {
+            let t_norm = s_tag[i].max(0.0) / max_tag;
+            if let Some(ref v_svd) = s_svd {
+                let p_v = s_pot.as_ref().map_or(0.0, |vp| vp[i].max(0.0));
+                0.60 * t_norm + 0.35 * v_svd[i].max(0.0) + 0.05 * p_v
+            } else if let Some(ref v_syn) = s_syn {
+                0.55 * t_norm + 0.45 * v_syn[i].max(0.0)
+            } else {
+                t_norm
+            }
+        })
+        .collect();
+    (scores, used)
+}
+
+fn is_light_stopword(w: &[u8]) -> bool {
+    matches!(
+        w,
+        b"a" | b"an"
+            | b"the"
+            | b"of"
+            | b"to"
+            | b"in"
+            | b"is"
+            | b"it"
+            | b"or"
+            | b"and"
+            | b"as"
+            | b"at"
+            | b"be"
+            | b"by"
+            | b"for"
+            | b"on"
+            | b"with"
+            | b"that"
+            | b"this"
+            | b"from"
+    )
+}
+
+#[inline]
+fn word_matches_ci(word: &[u8], q: &[u8]) -> bool {
+    let wl = word.len();
+    let ql = q.len();
+    if wl == ql {
+        return word.iter().zip(q.iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b);
+    }
+    // Lightweight singular/plural match (e.g. draw/draws, card/cards, opponent/opponents)
+    if wl == ql + 1 && ql >= 4 && word[ql].to_ascii_lowercase() == b's' {
+        return word[..ql].iter().zip(q.iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b);
+    }
+    if ql == wl + 1 && wl >= 4 && q[wl] == b's' {
+        return word.iter().zip(q[..wl].iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b);
+    }
+    false
+}
+
+fn score_bm25_light(pack: &Pack, query_text: &str, vmask: Option<&[bool]>) -> Vec<f32> {
+    const MAX_TERMS: usize = 16;
+    let mut terms: Vec<Vec<u8>> = Vec::with_capacity(MAX_TERMS);
+    let mut seq_ids: Vec<u8> = Vec::with_capacity(24);
+    for raw in query_text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw.len() < 2 {
+            continue;
+        }
+        let low: Vec<u8> = raw.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        if is_light_stopword(&low) {
+            continue;
+        }
+        let tid = if let Some(pos) = terms.iter().position(|t| *t == low) {
+            pos
+        } else if terms.len() < MAX_TERMS {
+            terms.push(low);
+            terms.len() - 1
+        } else {
+            continue;
+        };
+        if seq_ids.len() < 24 {
+            seq_ids.push(tid as u8);
+        }
+    }
+    let mut scores = vec![0.0f32; pack.n_cards];
+    if terms.is_empty() {
+        return scores;
+    }
+
+    let mut bigrams: Vec<(u8, u8)> = Vec::with_capacity(8);
+    for win in seq_ids.windows(2) {
+        let pair = (win[0], win[1]);
+        if !bigrams.contains(&pair) && bigrams.len() < 8 {
+            bigrams.push(pair);
+        }
+    }
+
+    let n_terms = terms.len();
+    let mut df = [0u32; MAX_TERMS];
+    // Compact per-hit storage: (doc_idx, word_count, term_tfs, bigram_hits)
+    let mut hits: Vec<(u32, u16, [f32; MAX_TERMS], u8)> = Vec::with_capacity(1024);
+    let mut total_words: u64 = 0;
+    let mut counted_docs: u64 = 0;
+
+    let scan_field = |bytes: &[u8],
+                      weight: f32,
+                      tf: &mut [f32; MAX_TERMS],
+                      bg_hits: &mut u8,
+                      word_cnt: &mut u32| {
+        let mut p = 0usize;
+        let len = bytes.len();
+        let mut prev_tid: Option<u8> = None;
+        while p < len {
+            while p < len && !bytes[p].is_ascii_alphanumeric() {
+                p += 1;
+            }
+            if p >= len {
+                break;
+            }
+            let start = p;
+            while p < len && bytes[p].is_ascii_alphanumeric() {
+                p += 1;
+            }
+            let w = &bytes[start..p];
+            *word_cnt += 1;
+            if w.len() < 2 {
+                prev_tid = None;
+                continue;
+            }
+            let first = w[0].to_ascii_lowercase();
+            let mut matched: Option<u8> = None;
+            for ti in 0..n_terms {
+                let q = &terms[ti];
+                if q[0] == first && word_matches_ci(w, q) {
+                    tf[ti] += weight;
+                    matched = Some(ti as u8);
+                    break;
+                }
+            }
+            if let (Some(pr), Some(cur)) = (prev_tid, matched) {
+                if bigrams.contains(&(pr, cur)) {
+                    *bg_hits = bg_hits.saturating_add(1);
+                }
+            }
+            prev_tid = matched;
+        }
+    };
+
+    for i in 0..pack.n_cards {
+        if let Some(m) = vmask {
+            if !m[i] {
+                continue;
+            }
+        }
+        let mut tf = [0.0f32; MAX_TERMS];
+        let mut bg_hits = 0u8;
+        let mut wc = 0u32;
+        scan_field(pack.names.get(i).as_bytes(), 2.8, &mut tf, &mut bg_hits, &mut wc);
+        scan_field(pack.type_lines.get(i).as_bytes(), 1.6, &mut tf, &mut bg_hits, &mut wc);
+        scan_field(pack.oracles.get(i).as_bytes(), 1.0, &mut tf, &mut bg_hits, &mut wc);
+        total_words += wc as u64;
+        counted_docs += 1;
+        let mut any = false;
+        for ti in 0..n_terms {
+            if tf[ti] > 0.0 {
+                df[ti] += 1;
+                any = true;
+            }
+        }
+        if any {
+            hits.push((i as u32, wc.min(u16::MAX as u32) as u16, tf, bg_hits));
+        }
+    }
+
+    if hits.is_empty() {
+        return scores;
+    }
+    let n_docs = counted_docs.max(1) as f32;
+    let avg_dl = ((total_words as f32) / n_docs).max(1.0);
+    let mut idf = [0.0f32; MAX_TERMS];
+    for ti in 0..n_terms {
+        let d = df[ti] as f32;
+        idf[ti] = ((n_docs - d + 0.5) / (d + 0.5) + 1.0).ln().max(0.1);
+    }
+
+    for (doc, wc, tf, bg_hits) in hits {
+        let dl_norm = 1.2 * (0.25 + 0.75 * (wc as f32 / avg_dl));
+        let mut sc = 0.0f32;
+        for ti in 0..n_terms {
+            let f = tf[ti];
+            if f > 0.0 {
+                sc += idf[ti] * (f * 2.2) / (f + dl_norm);
+            }
+        }
+        if bg_hits > 0 {
+            sc *= 1.0 + 0.18 * (bg_hits.min(4) as f32);
+        }
+        scores[doc as usize] = sc;
+    }
+    scores
+}
+
+fn score_tag_prf_light(pack: &Pack, bm25: &[f32], mask: &[bool], top_k: usize) -> (Vec<f32>, Vec<String>) {
+    let fb = top_indices(bm25, Some(mask), top_k, None);
+    if fb.is_empty() || pack.tag_postings.is_empty() {
+        return (vec![0.0; pack.n_cards], vec![]);
+    }
+    let mut centroid: HashMap<u32, f32> = HashMap::new();
+    for (rank, &doc) in fb.iter().enumerate() {
+        let decay = 1.0f32 / (1.0 + 0.35 * (rank as f32));
+        for &tid in &pack.card_direct_tags[doc] {
+            *centroid.entry(tid).or_insert(0.0) += decay * tag_idf_light(pack, tid);
+        }
+    }
+    let mut pairs: Vec<(u32, f32)> = centroid.into_iter().collect();
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    pairs.truncate(16);
+    let inferred: Vec<String> = pairs
+        .iter()
+        .take(6)
+        .map(|&(tid, _)| pack.tag_slugs.get(tid as usize).to_string())
+        .collect();
+    let sc = score_tag_query_light(pack, &pairs);
+    (sc, inferred)
 }
 
 pub fn format_hit(pack: &Pack, idx_opt: Option<&SearchIndex>, i: usize) -> CardHitOut {
@@ -452,15 +766,22 @@ pub fn run_find(
     let mut idxs: Vec<usize> = (0..pack.n_cards).filter(|&i| mask[i]).collect();
 
     let mut rel_scores: Option<Vec<f32>> = None;
-    if let (Some(concept), Some(sidx)) = (req.concept.as_deref().filter(|s| !s.trim().is_empty()), idx_opt) {
-        let bm = sidx.score_bm25(concept);
-        let tf = sidx.score_tfidf_text(concept);
-        let max_b = bm.iter().copied().fold(0.0f32, f32::max).max(1e-6);
-        let max_t = tf.iter().copied().fold(0.0f32, f32::max).max(1e-6);
-        let rel: Vec<f32> = (0..pack.n_cards)
-            .map(|i| 0.65 * (bm[i] / max_b) + 0.35 * (tf[i] / max_t))
-            .collect();
-        rel_scores = Some(rel);
+    if let Some(concept) = req.concept.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(sidx) = idx_opt {
+            let bm = sidx.score_bm25(concept);
+            let tf = sidx.score_tfidf_text(concept);
+            let max_b = bm.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+            let max_t = tf.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+            let rel: Vec<f32> = (0..pack.n_cards)
+                .map(|i| 0.65 * (bm[i] / max_b) + 0.35 * (tf[i] / max_t))
+                .collect();
+            rel_scores = Some(rel);
+        } else {
+            let bm = score_bm25_light(pack, concept, Some(&mask));
+            let max_b = bm.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+            let rel: Vec<f32> = (0..pack.n_cards).map(|i| bm[i] / max_b).collect();
+            rel_scores = Some(rel);
+        }
     }
 
     let sort_mode = req.sort.as_deref().unwrap_or(if rel_scores.is_some() { "relevance" } else { "edhrec" });
@@ -531,7 +852,7 @@ pub fn run_find(
 
 pub fn run_similar(
     pack: &Pack,
-    sidx: &SearchIndex,
+    sidx_opt: Option<&SearchIndex>,
     dense: &DenseModels,
     req: &QueryRequest,
     js_mask: Option<&[u8]>,
@@ -549,13 +870,16 @@ pub fn run_similar(
     }
     let seed_set: HashSet<usize> = seed_idxs.iter().copied().collect();
     let mask = build_mask(pack, req, None, &seed_set, js_mask, false)?;
-    let (scores, active_models) = sidx.score_seed_blend(&seed_idxs, dense);
+    let (scores, active_models) = match sidx_opt {
+        Some(sidx) => sidx.score_seed_blend(&seed_idxs, dense),
+        None => score_seed_blend_light(pack, &seed_idxs, dense),
+    };
     let lim = req.top.unwrap_or(24);
     let cands = top_indices(&scores, Some(&mask), if lim == 0 { 200 } else { lim }, Some(&seed_set));
     let top: Vec<CardHitOut> = cands
         .iter()
         .map(|&i| {
-            let mut hit = format_hit(pack, Some(sidx), i);
+            let mut hit = format_hit(pack, sidx_opt, i);
             hit.sim = Some((scores[i] * 10000.0).round() / 10000.0);
             hit
         })
@@ -573,7 +897,7 @@ pub fn run_similar(
 
 pub fn run_discover(
     pack: &Pack,
-    sidx: &SearchIndex,
+    sidx_opt: Option<&SearchIndex>,
     dense: &DenseModels,
     combos: Option<&ComboIndex>,
     req: &QueryRequest,
@@ -725,16 +1049,32 @@ pub fn run_discover(
             inferred_polarity = exp.polarity;
         }
         let qt_bm = normalize_query_for_bm25(qt);
-        let mut s_bm = sidx.score_bm25(&qt_bm);
-        let mut s_tf = sidx.score_tfidf_text(&qt_bm);
-        if !exp.extra_terms.is_empty() {
-            let s_bm_ex = sidx.score_bm25(&exp.extra_terms);
-            let s_tf_ex = sidx.score_tfidf_text(&exp.extra_terms);
-            for i in 0..pack.n_cards {
-                s_bm[i] += 0.45 * s_bm_ex[i];
-                s_tf[i] += 0.35 * s_tf_ex[i];
+        let (s_bm, s_tf, s_lex_tags, s_prf, prf_tags) = if let Some(sidx) = sidx_opt {
+            let mut bm = sidx.score_bm25(&qt_bm);
+            let mut tf = sidx.score_tfidf_text(&qt_bm);
+            if !exp.extra_terms.is_empty() {
+                let s_bm_ex = sidx.score_bm25(&exp.extra_terms);
+                let s_tf_ex = sidx.score_tfidf_text(&exp.extra_terms);
+                for i in 0..pack.n_cards {
+                    bm[i] += 0.45 * s_bm_ex[i];
+                    tf[i] += 0.35 * s_tf_ex[i];
+                }
             }
-        }
+            let lex = sidx.score_tag_query(&exp.tag_weights);
+            let (prf, ptags) = sidx.score_tag_prf(pack, &bm, &vmask, 8);
+            (bm, tf, lex, prf, ptags)
+        } else {
+            let combined_q = if exp.extra_terms.is_empty() {
+                qt_bm.clone()
+            } else {
+                format!("{qt_bm} {}", exp.extra_terms)
+            };
+            let bm = score_bm25_light(pack, &combined_q, Some(&vmask));
+            let tf = vec![0.0f32; pack.n_cards];
+            let lex = score_tag_query_light(pack, &exp.tag_weights);
+            let (prf, ptags) = score_tag_prf_light(pack, &bm, &vmask, 8);
+            (bm, tf, lex, prf, ptags)
+        };
         let s_pot = adj_req
             .potion_token_ids
             .as_deref()
@@ -743,8 +1083,6 @@ pub fn run_discover(
         if s_pot.is_some() {
             add_active_model("potion");
         }
-        let s_lex_tags = sidx.score_tag_query(&exp.tag_weights);
-        let (s_prf, prf_tags) = sidx.score_tag_prf(pack, &s_bm, &vmask, 8);
 
         let mut seen_inf: HashSet<String> = HashSet::new();
         for t in exp.tag_slugs.into_iter().chain(prf_tags.into_iter()) {
@@ -793,7 +1131,10 @@ pub fn run_discover(
     }
 
     if !seed_idxs.is_empty() {
-        let (s_l, used) = sidx.score_seed_blend(&seed_idxs, dense);
+        let (s_l, used) = match sidx_opt {
+            Some(sidx) => sidx.score_seed_blend(&seed_idxs, dense),
+            None => score_seed_blend_light(pack, &seed_idxs, dense),
+        };
         for m in used {
             add_active_model(&m);
         }
@@ -808,7 +1149,10 @@ pub fn run_discover(
     }
 
     if !deck_seeds.is_empty() {
-        let (s_d, used) = sidx.score_seed_blend(&deck_seeds, dense);
+        let (s_d, used) = match sidx_opt {
+            Some(sidx) => sidx.score_seed_blend(&deck_seeds, dense),
+            None => (score_tag_seeds_light(pack, &deck_seeds), vec![]),
+        };
         for m in used {
             add_active_model(&m);
         }
@@ -900,7 +1244,7 @@ pub fn run_discover(
                     .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
             });
         } else if pop_w > 0.0 {
-            let q_vec = sidx.quality_tiebreak_order(pack, &ordered);
+            let q_vec = quality_tiebreak_order_pack(pack, &ordered);
             let q_pos: HashMap<usize, usize> = q_vec.into_iter().enumerate().map(|(pos, idx)| (idx, pos)).collect();
             ordered.sort_by(|&a, &b| {
                 let sa = if check_same_ab(a) { 0u8 } else { 1 };
@@ -1016,7 +1360,7 @@ pub fn run_discover(
             .map(|(i, _, _)| i)
             .collect();
         if !pre.is_empty() {
-            channels.push(("playability_tiebreak".into(), sidx.quality_tiebreak_order(pack, &pre), pop_w));
+            channels.push(("playability_tiebreak".into(), quality_tiebreak_order_pack(pack, &pre), pop_w));
         }
     }
 
@@ -1127,7 +1471,7 @@ pub fn run_discover(
     let rows: Vec<CardHitOut> = ranked
         .into_iter()
         .map(|(i, sc, grps)| {
-            let mut hit = format_hit(pack, Some(sidx), i);
+            let mut hit = format_hit(pack, sidx_opt, i);
             hit.rrf_score = Some((sc * 100000.0).round() / 100000.0);
             hit.channel_groups = Some(grps);
             if let Some(em) = edhrec_meta.get(&i) {
