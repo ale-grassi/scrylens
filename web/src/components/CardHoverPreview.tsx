@@ -79,6 +79,7 @@ export function CardPreviewProvider({
   resolveRef.current = resolveCardDetail;
 
   const [hover, setHover] = useState<HoverState | null>(null);
+  const [previewVisible, setPreviewVisible] = useState(false);
 
   const seedImages = useCallback((cards: CardHit[]) => {
     for (const c of cards) {
@@ -92,12 +93,15 @@ export function CardPreviewProvider({
   const hidePreview = useCallback(() => {
     activeKeyRef.current = null;
     setHover(null);
+    setPreviewVisible(false);
   }, []);
 
   const showPreview = useCallback((name: string, rect: DOMRect, directImageUrl?: string | null) => {
     const key = cardKey(name);
     if (!key) return;
+    const changed = activeKeyRef.current !== key;
     activeKeyRef.current = key;
+    if (changed) setPreviewVisible(false);
 
     const cleanDirect = normalizePreviewUrl(directImageUrl);
     if (cleanDirect) {
@@ -156,7 +160,10 @@ export function CardPreviewProvider({
       {hover && (
         <div
           aria-hidden="true"
-          className="mtg-card-radius pointer-events-none fixed z-[70] hidden overflow-hidden border border-border/80 bg-[#14110f] shadow-2xl md:block"
+          className={cn(
+            "mtg-card-radius pointer-events-none fixed z-[70] hidden overflow-hidden border border-border/80 bg-[#14110f] shadow-2xl md:block",
+            previewVisible ? "opacity-100" : "opacity-0"
+          )}
           style={{
             left: `${hover.x}px`,
             top: `${hover.y}px`,
@@ -168,6 +175,7 @@ export function CardPreviewProvider({
             src={hover.imageUrl}
             alt={hover.name}
             loading="eager"
+            onVisualStateChange={setPreviewVisible}
             imgClassName="h-full w-full scale-[1.008] object-cover"
           />
         </div>

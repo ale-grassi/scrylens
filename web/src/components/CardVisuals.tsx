@@ -1,4 +1,4 @@
-import { createContext, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useId, useMemo, useState } from "react";
+import { createContext, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Bookmark, BookmarkCheck, Crown, LayoutGrid, List, Minus, Plus, RotateCw, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -891,41 +891,71 @@ export function MtgCardBack({
   );
 }
 
+const CARD_BACK_DELAY_MS = 180;
+
 /**
- * Centralized MTG card artwork `<img>` that shows `<MtgCardBack loading />` until the image finishes loading,
- * immediately reveals already-cached images without flashing, and fades in smoothly once decoded.
+ * Centralized MTG card artwork `<img>` that only reveals `<MtgCardBack loading />` when loading takes
+ * longer than `delayMs` (default 180ms), preventing glitchy sub-frame flashes on fast or cached images.
  */
 export function CardArtworkImg({
   src,
   alt,
   loading = "lazy",
+  delayMs = CARD_BACK_DELAY_MS,
   imgClassName = "h-full w-full scale-[1.008] object-cover",
   onError,
+  onVisualStateChange,
   fallback,
 }: {
   src: string | null | undefined;
   alt: string;
   loading?: "eager" | "lazy";
+  delayMs?: number;
   imgClassName?: string;
   onError?: () => void;
+  onVisualStateChange?: (visible: boolean) => void;
   fallback?: ReactNode;
 }) {
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [showBack, setShowBack] = useState(false);
+  const imgNodeRef = useRef<HTMLImageElement | null>(null);
 
-  useEffect(() => {
-    setLoaded(false);
+  // Synchronously check browser cache when `src` changes so already-cached images render with zero flicker
+  useLayoutEffect(() => {
     setFailed(false);
+    setShowBack(false);
+    const el = imgNodeRef.current;
+    if (src && el && el.complete && el.naturalWidth > 0) {
+      setLoaded(true);
+    } else {
+      setLoaded(false);
+    }
   }, [src]);
 
-  const imgRef = useCallback((el: HTMLImageElement | null) => {
+  // Only show the MTG card back if loading genuinely exceeds `delayMs`
+  useEffect(() => {
+    if (loaded || failed) {
+      setShowBack(false);
+      return;
+    }
+    const timer = setTimeout(() => setShowBack(true), delayMs);
+    return () => clearTimeout(timer);
+  }, [src, loaded, failed, delayMs]);
+
+  useEffect(() => {
+    onVisualStateChange?.(loaded || showBack || failed);
+  }, [loaded, showBack, failed, onVisualStateChange]);
+
+  const setImgRef = useCallback((el: HTMLImageElement | null) => {
+    imgNodeRef.current = el;
     if (el && el.complete && el.naturalWidth > 0) {
       setLoaded(true);
     }
   }, []);
 
   if (!src) {
-    return <MtgCardBack loading />;
+    return showBack ? <MtgCardBack loading /> : <span className="block h-full w-full" />;
   }
 
   if (failed) {
@@ -934,11 +964,11 @@ export function CardArtworkImg({
 
   return (
     <span className="relative block h-full w-full">
-      {!loaded && (
-        <MtgCardBack loading className="pointer-events-none absolute inset-0 rounded-none" />
+      {!loaded && showBack && (
+        <MtgCardBack loading className="pointer-events-none absolute inset-0 rounded-none animate-in fade-in-0 duration-150" />
       )}
       <img
-        ref={imgRef}
+        ref={setImgRef}
         src={src}
         alt={alt}
         loading={loading}
@@ -952,7 +982,7 @@ export function CardArtworkImg({
           }
         }}
         className={cn(
-          "transition-opacity duration-200",
+          showBack && "transition-opacity duration-200",
           loaded ? "opacity-100" : "opacity-0",
           imgClassName
         )}
@@ -1006,7 +1036,7 @@ export function FlipCardArt({
   const hasBackFace = Boolean(backUrl);
 
   const faceButtonCls = cn(
-    "block h-full w-full overflow-hidden bg-[#14110f] transition-shadow duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+    "block h-full w-full overflow-hidden bg-muted/40 transition-shadow duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
     roundedClass,
     ringClass,
     buttonClassName

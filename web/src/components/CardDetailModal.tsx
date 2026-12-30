@@ -73,6 +73,7 @@ export function CardDetailModal({
   const [zoomOpen, setZoomOpen] = useState(false);
   const [similarCards, setSimilarCards] = useState<CardHit[]>([]);
   const [similarLoading, setSimilarLoading] = useState(false);
+  const [showSimilarBacks, setShowSimilarBacks] = useState(false);
   const [nameCopied, setNameCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const detailsRef = useRef<HTMLDivElement | null>(null);
@@ -133,6 +134,16 @@ export function CardDetailModal({
       clearTimeout(timer);
     };
   }, [open, card?.name, fetchSimilarCards]);
+
+  // Only show card-back placeholders for Similar Cards if loading genuinely takes >180ms
+  useEffect(() => {
+    if (!similarLoading || similarCards.length > 0) {
+      setShowSimilarBacks(false);
+      return;
+    }
+    const timer = setTimeout(() => setShowSimilarBacks(true), 180);
+    return () => clearTimeout(timer);
+  }, [similarLoading, similarCards.length]);
 
   // Close zoom lightbox if main dialog closes
   useEffect(() => {
@@ -500,11 +511,19 @@ export function CardDetailModal({
                   </div>
 
                   {similarLoading && similarCards.length === 0 ? (
-                    <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
-                      {Array.from({ length: 4 }).map((_, i) => (
-                        <MtgCardBack key={i} loading className="ring-1 ring-border/60" />
-                      ))}
-                    </div>
+                    showSimilarBacks ? (
+                      <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                        {Array.from({ length: 4 }).map((_, i) => (
+                          <MtgCardBack key={i} loading className="ring-1 ring-border/60" />
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                        {Array.from({ length: 4 }).map((_, i) => (
+                          <div key={i} className="aspect-[488/680] w-full" />
+                        ))}
+                      </div>
+                    )
                   ) : similarCards.length > 0 ? (
                     <div
                       className={cn(
