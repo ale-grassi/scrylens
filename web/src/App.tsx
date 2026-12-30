@@ -53,6 +53,7 @@ import { CardName, CardPreviewProvider } from "@/components/CardHoverPreview";
 import {
   BracketBadge,
   formatTagDescriptionPlain,
+  MtgCardBack,
   TagCatalogProvider,
   ViewModeToggle,
 } from "@/components/CardVisuals";
@@ -2058,7 +2059,9 @@ export function App() {
               <Card className="p-4 sm:p-5">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div className="flex items-center gap-3.5">
-                    <Skeleton className="mtg-card-radius aspect-[488/680] w-16 sm:w-[74px]" />
+                    <div className="w-16 shrink-0 sm:w-[74px]">
+                      <MtgCardBack loading className="border border-border/80 shadow-md" />
+                    </div>
                     <div className="space-y-2">
                       <Skeleton className="h-6 w-56 sm:w-80" />
                       <div className="flex items-center gap-2">

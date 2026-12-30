@@ -10,6 +10,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
+import { CardArtworkImg } from "@/components/CardVisuals";
 import { cardKey } from "@/lib/deckCodec";
 import type { CardHit } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -152,10 +153,10 @@ export function CardPreviewProvider({
   return (
     <CardPreviewContext.Provider value={ctxValue}>
       {children}
-      {hover && hover.imageUrl && (
+      {hover && (
         <div
           aria-hidden="true"
-          className="mtg-card-radius pointer-events-none fixed z-[70] hidden overflow-hidden border border-border/80 bg-popover shadow-2xl md:block"
+          className="mtg-card-radius pointer-events-none fixed z-[70] hidden overflow-hidden border border-border/80 bg-[#14110f] shadow-2xl md:block"
           style={{
             left: `${hover.x}px`,
             top: `${hover.y}px`,
@@ -163,10 +164,11 @@ export function CardPreviewProvider({
             height: `${hover.height}px`,
           }}
         >
-          <img
+          <CardArtworkImg
             src={hover.imageUrl}
             alt={hover.name}
-            className="h-full w-full scale-[1.008] object-cover"
+            loading="eager"
+            imgClassName="h-full w-full scale-[1.008] object-cover"
           />
         </div>
       )}

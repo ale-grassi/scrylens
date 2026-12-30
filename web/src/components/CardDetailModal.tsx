@@ -10,18 +10,19 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Skeleton } from "@/components/ui/skeleton";
 import { useCardPreview } from "@/components/CardHoverPreview";
 import {
   CARD_GLASS_BTN_CLS,
   CARD_OVERLAY_BAR_BASE_CLS,
   CARD_SAVED_RING_CLS,
+  CardArtworkImg,
   CardFlipButton,
   CardSignalBadge,
   DeckToggleButton,
   FlipCardArt,
   FunctionalTagBadge,
   MTG_CARD_RADIUS_CLS,
+  MtgCardBack,
   SaveCardButton,
 } from "@/components/CardVisuals";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
@@ -501,7 +502,7 @@ export function CardDetailModal({
                   {similarLoading && similarCards.length === 0 ? (
                     <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
                       {Array.from({ length: 4 }).map((_, i) => (
-                        <Skeleton key={i} className={cn("aspect-[488/680] w-full", MTG_CARD_RADIUS_CLS)} />
+                        <MtgCardBack key={i} loading className="ring-1 ring-border/60" />
                       ))}
                     </div>
                   ) : similarCards.length > 0 ? (
@@ -536,24 +537,22 @@ export function CardDetailModal({
                             onPointerLeave={() => preview?.hidePreview()}
                             aria-label={`Inspect similar card ${simCard.name}`}
                             className={cn(
-                              "group relative aspect-[488/680] w-full overflow-hidden bg-muted text-left transition-all duration-150 hover:-translate-y-0.5 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                              "group relative aspect-[488/680] w-full overflow-hidden bg-[#14110f] text-left transition-all duration-150 hover:-translate-y-0.5 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                               MTG_CARD_RADIUS_CLS,
                               simSaved ? CARD_SAVED_RING_CLS : "ring-1 ring-border/75 hover:ring-ring/75"
                             )}
                           >
-                            {simThumb ? (
-                              <img
-                                src={simThumb}
-                                alt={simCard.name}
-                                loading="lazy"
-                                decoding="async"
-                                className="h-full w-full scale-[1.01] object-cover"
-                              />
-                            ) : (
-                              <span className="flex h-full w-full items-center justify-center p-2 text-center text-[11px] font-medium text-muted-foreground">
-                                {simCard.name}
-                              </span>
-                            )}
+                            <CardArtworkImg
+                              src={simThumb}
+                              alt={simCard.name}
+                              loading="lazy"
+                              imgClassName="h-full w-full scale-[1.01] object-cover"
+                              fallback={
+                                <span className="flex h-full w-full items-center justify-center bg-muted p-2 text-center text-[11px] font-medium text-muted-foreground">
+                                  {simCard.name}
+                                </span>
+                              }
+                            />
                             {(simCard.sim != null || simInDeck) && (
                               <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-wrap items-end gap-1 bg-gradient-to-t from-black/85 via-black/40 to-transparent px-1.5 pb-1 pt-4">
                                 {simCard.sim != null && (

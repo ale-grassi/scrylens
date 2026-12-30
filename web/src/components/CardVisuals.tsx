@@ -1,4 +1,4 @@
-import { createContext, type MouseEvent, type ReactNode, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useId, useMemo, useState } from "react";
 import { Bookmark, BookmarkCheck, Crown, LayoutGrid, List, Minus, Plus, RotateCw, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -815,6 +815,153 @@ export function CardFlipButton({
 }
 
 /**
+ * Stylized MTG-inspired card back placeholder rendered instantly (inline SVG, 0ms latency)
+ * whenever a card image or card grid slot is loading.
+ */
+export function MtgCardBack({
+  loading = true,
+  className,
+}: {
+  loading?: boolean;
+  className?: string;
+}) {
+  const uid = useId().replace(/:/g, "");
+  const bgId = `cb-bg-${uid}`;
+  const ovalId = `cb-ov-${uid}`;
+
+  return (
+    <div
+      aria-hidden="true"
+      data-slot="mtg-card-back"
+      className={cn(
+        "mtg-card-radius relative aspect-[488/680] h-full w-full overflow-hidden bg-[#14110f] select-none",
+        className
+      )}
+    >
+      <svg
+        viewBox="0 0 244 340"
+        preserveAspectRatio="xMidYMid slice"
+        className={cn("block h-full w-full", loading && "animate-pulse")}
+      >
+        <defs>
+          <radialGradient id={bgId} cx="50%" cy="46%" r="68%">
+            <stop offset="0%" stopColor="#5a3822" />
+            <stop offset="58%" stopColor="#351f13" />
+            <stop offset="100%" stopColor="#1b110b" />
+          </radialGradient>
+          <radialGradient id={ovalId} cx="50%" cy="48%" r="55%">
+            <stop offset="0%" stopColor="#3d2719" />
+            <stop offset="72%" stopColor="#21140d" />
+            <stop offset="100%" stopColor="#150d08" />
+          </radialGradient>
+        </defs>
+
+        {/* Outer dark obsidian border */}
+        <rect x="0" y="0" width="244" height="340" fill="#14110f" />
+        {/* Warm mahogany inner field */}
+        <rect x="11" y="11" width="222" height="318" rx="8" fill={`url(#${bgId})`} />
+        {/* Ornamental double bronze frame */}
+        <rect x="15" y="15" width="214" height="310" rx="6" fill="none" stroke="#b3884c" strokeWidth="1.8" strokeOpacity="0.85" />
+        <rect x="20" y="20" width="204" height="300" rx="4" fill="none" stroke="#7d5c2f" strokeWidth="1" strokeOpacity="0.7" />
+        {/* Corner bronze accent diamonds */}
+        <path d="M24 24 L31 24 L24 31 Z M220 24 L213 24 L220 31 Z M24 316 L31 316 L24 309 Z M220 316 L213 316 L220 309 Z" fill="#c49a5a" fillOpacity="0.75" />
+
+        {/* Central oval medallion */}
+        <ellipse cx="122" cy="170" rx="76" ry="112" fill={`url(#${ovalId})`} stroke="#b3884c" strokeWidth="2.2" strokeOpacity="0.9" />
+        <ellipse cx="122" cy="170" rx="69" ry="104" fill="none" stroke="#6f5129" strokeWidth="1" strokeOpacity="0.65" />
+
+        {/* Subtle geometric pentagon ring connecting the 5 mana pips */}
+        <circle cx="122" cy="170" r="34" fill="none" stroke="#a88047" strokeWidth="1" strokeOpacity="0.35" />
+
+        {/* Iconic 5-color WUBRG mana pentagon */}
+        <g stroke="#14110f" strokeWidth="1.6">
+          {/* W — top */}
+          <circle cx="122" cy="136" r="8.5" fill="#f4edc6" />
+          {/* U — upper right */}
+          <circle cx="154.3" cy="159.5" r="8.5" fill="#82b8f0" />
+          {/* B — lower right */}
+          <circle cx="142" cy="197.5" r="8.5" fill="#9c8fa8" />
+          {/* R — lower left */}
+          <circle cx="102" cy="197.5" r="8.5" fill="#e87f5d" />
+          {/* G — upper left */}
+          <circle cx="89.7" cy="159.5" r="8.5" fill="#74c485" />
+        </g>
+      </svg>
+    </div>
+  );
+}
+
+/**
+ * Centralized MTG card artwork `<img>` that shows `<MtgCardBack loading />` until the image finishes loading,
+ * immediately reveals already-cached images without flashing, and fades in smoothly once decoded.
+ */
+export function CardArtworkImg({
+  src,
+  alt,
+  loading = "lazy",
+  imgClassName = "h-full w-full scale-[1.008] object-cover",
+  onError,
+  fallback,
+}: {
+  src: string | null | undefined;
+  alt: string;
+  loading?: "eager" | "lazy";
+  imgClassName?: string;
+  onError?: () => void;
+  fallback?: ReactNode;
+}) {
+  const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setLoaded(false);
+    setFailed(false);
+  }, [src]);
+
+  const imgRef = useCallback((el: HTMLImageElement | null) => {
+    if (el && el.complete && el.naturalWidth > 0) {
+      setLoaded(true);
+    }
+  }, []);
+
+  if (!src) {
+    return <MtgCardBack loading />;
+  }
+
+  if (failed) {
+    return <>{fallback ?? <MtgCardBack loading={false} />}</>;
+  }
+
+  return (
+    <span className="relative block h-full w-full">
+      {!loaded && (
+        <MtgCardBack loading className="pointer-events-none absolute inset-0 rounded-none" />
+      )}
+      <img
+        ref={imgRef}
+        src={src}
+        alt={alt}
+        loading={loading}
+        decoding="async"
+        onLoad={() => setLoaded(true)}
+        onError={() => {
+          if (onError) {
+            onError();
+          } else {
+            setFailed(true);
+          }
+        }}
+        className={cn(
+          "transition-opacity duration-200",
+          loaded ? "opacity-100" : "opacity-0",
+          imgClassName
+        )}
+      />
+    </span>
+  );
+}
+
+/**
  * Centralized 3D animated card artwork renderer supporting both single- and double-faced MTG cards.
  * - `sizing="aspect"` fills an `aspect-[488/680]` grid tile.
  * - `sizing="intrinsic"` wraps an invisible sizer `<img>` so modal/lightbox bounds match the exact aspect ratio at any viewport height.
@@ -856,23 +1003,19 @@ export function FlipCardArt({
   dataCardKey?: string;
   children?: ReactNode;
 }) {
-  const [frontFailed, setFrontFailed] = useState(false);
-  const [backFailed, setBackFailed] = useState(false);
   const hasBackFace = Boolean(backUrl);
 
-  useEffect(() => {
-    setFrontFailed(false);
-  }, [frontUrl]);
-
-  useEffect(() => {
-    setBackFailed(false);
-  }, [backUrl]);
-
   const faceButtonCls = cn(
-    "block h-full w-full overflow-hidden bg-muted transition-shadow duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+    "block h-full w-full overflow-hidden bg-[#14110f] transition-shadow duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
     roundedClass,
     ringClass,
     buttonClassName
+  );
+
+  const fallbackText = (
+    <span className="flex h-full w-full items-center justify-center bg-muted p-4 text-center text-sm font-semibold text-muted-foreground">
+      {name}
+    </span>
   );
 
   const scene = (
@@ -887,25 +1030,16 @@ export function FlipCardArt({
           onClick={onClick}
           className={faceButtonCls}
         >
-          {frontUrl && !frontFailed ? (
-            <img
+          {frontUrl ? (
+            <CardArtworkImg
               src={frontUrl}
               alt={name}
               loading={imgLoading}
-              decoding="async"
-              onError={() => {
-                if (onFrontError) {
-                  onFrontError();
-                } else {
-                  setFrontFailed(true);
-                }
-              }}
-              className="h-full w-full scale-[1.008] object-cover"
+              onError={onFrontError}
+              fallback={fallbackText}
             />
           ) : (
-            <span className="flex h-full w-full items-center justify-center p-4 text-center text-sm font-semibold text-muted-foreground">
-              {name}
-            </span>
+            fallbackText
           )}
         </button>
       </div>
@@ -921,26 +1055,13 @@ export function FlipCardArt({
             onClick={onClick}
             className={faceButtonCls}
           >
-            {!backFailed ? (
-              <img
-                src={backUrl}
-                alt={`${name} (back face)`}
-                loading="lazy"
-                decoding="async"
-                onError={() => {
-                  if (onBackError) {
-                    onBackError();
-                  } else {
-                    setBackFailed(true);
-                  }
-                }}
-                className="h-full w-full scale-[1.008] object-cover"
-              />
-            ) : (
-              <span className="flex h-full w-full items-center justify-center p-4 text-center text-sm font-semibold text-muted-foreground">
-                {name}
-              </span>
-            )}
+            <CardArtworkImg
+              src={backUrl}
+              alt={`${name} (back face)`}
+              loading="lazy"
+              onError={onBackError}
+              fallback={fallbackText}
+            />
           </button>
         </div>
       )}
@@ -957,6 +1078,8 @@ export function FlipCardArt({
           <img
             src={frontUrl}
             alt=""
+            width={488}
+            height={680}
             aria-hidden="true"
             className={cn("pointer-events-none block select-none opacity-0", roundedClass, sizerClassName)}
           />

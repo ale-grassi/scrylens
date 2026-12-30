@@ -45,6 +45,7 @@ import { GridCardTile, UNIFIED_CARD_GRID_CLS } from "@/components/CardGrid";
 import { CardName, useCardPreview } from "@/components/CardHoverPreview";
 import {
   BracketBadge,
+  CardArtworkImg,
   CardSignalBadge,
   DeckToggleButton,
   SaveCardButton,
@@ -1328,19 +1329,19 @@ export function DeckGapsView({
                       }}
                       onPointerLeave={() => preview?.hidePreview()}
                       title={`Inspect ${cmdr.name}`}
-                      className="mtg-card-radius relative aspect-[488/680] w-16 overflow-hidden border border-border/80 bg-muted shadow-md transition-transform hover:z-10 hover:scale-105 sm:w-[74px]"
+                      className="mtg-card-radius relative aspect-[488/680] w-16 overflow-hidden border border-border/80 bg-[#14110f] shadow-md transition-transform hover:z-10 hover:scale-105 sm:w-[74px]"
                     >
-                      {cmdr.image_url ? (
-                        <img
-                          src={smallImageUrl(cmdr.image_url) || cmdr.image_url}
-                          alt={cmdr.name}
-                          className="h-full w-full scale-[1.015] object-cover"
-                        />
-                      ) : (
-                        <span className="flex h-full items-center justify-center p-1 text-center text-[10px] font-medium">
-                          {cmdr.name}
-                        </span>
-                      )}
+                      <CardArtworkImg
+                        src={cmdr.image_url ? smallImageUrl(cmdr.image_url) || cmdr.image_url : null}
+                        alt={cmdr.name}
+                        loading="eager"
+                        imgClassName="h-full w-full scale-[1.015] object-cover"
+                        fallback={
+                          <span className="flex h-full w-full items-center justify-center bg-muted p-1 text-center text-[10px] font-medium">
+                            {cmdr.name}
+                          </span>
+                        }
+                      />
                     </button>
                   ))}
                 </div>

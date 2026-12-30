@@ -1,20 +1,20 @@
 import { memo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
-import { Skeleton } from "@/components/ui/skeleton";
 import { useCardPreview } from "@/components/CardHoverPreview";
 import {
   CARD_OVERLAY_BAR_BASE_CLS,
   CARD_RESTING_STRIP_CLS,
   CARD_SAVED_RING_CLS,
   CARD_SAVED_RING_SUBTLE_CLS,
+  CardArtworkImg,
   CardFlipButton,
   CardSignalBadges,
   DeckToggleButton,
   FlipCardArt,
   FunctionalTagBadge,
   hasCardSignalBadges,
-  MTG_CARD_RADIUS_CLS,
+  MtgCardBack,
   SaveCardButton,
   SimilarCardButton,
 } from "@/components/CardVisuals";
@@ -198,17 +198,14 @@ export function ListCardRow({
           }
         }}
         onPointerLeave={() => preview?.hidePreview()}
-        className="mtg-card-radius aspect-[488/680] w-14 overflow-hidden bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="mtg-card-radius aspect-[488/680] w-14 overflow-hidden bg-[#14110f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        {thumb && (
-          <img
-            src={thumb}
-            alt={card.name}
-            loading={index >= 12 ? "lazy" : "eager"}
-            decoding="async"
-            className="h-full w-full scale-[1.015] object-cover"
-          />
-        )}
+        <CardArtworkImg
+          src={thumb}
+          alt={card.name}
+          loading={index >= 12 ? "lazy" : "eager"}
+          imgClassName="h-full w-full scale-[1.015] object-cover"
+        />
       </button>
 
       <div className="min-w-0 space-y-1.5">
@@ -277,7 +274,7 @@ export function CardGridSkeleton({ count = 12 }: { count?: number }) {
   return (
     <div className={UNIFIED_CARD_GRID_CLS}>
       {Array.from({ length: count }).map((_, i) => (
-        <Skeleton key={i} className={cn("aspect-[488/680] w-full", MTG_CARD_RADIUS_CLS)} />
+        <MtgCardBack key={i} loading className="ring-1 ring-border/60 shadow-sm" />
       ))}
     </div>
   );
