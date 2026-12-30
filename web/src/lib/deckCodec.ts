@@ -86,11 +86,11 @@ export const SEARCH_DEFAULTS: SearchState = {
   releasedAfter: "",
   sort: "rrf",
   noGc: false,
-  noLands: false,
+  noLands: true,
   no2c: false,
   newOnly: false,
   noPop: false,
-  useDeck: false,
+  useDeck: true,
   boost: false,
 };
 
@@ -222,16 +222,25 @@ export function readStateFromUrl(): {
   next.releasedAfter = sanitizeIsoDate(params.get("after"));
   if (params.get("sort")) next.sort = params.get("sort")!;
   if (params.get("nogc") === "1") next.noGc = true;
-  if (params.get("nolands") === "1") next.noLands = true;
+  if (params.get("nolands") === "0") next.noLands = false;
+  else if (params.get("nolands") === "1") next.noLands = true;
   if (params.get("no2c") === "1") next.no2c = true;
   if (params.get("new") === "1") next.newOnly = true;
   if (params.get("nopop") === "1") next.noPop = true;
-  if (params.get("deck") === "1") next.useDeck = true;
+  next.useDeck = true;
   if (params.get("boost") === "1") next.boost = true;
 
   const rawTab = params.get("tab");
   const explicitTab: TabId | null =
-    rawTab === "deck" ? "deck" : rawTab === "discover" || rawTab === "similar" || rawTab === "tags" ? "discover" : null;
+    rawTab === "overview" || rawTab === "deck"
+      ? "overview"
+      : rawTab === "cards"
+      ? "cards"
+      : rawTab === "combos"
+      ? "combos"
+      : rawTab === "upgrades" || rawTab === "discover" || rawTab === "similar" || rawTab === "tags"
+      ? "upgrades"
+      : null;
   const legacyTagsOpen = rawTab === "tags";
   const rawView = params.get("view");
   const viewParam: ViewMode | null = rawView === "list" || rawView === "grid" ? rawView : null;
@@ -247,7 +256,7 @@ export function writeStateToUrl(
   push = false
 ): void {
   const params = new URLSearchParams();
-  if (activeTab !== "discover") params.set("tab", activeTab);
+  if (activeTab !== "overview") params.set("tab", activeTab);
   if (state.q) params.set("q", state.q);
   if (state.tags.length) params.set("tags", state.tags.join(","));
   if (state.any.length) params.set("any", state.any.map((g) => g.join(",")).join(";"));
@@ -256,7 +265,6 @@ export function writeStateToUrl(
   if (state.edhrec.length) params.set("edh", state.edhrec.join(";"));
   if (state.rx) params.set("rx", state.rx);
   if (state.name) params.set("name", state.name);
-  if (state.ci) params.set("ci", state.ci);
   if (state.mvMin) params.set("mv_min", state.mvMin);
   if (state.mv) params.set("mv", state.mv);
   if (state.powerMin) params.set("pmin", state.powerMin);
@@ -268,11 +276,10 @@ export function writeStateToUrl(
   if (state.releasedAfter) params.set("after", state.releasedAfter);
   if (state.sort && state.sort !== "rrf") params.set("sort", state.sort);
   if (state.noGc) params.set("nogc", "1");
-  if (state.noLands) params.set("nolands", "1");
+  if (!state.noLands) params.set("nolands", "0");
   if (state.no2c) params.set("no2c", "1");
   if (state.newOnly) params.set("new", "1");
   if (state.noPop) params.set("nopop", "1");
-  if (state.useDeck) params.set("deck", "1");
   if (state.boost) params.set("boost", "1");
   if (viewMode === "list") params.set("view", "list");
 

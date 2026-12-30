@@ -11,12 +11,14 @@ import {
   List,
   Loader2,
   Moon,
+  Pencil,
   Search,
   SlidersHorizontal,
   Sparkles,
   Sun,
   Tag,
   X,
+  Zap,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -41,7 +43,7 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Toaster } from "@/components/ui/sonner";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AskAiDialog } from "@/components/AskAiDialog";
 import { CardDetailModal } from "@/components/CardDetailModal";
@@ -61,7 +63,6 @@ import {
   EXCLUDABLE_TYPES,
   parseFiniteNumber,
   readStateFromUrl,
-  resolveCiAlias,
   sanitizeIsoDate,
   sanitizeNumParam,
   SEARCH_DEFAULTS,
@@ -99,43 +100,16 @@ const THEME_KEY = "scrylens-theme-v1";
 const LAST_DECK_KEY = "scrylens-last-deck-v1";
 const DISCOVER_PAGE_SIZE = 48;
 
-const STARTER_EXAMPLES: { label: string; patch: Partial<SearchState> }[] = [
-  {
-    label: "Second-draw drain (Esper)",
-    patch: { q: "whenever you draw your second card each turn each opponent loses life", ci: "WUB" },
-  },
-  { label: "Asymmetric wipes ≤5", patch: { tags: ["sweeper"], mv: "5", noGc: true } },
-  { label: "Draw-punishers", patch: { tags: ["draw-hate"], noGc: true } },
-  { label: "Draw-token sleepers", patch: { q: "create a creature token whenever you draw a card", sort: "sleeper" } },
-  { label: "Fast ramp ≤2", patch: { tags: ["ramp"], notTags: ["spot-removal"], mv: "2", noLands: true, noGc: true } },
-];
-
 const DECK_UPGRADE_CHIPS: { label: string; patch: Partial<SearchState> }[] = [
-  { label: "Creatures", patch: { type: "creature", tags: [], mv: "", newOnly: false, sort: "rrf" } },
-  { label: "Card Draw", patch: { type: "", tags: ["draw-engine"], mv: "", newOnly: false, sort: "rrf" } },
-  { label: "Removal", patch: { type: "", tags: ["spot-removal"], mv: "", newOnly: false, sort: "rrf" } },
-  { label: "Board Wipes", patch: { type: "", tags: ["sweeper"], mv: "", newOnly: false, sort: "rrf" } },
-  { label: "Ramp ≤3", patch: { type: "", tags: ["ramp"], mv: "3", newOnly: false, sort: "rrf" } },
-  { label: "New Releases", patch: { type: "", tags: [], mv: "", newOnly: true, sort: "newest" } },
+  { label: "All Upgrades", patch: { q: "", type: "", tags: [], notTags: [], mv: "", newOnly: false, noLands: true, sort: "rrf" } },
+  { label: "Creatures", patch: { type: "creature", tags: [], notTags: [], mv: "", newOnly: false, noLands: true, sort: "rrf" } },
+  { label: "Card Draw", patch: { type: "", tags: ["draw-engine"], notTags: [], mv: "", newOnly: false, noLands: true, sort: "rrf" } },
+  { label: "Ramp ≤3", patch: { type: "", tags: ["ramp"], notTags: ["spot-removal"], mv: "3", newOnly: false, noLands: true, sort: "rrf" } },
+  { label: "Removal", patch: { type: "", tags: ["spot-removal"], notTags: [], mv: "", newOnly: false, noLands: true, sort: "rrf" } },
+  { label: "Board Wipes", patch: { type: "", tags: ["sweeper"], notTags: [], mv: "", newOnly: false, noLands: true, sort: "rrf" } },
+  { label: "Underplayed Gems", patch: { type: "", tags: [], notTags: [], mv: "", newOnly: false, noLands: true, sort: "sleeper" } },
+  { label: "New Releases", patch: { type: "", tags: [], notTags: [], mv: "", newOnly: true, noLands: true, sort: "newest" } },
 ];
-
-const PIP_STYLES: Record<string, string> = {
-  W: "border-[#f2e8b8] bg-[#f2e8b8] text-[#1a1812] shadow-sm",
-  U: "border-[#5da9ff] bg-[#5da9ff] text-[#071321] shadow-sm",
-  B: "border-[#c29dff] bg-[#9b72cf] text-white shadow-sm",
-  R: "border-[#ff8570] bg-[#e8634d] text-white shadow-sm",
-  G: "border-[#48b863] bg-[#48b863] text-[#06180a] shadow-sm",
-  C: "border-[#d6dce6] bg-[#c2c8d1] text-[#11151c] shadow-sm",
-};
-
-const PIP_NAMES: Record<string, string> = {
-  W: "White",
-  U: "Blue",
-  B: "Black",
-  R: "Red",
-  G: "Green",
-  C: "Colorless",
-};
 
 function loadSavedView(): ViewMode {
   try {
@@ -171,7 +145,8 @@ export function App() {
   const triage = useTriageStore();
 
   const [theme, setTheme] = useState<"dark" | "light">(loadSavedTheme);
-  const [activeTab, setActiveTab] = useState<TabId>("discover");
+  const [activeTab, setActiveTab] = useState<TabId>("overview");
+  const [deckEditorOpen, setDeckEditorOpen] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>(loadSavedView);
   const [triageOpen, setTriageOpen] = useState(false);
   const [askAiOpen, setAskAiOpen] = useState(false);
@@ -191,7 +166,6 @@ export function App() {
   const [draftEdhrec, setDraftEdhrec] = useState("");
   const [draftName, setDraftName] = useState("");
   const [draftRx, setDraftRx] = useState("");
-  const [draftCi, setDraftCi] = useState("");
   const [draftMvMin, setDraftMvMin] = useState("");
   const [draftPowerMin, setDraftPowerMin] = useState("");
   const [draftPowerMax, setDraftPowerMax] = useState("");
@@ -271,7 +245,6 @@ export function App() {
     setDraftEdhrec(s.edhrec.join("; "));
     setDraftName(s.name);
     setDraftRx(s.rx);
-    setDraftCi(s.ci);
     setDraftMvMin(s.mvMin);
     setDraftPowerMin(s.powerMin);
     setDraftPowerMax(s.powerMax);
@@ -292,7 +265,6 @@ export function App() {
       edhrec: splitList(draftEdhrec, ";").slice(0, MAX_EDHREC_PAGES),
       name: draftName.trim(),
       rx: draftRx.trim(),
-      ci: draftCi.trim(),
       mvMin: sanitizeNumParam(draftMvMin, { min: 0 }),
       powerMin: sanitizeNumParam(draftPowerMin),
       powerMax: sanitizeNumParam(draftPowerMax),
@@ -308,7 +280,6 @@ export function App() {
       draftEdhrec,
       draftName,
       draftRx,
-      draftCi,
       draftMvMin,
       draftPowerMin,
       draftPowerMax,
@@ -354,7 +325,15 @@ export function App() {
       const t0 = performance.now();
 
       const activeDeck = deckOverride !== undefined ? deckOverride : committedDeckRef.current;
-      const useDeck = Boolean(st.useDeck && activeDeck?.text);
+      // Deck-first architecture: Find Upgrades ALWAYS requires a loaded Commander deck
+      if (!activeDeck?.text) {
+        setDiscoverLoading(false);
+        setDiscoverLoadingLabel("");
+        setDiscoverItems([]);
+        setDiscoverMeta(null);
+        return;
+      }
+      const useDeck = true;
 
       // Fetch any requested EDHREC pages on the main thread (CORS *, capped, deduped by resolved page)
       const fetchedEdhrec: EdhrecPageData[] = [];
@@ -407,20 +386,22 @@ export function App() {
       const pMaxVal = parseFiniteNumber(st.powerMax);
       const tMinVal = parseFiniteNumber(st.toughMin);
 
+      const effectiveExcludeLands = st.type === "land" ? null : st.noLands ? true : null;
+
       const payload = {
         concept: st.q || null,
         tags: st.tags.length ? st.tags : null,
         any_tags: st.any.length ? st.any : null,
         not_tags: st.notTags.length ? st.notTags : null,
         like: st.like.length ? st.like : null,
-        for_deck_text: useDeck && activeDeck ? activeDeck.text : null,
-        combo_deck_text: activeDeck ? activeDeck.text : null,
-        exclude_two_card_combos: Boolean(st.no2c && activeDeck),
+        for_deck_text: useDeck ? activeDeck.text : null,
+        combo_deck_text: activeDeck.text,
+        exclude_two_card_combos: Boolean(st.no2c),
         edhrec: fetchedEdhrec.length ? fetchedEdhrec : null,
         edhrec_top: 60,
         oracle_regex: st.rx || null,
         name_contains: st.name || null,
-        ci: st.ci || null,
+        ci: activeDeck.report.color_identity || null,
         mv_min: mvMinVal,
         mv_max: mvMaxVal,
         power_min: pMinVal,
@@ -431,7 +412,7 @@ export function App() {
         trigger_subject: st.trig || null,
         released_after: sanitizeIsoDate(st.releasedAfter) || null,
         no_gc: st.noGc,
-        exclude_lands: st.noLands ? true : null,
+        exclude_lands: effectiveExcludeLands,
         new_only: st.newOnly,
         no_pop_tiebreak: st.noPop,
         strict_structured: !st.boost,
@@ -618,17 +599,17 @@ export function App() {
           lastAppliedHashRef.current = "";
         }
         runDeckCombos(finalText);
-        // Reset inherited color identity cleanly when switching to a different deck (U3)
-        if (!fromHash && (searchRef.current.useDeck || searchRef.current.no2c)) {
-          const nextSearch =
-            prevCi && searchRef.current.ci === prevCi && rep.color_identity !== prevCi
-              ? { ...searchRef.current, ci: rep.color_identity || "" }
-              : searchRef.current;
-          if (nextSearch !== searchRef.current) {
-            setSearchState(nextSearch);
-            syncDraftsFromState(nextSearch);
-          }
-          executeDiscover(nextSearch, discoverLimit, { deckOverride: committed });
+        // Load Synergy-192 v3 & pre-warm deck-matched Find Upgrades immediately so switching tabs is instant!
+        engine.loadSynergyBackground();
+        if (!fromHash) {
+          const bracketLevel = rep.bracket?.level ?? 2;
+          const deckChanged = prevCi !== (rep.color_identity || "");
+          const nextSearch: SearchState = deckChanged
+            ? { ...SEARCH_DEFAULTS, noGc: bracketLevel < 4, noLands: true, useDeck: true }
+            : { ...searchRef.current, useDeck: true };
+          setSearchState(nextSearch);
+          syncDraftsFromState(nextSearch);
+          executeDiscover(nextSearch, DISCOVER_PAGE_SIZE, { deckOverride: committed });
         }
         return { ok: true, err: null, deck: committed };
       } catch (err) {
@@ -649,7 +630,7 @@ export function App() {
       const hash = window.location.hash || "";
       if (!hash.startsWith("#deck=")) return { attempted: false, ok: false, deck: null as CommittedDeck | null };
       if (!force && hash === lastAppliedHashRef.current && committedDeckRef.current) {
-        if (switchTab) setActiveTab("deck");
+        if (switchTab) setActiveTab("overview");
         return { attempted: true, ok: true, deck: committedDeckRef.current };
       }
       try {
@@ -657,7 +638,7 @@ export function App() {
         lastAppliedHashRef.current = hash;
         lastHashDeckRef.current = txt.trim();
         setDeckText(txt);
-        if (switchTab) setActiveTab("deck");
+        if (switchTab) setActiveTab("overview");
         const res = await analyzeDeckText(txt, { fromHash: true });
         return { attempted: true, ok: res.ok, deck: res.deck };
       } catch (err) {
@@ -705,21 +686,30 @@ export function App() {
           // ignore storage errors
         }
       }
-      const targetTab: TabId = explicitTab ?? (hashRes.attempted ? "deck" : "discover");
+      const targetTab: TabId = explicitTab ?? "overview";
       setActiveTab(targetTab);
 
-      await executeDiscover(next, DISCOVER_PAGE_SIZE, {
-        clearError: !(hashRes.attempted && !hashRes.ok),
-        deckOverride: restoredDeck,
-      });
-      // Silently load our custom built-in Synergy model in the background after initial paint
-      engine.loadSynergyBackground();
+      if (restoredDeck) {
+        const bracketLevel = restoredDeck.report.bracket?.level ?? 2;
+        const bootSearch: SearchState =
+          !window.location.search && !next.q && next.tags.length === 0
+            ? { ...next, noGc: bracketLevel < 4, noLands: true, useDeck: true }
+            : { ...next, useDeck: true };
+        setSearchState(bootSearch);
+        syncDraftsFromState(bootSearch);
+        await executeDiscover(bootSearch, DISCOVER_PAGE_SIZE, {
+          clearError: !(hashRes.attempted && !hashRes.ok),
+          deckOverride: restoredDeck,
+        });
+        // Silently load our custom built-in Synergy-192 v3 model in the background
+        engine.loadSynergyBackground();
+      }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine.readyCount]);
 
   onSynergyReadyRef.current = () => {
-    if (activeTab === "discover" && searchRef.current.useDeck && committedDeckRef.current) {
+    if (committedDeckRef.current) {
       executeDiscover(searchRef.current, discoverLimit);
     }
   };
@@ -745,7 +735,7 @@ export function App() {
         next.like = splitList(simParam, ";");
       }
       const hasDeckHash = (window.location.hash || "").startsWith("#deck=");
-      const tab: TabId = explicitTab ?? (hasDeckHash ? "deck" : "discover");
+      const tab: TabId = explicitTab ?? "overview";
       setActiveTab(tab);
       if (next.like.length > 0) setSimilarBarOpen(true);
       if (legacyTagsOpen) setTagsDialogOpen(true);
@@ -753,12 +743,12 @@ export function App() {
       syncDraftsFromState(next);
       setDiscoverLimit(DISCOVER_PAGE_SIZE);
       if (!engine.isReady) {
-        if (tab === "discover") pendingRunRef.current = "discover";
+        if (tab === "upgrades") pendingRunRef.current = "discover";
         return;
       }
-      if (tab === "deck" && hasDeckHash) {
-        loadDeckFromHash({ switchTab: true });
-      } else if (tab === "discover") {
+      if (hasDeckHash) {
+        loadDeckFromHash({ switchTab: !explicitTab });
+      } else if (tab === "upgrades" && committedDeckRef.current) {
         executeDiscover(next, DISCOVER_PAGE_SIZE);
       }
     };
@@ -775,7 +765,7 @@ export function App() {
     };
   }, [engine.isReady, executeDiscover, loadDeckFromHash, syncDraftsFromState]);
 
-  // Global `/` shortcut to focus Discover search input (or Tag dialog input when open)
+  // Global `/` shortcut to focus Find Upgrades search input (or Tag dialog input when open)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || modalOpen) return;
@@ -784,7 +774,7 @@ export function App() {
       if (e.key === "/") {
         e.preventDefault();
         if (tagsDialogOpen) tagsInputRef.current?.focus();
-        else if (activeTab === "discover") conceptInputRef.current?.focus();
+        else if (committedDeckRef.current && activeTab === "upgrades") conceptInputRef.current?.focus();
       }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -845,9 +835,12 @@ export function App() {
   };
 
   const handleTabChange = (nextTab: string) => {
-    if (nextTab !== "discover" && nextTab !== "deck") return;
+    if (nextTab !== "overview" && nextTab !== "cards" && nextTab !== "combos" && nextTab !== "upgrades") return;
     setActiveTab(nextTab);
     writeStateToUrl(search, nextTab, viewMode, [], false);
+    if (nextTab === "upgrades" && committedDeckRef.current && !hasSearchedOnceRef.current && engine.isReady) {
+      executeDiscover(searchRef.current, DISCOVER_PAGE_SIZE);
+    }
   };
 
   const jumpToSimilar = useCallback(
@@ -863,11 +856,11 @@ export function App() {
           edhrec: [],
           rx: "",
           name: "",
-          useDeck: false,
+          useDeck: true,
           noLands: true,
           sort: "rrf",
         },
-        { push: true, tab: "discover" }
+        { push: true, tab: "upgrades" }
       );
     },
     [updateSearch]
@@ -878,7 +871,7 @@ export function App() {
       const cur = searchRef.current;
       const nextTags = cur.tags.includes(slug) ? cur.tags : [...cur.tags, slug];
       setTagsDialogOpen(false);
-      updateSearch({ tags: nextTags }, { push: true, tab: "discover" });
+      updateSearch({ tags: nextTags }, { push: true, tab: "upgrades" });
     },
     [updateSearch]
   );
@@ -886,7 +879,7 @@ export function App() {
   const searchOnlyTag = useCallback(
     (slug: string) => {
       setTagsDialogOpen(false);
-      updateSearch({ tags: [slug] }, { reset: true, push: true, tab: "discover" });
+      updateSearch({ tags: [slug] }, { reset: true, push: true, tab: "upgrades" });
     },
     [updateSearch]
   );
@@ -907,20 +900,6 @@ export function App() {
     },
     [discoverItems]
   );
-
-  const handlePipToggle = (col: string) => {
-    const resolved = resolveCiAlias(draftCi);
-    let nextCi = "";
-    if (col === "C") {
-      nextCi = resolved === "C" ? "" : "C";
-    } else {
-      const set = new Set(resolved === "C" ? [] : resolved.split("").filter((c) => "WUBRG".includes(c)));
-      if (set.has(col)) set.delete(col);
-      else set.add(col);
-      nextCi = ["W", "U", "B", "R", "G"].filter((c) => set.has(c)).join("");
-    }
-    updateSearch({ ci: nextCi }, { push: false });
-  };
 
   const handleLoadDeckFile = async (text: string, filename?: string, preferredTitle?: string): Promise<string | null> => {
     setDeckText(text);
@@ -952,7 +931,7 @@ export function App() {
     const appended = names.map((nm) => `1 ${nm}`).join("\n");
     const nextText = `${prevText.trimEnd()}\n${appended}`;
     setDeckText(nextText);
-    setActiveTab("deck");
+    setActiveTab("overview");
     const res = await analyzeDeckText(nextText);
     if (res.ok) {
       toast.success(`Added ${names.length} saved card${names.length === 1 ? "" : "s"} to My Deck for testing.`, {
@@ -984,13 +963,17 @@ export function App() {
   const handleClearDeck = () => {
     deckAnalysisSeqRef.current += 1;
     combosSeqRef.current += 1;
-    const prevCi = committedDeckRef.current?.report.color_identity || "";
     setDeckText("");
     setCommittedDeck(null);
     setActiveDeckId(null);
     setDeckCombos(null);
     setCombosLoading(false);
     setCombosError("");
+    setDiscoverItems([]);
+    setDiscoverMeta(null);
+    setHasSearchedOnce(false);
+    setActiveTab("overview");
+    setDeckEditorOpen(false);
     committedDeckRef.current = null;
     lastHashDeckRef.current = null;
     lastAppliedHashRef.current = "";
@@ -1000,36 +983,23 @@ export function App() {
       // ignore
     }
     clearDeckHashFromUrl();
-    if (search.useDeck || search.no2c) {
-      updateSearch(
-        {
-          useDeck: false,
-          no2c: false,
-          ...(prevCi && search.ci === prevCi ? { ci: "" } : {}),
-        },
-        { push: false }
-      );
-    } else if (discoverItems.some((c) => c.two_card_combo_with && c.two_card_combo_with.length > 0)) {
-      executeDiscover(searchRef.current, discoverLimit, { deckOverride: null });
-    }
+    writeStateToUrl(SEARCH_DEFAULTS, "overview", viewMode, [], false);
   };
 
   const handleApplyGapQuery = (q: GapQuerySpec) => {
-    const hasCmdr = Boolean(committedDeck && committedDeck.report.commanders.length > 0);
     updateSearch(
       {
         tags: q.tags_all || [],
         any: q.any_tag_groups || [],
-        ci: hasCmdr ? q.ci || "" : "",
         mv: q.mv_max != null ? String(q.mv_max) : "",
         type: q.card_types?.[0] || "",
         noGc: Boolean(q.no_gc),
         noLands: Boolean(q.exclude_lands),
-        useDeck: Boolean(committedDeck),
+        useDeck: true,
         boost: false,
         sort: "rrf",
       },
-      { reset: true, push: true, tab: "discover" }
+      { reset: true, push: true, tab: "upgrades" }
     );
   };
 
@@ -1044,18 +1014,16 @@ export function App() {
       engine.setEngineError("Analyze a decklist first.");
       return;
     }
-    // Only hide Game Changers by default for Bracket 1-3 decks; Bracket 4-5 decks can run Game Changers freely (Opus 2)
     const bracketLevel = deck.report.bracket?.level ?? 2;
     updateSearch(
       {
-        ci: deck.report.color_identity || "",
         noGc: bracketLevel < 4,
         noLands: true,
         newOnly,
         useDeck: true,
         sort: sortMode,
       },
-      { reset: true, push: true, tab: "discover" }
+      { reset: true, push: true, tab: "upgrades" }
     );
   };
 
@@ -1078,14 +1046,13 @@ export function App() {
     const bracketLevel = deck.report.bracket?.level ?? 2;
     updateSearch(
       {
-        ci: deck.report.color_identity || "",
         edhrec: [spec],
         useDeck: true,
         noGc: bracketLevel < 4,
         noLands: true,
         sort: "rrf",
       },
-      { reset: true, push: true, tab: "discover" }
+      { reset: true, push: true, tab: "upgrades" }
     );
   };
 
@@ -1097,7 +1064,7 @@ export function App() {
     const nextEdh = matchesCurrent
       ? search.edhrec.filter((x) => !edhrecSpecsMatch(x, spec))
       : [...search.edhrec, spec].slice(0, MAX_EDHREC_PAGES);
-    updateSearch({ edhrec: nextEdh }, { push: true, tab: "discover" });
+    updateSearch({ edhrec: nextEdh }, { push: true, tab: "upgrades" });
   };
 
   const openModalFrom = (source: "discover" | "custom", idx: number, trigger: HTMLElement | null, customList?: CardHit[]) => {
@@ -1145,10 +1112,9 @@ export function App() {
     }
   };
 
-  // Active filter pills + advanced count
+  // Active filter pills (omits permanent deck defaults like color identity & synergy matching!)
   const activePills = useMemo(() => {
     const list: { key: string; label: string; clear: () => void }[] = [];
-    if (search.ci) list.push({ key: "ci", label: `Colors: ${search.ci}`, clear: () => updateSearch({ ci: "" }) });
     for (const t of search.tags) {
       list.push({
         key: `t-${t}`,
@@ -1224,23 +1190,17 @@ export function App() {
       });
     }
     if (search.noGc) list.push({ key: "nogc", label: "No Game Changers", clear: () => updateSearch({ noGc: false }) });
-    if (search.noLands) list.push({ key: "nolands", label: "No Lands", clear: () => updateSearch({ noLands: false }) });
-    if (search.no2c && committedDeck) {
+    if (!search.noLands && search.type !== "land") {
+      list.push({ key: "inclands", label: "Including Lands", clear: () => updateSearch({ noLands: true }) });
+    }
+    if (search.no2c) {
       list.push({ key: "no2c", label: "No 2-card combos", clear: () => updateSearch({ no2c: false }) });
     }
     if (search.newOnly) list.push({ key: "new", label: "First printings", clear: () => updateSearch({ newOnly: false }) });
     if (search.noPop) list.push({ key: "nopop", label: "Ignore popularity", clear: () => updateSearch({ noPop: false }) });
-    if (search.useDeck && committedDeck) {
-      const cmdrName = committedDeck.report.commanders[0]?.split(",")[0] || "active deck";
-      list.push({
-        key: "deck",
-        label: `Upgrades for ${cmdrName}`,
-        clear: () => updateSearch({ useDeck: false }),
-      });
-    }
     if (search.boost) list.push({ key: "boost", label: "Soft tag ranking", clear: () => updateSearch({ boost: false }) });
     return list;
-  }, [committedDeck, search, updateSearch]);
+  }, [search, updateSearch]);
 
   const advancedCount =
     search.tags.length +
@@ -1277,19 +1237,13 @@ export function App() {
   );
 
   const basicQuickFilterCount =
-    (search.ci ? 1 : 0) +
     (search.type ? 1 : 0) +
     (search.mv ? 1 : 0) +
     (search.noGc ? 1 : 0) +
-    (search.noLands ? 1 : 0) +
-    (search.no2c && committedDeck ? 1 : 0);
+    (!search.noLands ? 1 : 0) +
+    (search.no2c ? 1 : 0);
 
-  const hasActiveRankingChannel = Boolean(
-    draftQ.trim() ||
-      splitList(draftLike, ";").length > 0 ||
-      splitList(draftEdhrec, ";").length > 0 ||
-      (search.useDeck && committedDeck)
-  );
+  const hasActiveRankingChannel = Boolean(committedDeck);
   const deckCommanderEdhSpec =
     committedDeck && committedDeck.report.commanders.length > 0
       ? buildCommanderEdhrecSpec(committedDeck.report.commanders)
@@ -1299,9 +1253,8 @@ export function App() {
       (search.edhrec.some((s) => edhrecSpecsMatch(s, deckCommanderEdhSpec)) ||
         discoverMeta?.edhrecPages.some((p) => edhrecSpecsMatch(p, deckCommanderEdhSpec)))
   );
-
-  const resolvedCi = resolveCiAlias(draftCi);
-  const isColorlessPip = resolvedCi === "C";
+  const activeCommanderShort =
+    committedDeck?.report.commanders.map((c) => c.split(",")[0].split(" // ")[0]).join(" + ") || "your deck";
 
   const hasMoreDiscover =
     discoverMeta !== null &&
@@ -1357,14 +1310,9 @@ export function App() {
               Remove Power filter
             </Button>
           )}
-          {!search.boost && (search.tags.length > 0 || search.any.length > 0 || search.rx) && (search.q || search.like.length > 0 || search.useDeck) && (
+          {!search.boost && (search.tags.length > 0 || search.any.length > 0 || search.rx) && (
             <Button type="button" variant="secondary" size="sm" onClick={() => updateSearch({ boost: true })}>
               Switch tags to Boost
-            </Button>
-          )}
-          {search.ci && (
-            <Button type="button" variant="outline" size="sm" onClick={() => updateSearch({ ci: "" })}>
-              Remove color filter ({search.ci})
             </Button>
           )}
           <Button type="button" variant="ghost" size="sm" onClick={() => updateSearch({}, { reset: true })}>
@@ -1400,7 +1348,7 @@ export function App() {
             <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:flex-initial">
               <button
                 type="button"
-                onClick={() => updateSearch({}, { reset: true, push: true, tab: "discover" })}
+                onClick={() => handleTabChange("overview")}
                 className="text-lg font-extrabold tracking-tight text-foreground hover:opacity-80"
               >
                 scrylens
@@ -1433,11 +1381,37 @@ export function App() {
               </span>
             </div>
 
-            {/* Unified 2-Tab Navigation: My Deck | Discover (combines Search, Similar & Tags!) */}
-            <TabsList className="order-3 grid w-full grid-cols-2 sm:order-2 sm:w-64">
-              <TabsTrigger value="deck" data-tab="deck">My Deck</TabsTrigger>
-              <TabsTrigger value="discover" data-tab="discover">Discover</TabsTrigger>
-            </TabsList>
+            {/* Single-Row 4-Tab Deck Studio Navigation (appears cleanly once a Commander deck is loaded!) */}
+            {committedDeck && (
+              <TabsList className="order-3 grid w-full grid-cols-4 sm:order-2 sm:w-auto">
+                <TabsTrigger value="overview" data-tab="overview" className="px-2.5 text-xs sm:px-3.5 sm:text-sm">
+                  Overview
+                </TabsTrigger>
+                <TabsTrigger value="cards" data-tab="cards" className="gap-1 px-2 text-xs sm:px-3.5 sm:text-sm">
+                  <span>Decklist</span>
+                  <span className="hidden font-mono text-[11px] text-muted-foreground sm:inline">
+                    {committedDeck.report.composition.total}
+                  </span>
+                </TabsTrigger>
+                <TabsTrigger value="combos" data-tab="combos" className="gap-1 px-2 text-xs sm:px-3.5 sm:text-sm">
+                  <Zap className="hidden size-3.5 text-amber-500 sm:inline" />
+                  <span>Combos</span>
+                  {deckCombos && (
+                    <Badge
+                      variant={deckCombos.two_card_present_count > 0 ? "destructive" : "secondary"}
+                      className="h-4 px-1 text-[10px]"
+                    >
+                      {deckCombos.present_count}
+                    </Badge>
+                  )}
+                </TabsTrigger>
+                <TabsTrigger value="upgrades" data-tab="upgrades" className="gap-1 px-2 text-xs sm:px-3.5 sm:text-sm">
+                  <Sparkles className="hidden size-3.5 text-primary sm:inline" />
+                  <span className="hidden sm:inline">Find Upgrades</span>
+                  <span className="sm:hidden">Upgrades</span>
+                </TabsTrigger>
+              </TabsList>
+            )}
 
             {/* Right actions */}
             <div className="order-2 flex items-center gap-1.5 sm:order-3">
@@ -1513,110 +1487,114 @@ export function App() {
           </div>
         )}
 
-        {/* Deck Context Bar (on Discover tab): unified commander hover previews + quiet prompt when no deck is loaded */}
-        {activeTab !== "deck" &&
-          (committedDeck ? (
-            <div id="active-deck-bar" className="border-b bg-secondary/40 px-3 py-2 text-xs sm:px-6 lg:px-8">
-              <div className="flex w-full flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <strong className="flex flex-wrap items-center gap-1 text-foreground">
-                    {committedDeck.report.commanders.length > 0
-                      ? committedDeck.report.commanders.map((nm, ci) => (
-                          <span key={nm} className="inline-flex items-center gap-1">
-                            {ci > 0 && <span className="text-muted-foreground">+</span>}
-                            <CardName
-                              name={nm}
-                              onInspect={() => inspectCardNames(committedDeck.report.commanders, ci, null)}
-                              className="font-semibold"
-                            />
-                          </span>
-                        ))
-                      : "Loaded Deck"}
-                  </strong>
-                  <ManaSymbols
-                    text={committedDeck.report.color_identity.split("").map((c) => `{${c}}`).join("")}
-                  />
-                  <span className="text-muted-foreground">
-                    · {committedDeck.report.composition.total} cards
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Button
-                    type="button"
-                    variant={search.useDeck ? "secondary" : "outline"}
-                    size="sm"
-                    aria-pressed={search.useDeck}
-                    title="Rank results with Synergy-192 AI for your loaded deck, hide cards already in your deck, and filter to your commander's color identity"
-                    onClick={() =>
-                      updateSearch({
-                        useDeck: !search.useDeck,
-                        ...(!search.useDeck && committedDeck.report.color_identity
-                          ? { ci: committedDeck.report.color_identity }
-                          : {}),
-                      })
-                    }
-                    className="h-7 gap-1 text-xs"
-                  >
-                    <Sparkles className="size-3" />
-                    {search.useDeck ? "Matching My Deck ✓" : "Match My Deck"}
-                  </Button>
-                  {deckCommanderEdhSpec && (
-                    <Button
-                      type="button"
-                      variant={isDeckEdhrecActive ? "secondary" : "outline"}
-                      size="sm"
-                      aria-pressed={isDeckEdhrecActive}
-                      title="Fetch live community card picks from EDHREC.com for this commander and blend them into search results"
-                      onClick={handleToggleDeckBarEdhrec}
-                      className="h-7 gap-1 text-xs"
-                    >
-                      <Compass className="size-3" />
-                      {isDeckEdhrecActive ? "EDHREC Blended ✓" : "Include EDHREC"}
-                    </Button>
-                  )}
-                  <Button type="button" variant="ghost" size="sm" onClick={() => handleTabChange("deck")} className="h-7 px-2 text-xs">
-                    <span className="hidden sm:inline">Back to Deck</span>
-                    <span className="sm:hidden">Deck</span>
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    aria-label="Clear active deck"
-                    title="Clear active deck"
-                    onClick={handleClearDeck}
-                    className="h-7 px-2 text-xs text-muted-foreground"
-                  >
-                    <span className="hidden sm:inline">Clear</span>
-                    <X className="size-3.5 sm:hidden" />
-                  </Button>
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div
-              id="no-deck-bar"
-              className="border-b bg-muted/25 px-3 py-1.5 text-xs text-muted-foreground sm:px-6 lg:px-8"
-            >
-              <div className="flex w-full flex-wrap items-center justify-between gap-2">
-                <span>
-                  Want whole-deck synergy upgrades &amp; combo filtering?{" "}
-                  <button
-                    type="button"
-                    onClick={() => handleTabChange("deck")}
-                    className="font-medium text-foreground underline underline-offset-2 hover:text-primary"
-                  >
-                    Load your Commander deck
-                  </button>
+        {/* Compact Active Deck Context Strip on Find Upgrades (always locked to your deck's colors & Synergy-192!) */}
+        {committedDeck && activeTab === "upgrades" && (
+          <div id="active-deck-bar" className="border-b bg-secondary/40 px-3 py-2 text-xs sm:px-6 lg:px-8">
+            <div className="flex w-full flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <strong className="flex flex-wrap items-center gap-1 text-foreground">
+                  {committedDeck.report.commanders.length > 0
+                    ? committedDeck.report.commanders.map((nm, ci) => (
+                        <span key={nm} className="inline-flex items-center gap-1">
+                          {ci > 0 && <span className="text-muted-foreground">+</span>}
+                          <CardName
+                            name={nm}
+                            onInspect={() => inspectCardNames(committedDeck.report.commanders, ci, null)}
+                            className="font-semibold"
+                          />
+                        </span>
+                      ))
+                    : "Active Deck"}
+                </strong>
+                <ManaSymbols
+                  text={committedDeck.report.color_identity.split("").map((c) => `{${c}}`).join("")}
+                />
+                <Badge variant="outline" className="hidden h-5 px-1.5 text-[10px] font-medium sm:inline-flex">
+                  {effectiveBracket.label}
+                </Badge>
+                <span className="hidden text-muted-foreground md:inline">
+                  · Ranked by Synergy-192 · Current cards hidden
                 </span>
               </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {deckCommanderEdhSpec && (
+                  <Button
+                    type="button"
+                    variant={isDeckEdhrecActive ? "secondary" : "outline"}
+                    size="sm"
+                    aria-pressed={isDeckEdhrecActive}
+                    title="Fetch live community card picks from EDHREC.com for this commander and blend them into upgrade results"
+                    onClick={handleToggleDeckBarEdhrec}
+                    className="h-7 gap-1 text-xs"
+                  >
+                    <Compass className="size-3" />
+                    {isDeckEdhrecActive ? "EDHREC Blended ✓" : "Include EDHREC"}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setDeckEditorOpen(true);
+                    handleTabChange("overview");
+                  }}
+                  className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <Pencil className="size-3" />
+                  <span className="hidden sm:inline">Edit / Switch Deck</span>
+                  <span className="sm:hidden">Edit</span>
+                </Button>
+              </div>
             </div>
-          ))}
+          </div>
+        )}
 
         {/* Main Full-Width Content */}
         <main className="w-full flex-1 px-3 py-4 sm:px-6 sm:py-5 lg:px-8">
-            {/* UNIFIED DISCOVER TAB (Concept Search + Similar Cards + Scryfall Tags in one place) */}
-            <TabsContent value="discover" className="mt-0 space-y-4">
+          {/* LANDING GATE (when no deck loaded) OR DECK OVERVIEW / DECKLIST / COMBOS */}
+          {(!committedDeck || activeTab !== "upgrades") && (
+            <DeckGapsView
+              activeSection={activeTab === "cards" || activeTab === "combos" ? activeTab : "overview"}
+              onSectionChange={(sec) => handleTabChange(sec)}
+              editorOpen={deckEditorOpen}
+              onEditorOpenChange={setDeckEditorOpen}
+              deckText={deckText}
+              onDeckTextChange={setDeckText}
+              committedDeck={committedDeck}
+              deckCombos={deckCombos}
+              savedCards={triage.items}
+              savedDecks={savedDecks}
+              activeDeckId={activeDeckId}
+              engineReady={engine.isReady}
+              manifest={engine.manifest}
+              combosLoading={combosLoading}
+              combosError={combosError}
+              hasCombosManifest={Boolean(engine.manifest?.combos)}
+              onRetryCombos={() => {
+                if (committedDeck) runDeckCombos(committedDeck.text);
+              }}
+              onAnalyze={async () => {
+                const res = await analyzeDeckText(deckText);
+                return res.err;
+              }}
+              onLoadFile={handleLoadDeckFile}
+              onLoadSample={handleLoadSampleDeck}
+              onSelectSavedDeck={handleSelectSavedDeck}
+              onDeleteSavedDeck={handleDeleteSavedDeck}
+              onClearDeck={handleClearDeck}
+              onOpenAskAi={() => setAskAiOpen(true)}
+              onApplyGapQuery={handleApplyGapQuery}
+              onDeckDiscoveryShortcut={handleDeckDiscoveryShortcut}
+              onDeckEdhrecShortcut={handleDeckEdhrecShortcut}
+              onInspectRoleCards={inspectCardNames}
+              onInspectCardHits={(cards, idx, el) => openModalFrom("custom", idx, el, cards)}
+            />
+          )}
+
+          {/* FIND UPGRADES TAB (Always deck-matched with Synergy-192, commander colors locked, current cards hidden!) */}
+          {committedDeck && activeTab === "upgrades" && (
+            <div className="space-y-4">
               <Card className="p-4">
                 <form
                   onSubmit={(e) => {
@@ -1626,7 +1604,7 @@ export function App() {
                   className="space-y-3"
                   noValidate
                 >
-                  {/* Hero search bar + Unified Similar & Tags quick launchers */}
+                  {/* Hero search bar + Similar & Tags quick launchers */}
                   <div className="flex flex-col gap-2 sm:flex-row">
                     <div className="relative flex-1">
                       <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -1636,8 +1614,8 @@ export function App() {
                         type="search"
                         value={draftQ}
                         onChange={(e) => setDraftQ(e.target.value)}
-                        placeholder="Describe an effect (e.g. whenever you draw your second card each turn, opponents lose life)"
-                        aria-label="Describe a card effect or concept"
+                        placeholder={`Search upgrades for ${activeCommanderShort} (e.g. draw engine, cheap protection, blink)`}
+                        aria-label="Search upgrades for your deck"
                         className="h-10 pl-9 pr-10 text-sm [&::-webkit-search-cancel-button]:hidden"
                       />
                       {draftQ ? (
@@ -1729,44 +1707,24 @@ export function App() {
                     </div>
                   )}
 
-                  {/* Starter example chips (1-row horizontal strip on mobile so cards appear above the fold!) */}
+                  {/* Deck Upgrade Quick Chips (1-row horizontal strip on mobile so cards appear above the fold!) */}
                   <div
                     id="example-chips"
                     className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 sm:flex-wrap sm:overflow-visible sm:pb-0"
                   >
-                    {search.useDeck && committedDeck ? (
-                      <>
-                        <span className="shrink-0 text-xs font-medium text-muted-foreground">Narrow upgrades:</span>
-                        {DECK_UPGRADE_CHIPS.map((ex) => (
-                          <Button
-                            key={ex.label}
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => updateSearch({ ...ex.patch, useDeck: true }, { push: true })}
-                            className="chip-example h-6 shrink-0 rounded-full px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
-                          >
-                            {ex.label}
-                          </Button>
-                        ))}
-                      </>
-                    ) : (
-                      <>
-                        <span className="shrink-0 text-xs font-medium text-muted-foreground">Try:</span>
-                        {STARTER_EXAMPLES.map((ex) => (
-                          <Button
-                            key={ex.label}
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => updateSearch(ex.patch, { reset: true, push: true })}
-                            className="chip-example h-6 shrink-0 rounded-full px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
-                          >
-                            {ex.label}
-                          </Button>
-                        ))}
-                      </>
-                    )}
+                    <span className="shrink-0 text-xs font-medium text-muted-foreground">Upgrades:</span>
+                    {DECK_UPGRADE_CHIPS.map((ex) => (
+                      <Button
+                        key={ex.label}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => updateSearch({ ...ex.patch, useDeck: true }, { push: true })}
+                        className="chip-example h-6 shrink-0 rounded-full px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+                      >
+                        {ex.label}
+                      </Button>
+                    ))}
                   </div>
 
                   {/* Mobile compact Filters + Sort bar (keeps cards visible above the fold on phones!) */}
@@ -1796,7 +1754,7 @@ export function App() {
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="rrf">Best Match</SelectItem>
+                          <SelectItem value="rrf">Best Synergy</SelectItem>
                           <SelectItem value="sleeper">Underplayed Gems (#3,500+)</SelectItem>
                           <SelectItem value="newest">Newest Releases</SelectItem>
                           <SelectItem value="mv">Lowest Mana Cost</SelectItem>
@@ -1806,46 +1764,19 @@ export function App() {
                     </div>
                   </div>
 
-                  {/* Quick filter row (always visible on sm+ desktop; toggled cleanly on mobile) */}
+                  {/* Quick filter row (always visible on sm+ desktop; toggled cleanly on mobile — NO color pip clutter!) */}
                   <div className={cn("flex-wrap items-center gap-3", mobileQuickFiltersOpen ? "flex" : "hidden sm:flex")}>
-                    <fieldset className="m-0 flex items-center gap-2 border-0 p-0">
-                      <legend className="float-left mr-1 text-xs font-medium text-muted-foreground">
-                        Fits within
-                      </legend>
-                      <div id="ci-picker" className="flex items-center gap-1">
-                        {(["W", "U", "B", "R", "G", "C"] as const).map((col) => {
-                          const on =
-                            col === "C"
-                              ? isColorlessPip
-                              : !isColorlessPip && /^[WUBRG]+$/.test(resolvedCi) && resolvedCi.includes(col);
-                          return (
-                            <button
-                              key={col}
-                              type="button"
-                              data-color={col}
-                              aria-label={PIP_NAMES[col]}
-                              aria-pressed={on}
-                              title={col === "C" ? "Colorless only" : PIP_NAMES[col]}
-                              onClick={() => handlePipToggle(col)}
-                              className={cn(
-                                "pip inline-grid size-7 place-items-center rounded-full border text-xs font-extrabold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                                on
-                                  ? PIP_STYLES[col]
-                                  : "border-border bg-secondary text-muted-foreground hover:border-foreground/50 hover:text-foreground"
-                              )}
-                            >
-                              {col}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </fieldset>
-
                     <div className="flex items-center gap-1.5">
                       <span className="text-xs font-medium text-muted-foreground">Type</span>
                       <Select
                         value={search.type || "__any__"}
-                        onValueChange={(v) => updateSearch({ type: v === "__any__" ? "" : v })}
+                        onValueChange={(v) => {
+                          const nextType = v === "__any__" ? "" : v;
+                          updateSearch({
+                            type: nextType,
+                            ...(nextType === "land" ? { noLands: false } : {}),
+                          });
+                        }}
                       >
                         <SelectTrigger className="h-8 w-[124px] text-xs" aria-label="Card type">
                           <SelectValue />
@@ -1893,7 +1824,7 @@ export function App() {
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="rrf">Best Match</SelectItem>
+                          <SelectItem value="rrf">Best Synergy</SelectItem>
                           <SelectItem value="sleeper">Underplayed Gems (#3,500+)</SelectItem>
                           <SelectItem value="newest">Newest Releases</SelectItem>
                           <SelectItem value="mv">Lowest Mana Cost</SelectItem>
@@ -2052,36 +1983,6 @@ export function App() {
                               />
                               First printings only (skip reprints)
                             </label>
-                            <div className="space-y-1">
-                              <label
-                                className={cn(
-                                  "flex items-center gap-2 text-xs",
-                                  committedDeck ? "cursor-pointer" : "cursor-not-allowed text-muted-foreground opacity-75"
-                                )}
-                              >
-                                <Checkbox
-                                  checked={Boolean(committedDeck && search.useDeck)}
-                                  disabled={!committedDeck}
-                                  onCheckedChange={(v) => {
-                                    if (!committedDeck) return;
-                                    updateSearch({ useDeck: v === true });
-                                  }}
-                                />
-                                Match My Deck (skip current cards &amp; rank by synergy)
-                              </label>
-                              {!committedDeck && (
-                                <p className="pl-6 text-[11px] text-amber-700 dark:text-amber-400">
-                                  Load your deck first for fine-grained suggestions.{" "}
-                                  <button
-                                    type="button"
-                                    onClick={() => handleTabChange("deck")}
-                                    className="underline underline-offset-2 hover:text-foreground"
-                                  >
-                                    Load My Deck
-                                  </button>
-                                </p>
-                              )}
-                            </div>
                           </div>
                         </div>
                       </div>
@@ -2168,36 +2069,22 @@ export function App() {
                                   </p>
                                 )}
                               </div>
-                              <div className="grid grid-cols-2 gap-2">
-                                <div className="space-y-1">
-                                  <Label className="text-xs text-muted-foreground">Trigger subject</Label>
-                                  <Select
-                                    value={search.trig || "__any__"}
-                                    onValueChange={(v) => updateSearch({ trig: v === "__any__" ? "" : v })}
-                                  >
-                                    <SelectTrigger className="h-8 text-xs" aria-label="Trigger subject">
-                                      <SelectValue />
-                                    </SelectTrigger>
-                                    <SelectContent>
-                                      <SelectItem value="__any__">Any</SelectItem>
-                                      <SelectItem value="you">You</SelectItem>
-                                      <SelectItem value="opponent">Opponent</SelectItem>
-                                      <SelectItem value="any">A player / each player</SelectItem>
-                                    </SelectContent>
-                                  </Select>
-                                </div>
-                                <div className="space-y-1">
-                                  <Label htmlFor="q-ci" className="text-xs text-muted-foreground">
-                                    Color alias
-                                  </Label>
-                                  <Input
-                                    id="q-ci"
-                                    value={draftCi}
-                                    onChange={(e) => setDraftCi(e.target.value)}
-                                    placeholder="mardu, esper, C"
-                                    className="h-8 text-xs"
-                                  />
-                                </div>
+                              <div className="space-y-1">
+                                <Label className="text-xs text-muted-foreground">Trigger subject</Label>
+                                <Select
+                                  value={search.trig || "__any__"}
+                                  onValueChange={(v) => updateSearch({ trig: v === "__any__" ? "" : v })}
+                                >
+                                  <SelectTrigger className="h-8 text-xs" aria-label="Trigger subject">
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="__any__">Any</SelectItem>
+                                    <SelectItem value="you">You</SelectItem>
+                                    <SelectItem value="opponent">Opponent</SelectItem>
+                                    <SelectItem value="any">A player / each player</SelectItem>
+                                  </SelectContent>
+                                </Select>
                               </div>
                               <div className="grid grid-cols-3 gap-2">
                                 <div className="space-y-1">
@@ -2456,7 +2343,6 @@ export function App() {
                     cards={discoverItems}
                     viewMode={viewMode}
                     getRecord={triage.getRecord}
-                    deckCardKeys={deckCardKeys}
                     onOpen={handleOpenDiscoverCard}
                     onSimilar={jumpToSimilar}
                     onDecide={handleCardDecide}
@@ -2482,43 +2368,8 @@ export function App() {
                   </Button>
                 </div>
               )}
-            </TabsContent>
-
-            {/* DECK GAPS TAB */}
-            <TabsContent value="deck" className="mt-0">
-              <DeckGapsView
-                deckText={deckText}
-                onDeckTextChange={setDeckText}
-                committedDeck={committedDeck}
-                deckCombos={deckCombos}
-                savedCards={triage.items}
-                savedDecks={savedDecks}
-                activeDeckId={activeDeckId}
-                engineReady={engine.isReady}
-                manifest={engine.manifest}
-                combosLoading={combosLoading}
-                combosError={combosError}
-                hasCombosManifest={Boolean(engine.manifest?.combos)}
-                onRetryCombos={() => {
-                  if (committedDeck) runDeckCombos(committedDeck.text);
-                }}
-                onAnalyze={async () => {
-                  const res = await analyzeDeckText(deckText);
-                  return res.err;
-                }}
-                onLoadFile={handleLoadDeckFile}
-                onLoadSample={handleLoadSampleDeck}
-                onSelectSavedDeck={handleSelectSavedDeck}
-                onDeleteSavedDeck={handleDeleteSavedDeck}
-                onClearDeck={handleClearDeck}
-                onOpenAskAi={() => setAskAiOpen(true)}
-                onApplyGapQuery={handleApplyGapQuery}
-                onDeckDiscoveryShortcut={handleDeckDiscoveryShortcut}
-                onDeckEdhrecShortcut={handleDeckEdhrecShortcut}
-                onInspectRoleCards={inspectCardNames}
-                onInspectCardHits={(cards, idx, el) => openModalFrom("custom", idx, el, cards)}
-              />
-            </TabsContent>
+            </div>
+          )}
         </main>
 
         {/* Unified Tag Browser Dialog (accessible directly inside Discover) */}
@@ -2583,7 +2434,7 @@ export function App() {
           effectiveBracket={committedDeck ? effectiveBracket : null}
           savedCards={triage.items}
           manifest={engine.manifest}
-          onGoToDeck={() => handleTabChange("deck")}
+          onGoToDeck={() => handleTabChange("overview")}
         />
 
         {/* Triage Sheet Drawer */}

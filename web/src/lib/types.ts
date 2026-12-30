@@ -1,4 +1,4 @@
-export type TabId = "discover" | "deck";
+export type TabId = "overview" | "cards" | "combos" | "upgrades";
 export type ViewMode = "grid" | "list";
 export type TriageDecision = "keep" | "spare" | "reject" | "pending";
 

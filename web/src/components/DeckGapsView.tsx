@@ -65,6 +65,10 @@ import type {
 import { cn } from "@/lib/utils";
 
 interface DeckGapsViewProps {
+  activeSection: DeckSubTab;
+  onSectionChange: (next: DeckSubTab | "upgrades") => void;
+  editorOpen: boolean;
+  onEditorOpenChange: (open: boolean) => void;
   deckText: string;
   onDeckTextChange: (next: string) => void;
   committedDeck: CommittedDeck | null;
@@ -303,6 +307,10 @@ export function computeEffectiveBracket(
 }
 
 export function DeckGapsView({
+  activeSection,
+  onSectionChange,
+  editorOpen,
+  onEditorOpenChange: setEditorOpen,
   deckText,
   onDeckTextChange,
   committedDeck,
@@ -331,8 +339,6 @@ export function DeckGapsView({
   const fileRef = useRef<HTMLInputElement | null>(null);
   const preview = useCardPreview();
 
-  const [editorOpen, setEditorOpen] = useState(false);
-  const [subTab, setSubTab] = useState<DeckSubTab>("overview");
   const [expandedRole, setExpandedRole] = useState<string | null>(null);
   const [showExtraRoles, setShowExtraRoles] = useState(false);
   const [shareFallbackUrl, setShareFallbackUrl] = useState<string>("");
@@ -721,12 +727,39 @@ export function DeckGapsView({
 
   const activeGuide = IMPORT_GUIDES.find((g) => g.id === importGuide) ?? IMPORT_GUIDES[0];
 
-  // EMPTY STATE: Full-width deck import card
+  // LANDING GATE: Focused vertical entry point — load a Commander deck to unlock the full Deck Studio
   if (!rep) {
     return (
-      <div className="w-full space-y-4">
+      <div className="mx-auto w-full max-w-4xl space-y-5 py-2 sm:py-6">
         {hiddenFileInput}
+
+        <div className="space-y-2.5 text-center">
+          <h1 className="text-2xl font-extrabold tracking-tight text-foreground sm:text-3xl">
+            Upgrade Your Commander Deck
+          </h1>
+          <p className="mx-auto max-w-2xl text-sm text-muted-foreground">
+            Load your 100-card list to audit your Commander Bracket, uncover every combo, and find deck-specific upgrades powered by Synergy-192 AI.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1 text-[11px] text-muted-foreground">
+            <Badge variant="secondary" className="gap-1 font-normal">
+              <Sparkles className="size-3 text-primary" />
+              Synergy-192 v3 AI
+            </Badge>
+            <Badge variant="secondary" className="gap-1 font-normal">
+              <Zap className="size-3 text-amber-500" />
+              131k Spellbook Combos
+            </Badge>
+            <Badge variant="secondary" className="font-normal">
+              Dec 2026 Brackets
+            </Badge>
+            <Badge variant="secondary" className="font-normal">
+              100% Local in Browser
+            </Badge>
+          </div>
+        </div>
+
         {savedDecksStrip}
+
         <Card
           onDragOver={(e) => {
             e.preventDefault();
@@ -759,14 +792,13 @@ export function DeckGapsView({
           <CardHeader className="pb-3">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <CardTitle className="text-xl">Import Your Commander Deck</CardTitle>
-                <CardDescription className="mt-1 text-sm">
-                  Paste or drop from Moxfield, Archidekt, ManaBox, MTGA, or MTGO to unlock{" "}
-                  <strong>Match My Deck</strong> synergy search, combo checks, and deck breakdown.
+                <CardTitle className="text-lg">Load Your Decklist</CardTitle>
+                <CardDescription className="mt-0.5 text-xs sm:text-sm">
+                  Paste from Moxfield, Archidekt (text or public URL), ManaBox, MTGA/MTGO, or drop any deck file.
                 </CardDescription>
               </div>
               <div className="flex flex-wrap gap-2">
-                <Button type="button" variant="default" size="sm" onClick={handlePasteAndAnalyze} className="gap-1.5">
+                <Button type="button" variant="default" size="sm" disabled={!engineReady} onClick={handlePasteAndAnalyze} className="gap-1.5">
                   <ClipboardPaste className="size-3.5" />
                   Paste &amp; Analyze
                 </Button>
@@ -774,6 +806,7 @@ export function DeckGapsView({
                   type="button"
                   variant="outline"
                   size="sm"
+                  disabled={!engineReady}
                   onClick={() => fileRef.current?.click()}
                   className="gap-1.5"
                 >
@@ -789,7 +822,7 @@ export function DeckGapsView({
                   className="gap-1.5"
                 >
                   <Layers className="size-3.5" />
-                  {engineReady ? "Sample" : "Loading…"}
+                  {engineReady ? "Try Sample Deck" : "Loading…"}
                 </Button>
               </div>
             </div>
@@ -823,12 +856,12 @@ export function DeckGapsView({
 
             <Textarea
               ref={textareaRef}
-              rows={10}
+              rows={9}
               value={deckText}
               onChange={(e) => onDeckTextChange(e.target.value)}
-              placeholder={"Paste copied decklist from Moxfield, Archidekt, ManaBox, Arena, or drop a .txt / .csv file here…\n\nCommander\n1 Kaalia of the Vast\n\nDeck\n1 Sol Ring\n1 Arcane Signet"}
+              placeholder={"Paste a decklist or public Archidekt URL (https://archidekt.com/decks/…)\n\nCommander\n1 Kaalia of the Vast\n\nDeck\n1 Sol Ring\n1 Arcane Signet"}
               aria-label="Commander decklist text"
-              className="h-56 max-h-80 resize-y overflow-y-auto font-mono text-xs leading-relaxed [field-sizing:fixed]"
+              className="h-52 max-h-80 resize-y overflow-y-auto font-mono text-xs leading-relaxed [field-sizing:fixed]"
             />
             <div className="flex flex-wrap items-center gap-2">
               <Button
@@ -1116,7 +1149,7 @@ export function DeckGapsView({
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => setEditorOpen((o) => !o)}
+                onClick={() => setEditorOpen(!editorOpen)}
                 className="gap-1.5"
               >
                 <Pencil className="size-3.5" />
@@ -1143,51 +1176,53 @@ export function DeckGapsView({
             </div>
           )}
 
-          {/* 4 Scannable Stat Tiles */}
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-            <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Mana Sources</p>
-              <p className="mt-0.5 text-lg font-bold text-foreground">{totalManaSources}</p>
-              <p className="text-xs text-muted-foreground">
-                {rep.composition.lands} lands{rep.composition.mdfc_lands > 0 ? ` + ${rep.composition.mdfc_lands} MDFCs` : ""}
-              </p>
+          {/* 4 Scannable Stat Tiles (shown on Overview so Decklist & Combos stay focused and high up!) */}
+          {activeSection === "overview" && (
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
+                <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Mana Sources</p>
+                <p className="mt-0.5 text-lg font-bold text-foreground">{totalManaSources}</p>
+                <p className="text-xs text-muted-foreground">
+                  {rep.composition.lands} lands{rep.composition.mdfc_lands > 0 ? ` + ${rep.composition.mdfc_lands} MDFCs` : ""}
+                </p>
+              </div>
+              <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
+                <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Avg Mana Cost</p>
+                <p className="mt-0.5 text-lg font-bold text-foreground">{rep.composition.avg_mv_nonland}</p>
+                <p className="text-xs text-muted-foreground">nonland spells</p>
+              </div>
+              <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
+                <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Card Split</p>
+                <p className="mt-0.5 text-lg font-bold text-foreground">
+                  {rep.composition.creatures} <span className="text-sm font-normal text-muted-foreground">/</span> {rep.composition.noncreatures}
+                </p>
+                <p className="text-xs text-muted-foreground">creatures / noncreatures</p>
+              </div>
+              <button
+                type="button"
+                disabled={!hasCombosManifest}
+                onClick={() => hasCombosManifest && onSectionChange("combos")}
+                className={cn(
+                  "rounded-lg border bg-secondary/35 px-3 py-2.5 text-left transition-colors",
+                  hasCombosManifest ? "hover:border-ring" : "cursor-default opacity-70"
+                )}
+              >
+                <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Combos</p>
+                <p className="mt-0.5 text-lg font-bold text-foreground">
+                  {!hasCombosManifest ? "N/A" : combosLoading ? "…" : deckCombos ? deckCombos.present_count : "—"}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {!hasCombosManifest
+                    ? "combo pack unavailable"
+                    : combosLoading
+                      ? "checking…"
+                      : deckCombos
+                        ? `${deckCombos.one_card_away_count} one card away`
+                        : "click to inspect"}
+                </p>
+              </button>
             </div>
-            <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Avg Mana Cost</p>
-              <p className="mt-0.5 text-lg font-bold text-foreground">{rep.composition.avg_mv_nonland}</p>
-              <p className="text-xs text-muted-foreground">nonland spells</p>
-            </div>
-            <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Card Split</p>
-              <p className="mt-0.5 text-lg font-bold text-foreground">
-                {rep.composition.creatures} <span className="text-sm font-normal text-muted-foreground">/</span> {rep.composition.noncreatures}
-              </p>
-              <p className="text-xs text-muted-foreground">creatures / noncreatures</p>
-            </div>
-            <button
-              type="button"
-              disabled={!hasCombosManifest}
-              onClick={() => hasCombosManifest && setSubTab("combos")}
-              className={cn(
-                "rounded-lg border bg-secondary/35 px-3 py-2.5 text-left transition-colors",
-                hasCombosManifest ? "hover:border-ring" : "cursor-default opacity-70"
-              )}
-            >
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Combos</p>
-              <p className="mt-0.5 text-lg font-bold text-foreground">
-                {!hasCombosManifest ? "N/A" : combosLoading ? "…" : deckCombos ? deckCombos.present_count : "—"}
-              </p>
-              <p className="text-xs text-muted-foreground">
-                {!hasCombosManifest
-                  ? "combo pack unavailable"
-                  : combosLoading
-                    ? "checking…"
-                    : deckCombos
-                      ? `${deckCombos.one_card_away_count} one card away`
-                      : "click to inspect"}
-              </p>
-            </button>
-          </div>
+          )}
         </CardContent>
       </Card>
 
@@ -1204,59 +1239,8 @@ export function DeckGapsView({
         </div>
       )}
 
-      {/* SUB-TAB NAVIGATION: Overview | Decklist (100) | Combos */}
-      <div role="tablist" aria-label="Deck views" className="flex flex-wrap items-center gap-1.5 border-b pb-2.5">
-        <Button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "overview"}
-          size="sm"
-          variant={subTab === "overview" ? "default" : "ghost"}
-          onClick={() => setSubTab("overview")}
-          className="h-8 gap-1.5 text-xs"
-        >
-          Overview
-        </Button>
-        <Button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "cards"}
-          size="sm"
-          variant={subTab === "cards" ? "default" : "ghost"}
-          onClick={() => setSubTab("cards")}
-          className="h-8 gap-1.5 text-xs"
-        >
-          Decklist
-          <Badge variant={subTab === "cards" ? "secondary" : "outline"} className="h-4 px-1.5 text-[10px]">
-            {rep.composition.total}
-          </Badge>
-        </Button>
-        {hasCombosManifest && (
-          <Button
-            type="button"
-            role="tab"
-            aria-selected={subTab === "combos"}
-            size="sm"
-            variant={subTab === "combos" ? "default" : "ghost"}
-            onClick={() => setSubTab("combos")}
-            className="h-8 gap-1.5 text-xs"
-          >
-            <Zap className="size-3.5" />
-            Combos
-            {deckCombos && (
-              <Badge
-                variant={deckCombos.two_card_present_count > 0 ? "destructive" : "secondary"}
-                className="h-4 px-1.5 text-[10px]"
-              >
-                {deckCombos.present_count}
-              </Badge>
-            )}
-          </Button>
-        )}
-      </div>
-
-      {/* SUB-TAB 1: OVERVIEW */}
-      {subTab === "overview" && (
+      {/* SECTION 1: OVERVIEW */}
+      {activeSection === "overview" && (
         <div className="space-y-4">
           {/* Estimated Commander Bracket + Clear Justification (single unified card with hoverable Game Changers) */}
           <Card>
@@ -1597,7 +1581,7 @@ export function DeckGapsView({
       )}
 
       {/* SUB-TAB 2: FULL VISUAL / GROUPED DECKLIST */}
-      {subTab === "cards" && (
+      {activeSection === "cards" && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="relative min-w-[220px] flex-1 max-w-sm">
@@ -1794,7 +1778,7 @@ export function DeckGapsView({
       )}
 
       {/* SUB-TAB 3: COMMANDER SPELLBOOK COMBOS */}
-      {subTab === "combos" && hasCombosManifest && (
+      {activeSection === "combos" && hasCombosManifest && (
         <Card id="deck-combos-card">
           <CardHeader className="flex flex-col gap-3 space-y-0 pb-3 lg:flex-row lg:items-center lg:justify-between">
             <div>
