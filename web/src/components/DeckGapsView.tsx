@@ -1435,6 +1435,19 @@ export function DeckGapsView({
       </div>
     ) : null;
 
+  const totalManaSources = rep ? rep.composition.lands + rep.composition.mdfc_lands : 0;
+  const legalitySummary = useMemo(
+    () =>
+      rep
+        ? parseLegalitySummary(rep.legality_issues, rep.missing_from_oracle, rep.color_identity)
+        : parseLegalitySummary([], [], ""),
+    [rep]
+  );
+  const hasLegalityIssues = legalitySummary.totalIssues > 0;
+  const commanderShortNames = rep
+    ? rep.commanders.map((c) => c.split(",")[0].split(" // ")[0]).join(" / ")
+    : "";
+
   const activeGuide = IMPORT_GUIDES.find((g) => g.id === importGuide) ?? IMPORT_GUIDES[0];
 
   // LANDING GATE: Focused vertical entry point — load a Commander deck to unlock the full Deck Studio
@@ -1610,14 +1623,6 @@ export function DeckGapsView({
       </div>
     );
   }
-
-  const totalManaSources = rep.composition.lands + rep.composition.mdfc_lands;
-  const legalitySummary = useMemo(
-    () => parseLegalitySummary(rep.legality_issues, rep.missing_from_oracle, rep.color_identity),
-    [rep.legality_issues, rep.missing_from_oracle, rep.color_identity]
-  );
-  const hasLegalityIssues = legalitySummary.totalIssues > 0;
-  const commanderShortNames = rep.commanders.map((c) => c.split(",")[0].split(" // ")[0]).join(" / ");
 
   return (
     <div className="space-y-4">
