@@ -2594,9 +2594,9 @@ export function App() {
                   </div>
 
                   {/* 3. Unified Controls Row: Filters (left) + Ranking & EDHREC (right) */}
-                  <div className={cn("flex-wrap items-center justify-between gap-3", mobileQuickFiltersOpen ? "flex" : "hidden sm:flex")}>
+                  <div className={cn("flex-wrap items-center justify-between gap-2", mobileQuickFiltersOpen ? "flex" : "hidden sm:flex")}>
                     {/* Left: Filter controls */}
-                    <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2">
                       <div className="flex items-center gap-1.5">
                         <span className="text-xs font-medium text-muted-foreground">Type</span>
                         <Select
@@ -2609,7 +2609,7 @@ export function App() {
                             });
                           }}
                         >
-                          <SelectTrigger className="h-8 w-[118px] text-xs" aria-label="Card type">
+                          <SelectTrigger className="h-8 w-[104px] text-xs" aria-label="Card type">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -2628,7 +2628,7 @@ export function App() {
                           value={search.mv || "__any__"}
                           onValueChange={(v) => updateSearch({ mv: v === "__any__" ? "" : v })}
                         >
-                          <SelectTrigger className="h-8 w-[82px] text-xs" aria-label="Maximum mana value">
+                          <SelectTrigger className="h-8 w-[74px] text-xs" aria-label="Maximum mana value">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -2657,7 +2657,7 @@ export function App() {
                             );
                           }}
                         >
-                          <SelectTrigger className="h-8 w-[88px] text-xs" aria-label="Maximum card budget">
+                          <SelectTrigger className="h-8 w-[80px] text-xs" aria-label="Maximum card budget">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -2745,7 +2745,7 @@ export function App() {
                       <div className="flex items-center gap-1.5">
                         <span className="text-xs font-medium text-muted-foreground">Sort</span>
                         <Select value={search.sort} onValueChange={(v) => updateSearch({ sort: v })}>
-                          <SelectTrigger className="h-8 w-[184px] text-xs" aria-label="Sort order">
+                          <SelectTrigger className="h-8 w-[160px] text-xs" aria-label="Sort order">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>

@@ -576,14 +576,14 @@ function CommanderPickerPopover({
       <PopoverTrigger asChild>
         <Button
           type="button"
-          variant="ghost"
+          variant="outline"
           size="xs"
           title="Change commander or add a Partner / Background"
           aria-label="Change commander"
-          className="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+          className="h-6 gap-1 rounded-full px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
         >
           <Crown className="size-3 text-amber-500" />
-          <span>Change</span>
+          <span>Change Commander</span>
         </Button>
       </PopoverTrigger>
       <PopoverContent align="start" className="w-80 space-y-3 p-3.5 text-xs sm:w-96">
@@ -1763,14 +1763,6 @@ export function DeckGapsView({
                     text={rep.color_identity.split("").map((c) => `{${c}}`).join("")}
                     className="text-base"
                   />
-                  {deckCards && (
-                    <CommanderPickerPopover
-                      commanders={deckCards.commanders}
-                      mainboard={deckCards.mainboard}
-                      searchCommanders={searchCommanders}
-                      onUpdateCommanders={onUpdateCommanders}
-                    />
-                  )}
                 </div>
 
                 {/* Concise status pills (full Bracket & Game Changer details live once in Overview Bracket card! Opus 3.4) */}
@@ -1811,6 +1803,15 @@ export function DeckGapsView({
                       </button>
                     );
                   })()}
+
+                  {deckCards && (
+                    <CommanderPickerPopover
+                      commanders={deckCards.commanders}
+                      mainboard={deckCards.mainboard}
+                      searchCommanders={searchCommanders}
+                      onUpdateCommanders={onUpdateCommanders}
+                    />
+                  )}
 
                   {!effectiveBracket.combosChecked && hasCombosManifest && (
                     <ToneBadge tone="neutral" className="rounded-full px-2 py-0.5 text-[11px] font-normal text-muted-foreground">
