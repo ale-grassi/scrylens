@@ -1546,6 +1546,7 @@ export function App() {
                     variant={search.useDeck ? "secondary" : "outline"}
                     size="sm"
                     aria-pressed={search.useDeck}
+                    title="Rank results with Synergy-192 AI for your loaded deck, hide cards already in your deck, and filter to your commander's color identity"
                     onClick={() =>
                       updateSearch({
                         useDeck: !search.useDeck,
@@ -1554,8 +1555,9 @@ export function App() {
                           : {}),
                       })
                     }
-                    className="h-7 text-xs"
+                    className="h-7 gap-1 text-xs"
                   >
+                    <Sparkles className="size-3" />
                     {search.useDeck ? "Matching My Deck ✓" : "Match My Deck"}
                   </Button>
                   {deckCommanderEdhSpec && (
