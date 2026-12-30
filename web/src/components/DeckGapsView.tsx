@@ -6,16 +6,22 @@ import {
   ChevronUp,
   ClipboardPaste,
   Compass,
+  Copy,
+  Crown,
+  Dices,
   Download,
   ExternalLink,
   FileUp,
   Gem,
+  GitCompareArrows,
   Layers,
   Link2,
   Loader2,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
+  ShoppingCart,
   Sparkles,
   Tag,
   Trash2,
@@ -57,14 +63,22 @@ import { ManaSymbols } from "@/components/ManaText";
 import { TokenCombobox, type ComboOption } from "@/components/TokenCombobox";
 import {
   cardKey,
+  cardPriceValue,
+  copyToClipboard,
   decodeDeckFragment,
+  formatCardPrice,
+  formatCurrencyAmount,
   GAP_TITLES,
   ROLE_LABELS,
   ROLE_TARGETS,
   smallImageUrl,
 } from "@/lib/deckCodec";
 import {
+  buildTcgplayerMassEntryUrl,
+  type DeckDiffSummary,
   extractDeckCustomTags,
+  formatCardmarketWants,
+  formatChangelogText,
   QUICK_DECK_TAGS,
   resolveDeckCardTag,
 } from "@/lib/deckEdit";
@@ -74,6 +88,7 @@ import type {
   CardHit,
   ComboHit,
   CommittedDeck,
+  Currency,
   DeckCardEntry,
   DeckCombosReport,
   GapQuerySpec,
@@ -107,9 +122,16 @@ interface DeckGapsViewProps {
   onDeleteSavedDeck: (id: string) => void;
   onClearDeck: () => void;
   onOpenExport: () => void;
+  onOpenSampleHand: () => void;
+  currency: Currency;
+  onToggleCurrency: () => void;
+  deckDiff: DeckDiffSummary | null;
+  onResetDeckToBaseline: () => void;
+  onUpdateCommanders: (nextCommanders: string[], opts?: { moveOldToMainboard?: boolean }) => void;
   onApplyGapQuery: (q: GapQuerySpec) => void;
   onDeckDiscoveryShortcut: (sortMode: string, newOnly: boolean) => void;
   onDeckEdhrecShortcut: () => void;
+  onDeckEdhrecTheme: (themeSlug: string) => void;
   onInspectRoleCards: (cards: string[], clickedIndex: number, trigger: HTMLElement | null) => void;
   onInspectCardHits: (cards: CardHit[], clickedIndex: number, trigger: HTMLElement | null) => void;
   getRecord: (name: string) => TriageRecord | undefined;
@@ -121,6 +143,7 @@ interface DeckGapsViewProps {
   onUndoDeckEdit: () => void;
   canUndoDeckEdit: boolean;
   searchCardNames: (token: string) => Promise<ComboOption[]>;
+  searchCommanders: (token: string) => Promise<ComboOption[]>;
 }
 
 const COLOR_BAR_CLS: Record<string, string> = {
@@ -169,8 +192,27 @@ function formatCompactCount(n: number): string {
 
 type DeckSubTab = "overview" | "cards" | "combos";
 type GroupByMode = "type" | "tag" | "mv" | "color" | "none";
-type DeckSortMode = "mv_asc" | "mv_desc" | "name" | "edhrec" | "tag";
+type DeckSortMode = "mv_asc" | "mv_desc" | "name" | "edhrec" | "tag" | "price_desc" | "price_asc";
 type DeckCardView = "list" | "grid";
+
+const TAG_TO_EDHREC_THEME: Array<{ match: string[]; slug: string; label: string }> = [
+  { match: ["wheel", "discard-hand"], slug: "wheels", label: "Wheels" },
+  { match: ["draw-matters", "second-draw-matters", "draw-engine"], slug: "card-draw", label: "Card Draw" },
+  { match: ["repeatable-creature-tokens", "token-doubler", "token-generator"], slug: "tokens", label: "Tokens" },
+  { match: ["lifegain", "lifegain-matters", "drain-life"], slug: "lifegain", label: "Lifegain" },
+  { match: ["sacrifice-outlet", "death-trigger", "aristocrats"], slug: "aristocrats", label: "Aristocrats" },
+  { match: ["reanimate", "reanimation", "graveyard-recursion"], slug: "reanimator", label: "Reanimator" },
+  { match: ["flicker", "blink", "etb-trigger"], slug: "blink", label: "Blink" },
+  { match: ["plus-one-counters", "proliferate", "counters-matter"], slug: "counters", label: "+1/+1 Counters" },
+  { match: ["artifact-synergy", "affinity-for-artifacts"], slug: "artifacts", label: "Artifacts" },
+  { match: ["enchantress", "constellation", "enchantment-synergy"], slug: "enchantments", label: "Enchantments" },
+  { match: ["magecraft", "spellslinger", "copy-spell"], slug: "spellslinger", label: "Spellslinger" },
+  { match: ["landfall", "extra-land", "lands-matter"], slug: "landfall", label: "Landfall" },
+  { match: ["treasure", "treasure-token"], slug: "treasure", label: "Treasure" },
+  { match: ["equipment", "aura-synergy", "voltron"], slug: "voltron", label: "Voltron" },
+  { match: ["hatebear", "tax", "stax", "pillowfort"], slug: "stax", label: "Stax / Pillowfort" },
+  { match: ["self-mill", "mill", "delve"], slug: "graveyard", label: "Graveyard" },
+];
 
 const DECK_GROUP_OPTIONS: { value: GroupByMode; label: string }[] = [
   { value: "type", label: "Card Type" },
@@ -186,6 +228,8 @@ const DECK_SORT_OPTIONS: { value: DeckSortMode; label: string }[] = [
   { value: "name", label: "Name (A–Z)" },
   { value: "edhrec", label: "EDHREC Popularity" },
   { value: "tag", label: "Tag / Role" },
+  { value: "price_desc", label: "Price ↓" },
+  { value: "price_asc", label: "Price ↑" },
 ];
 
 const COLOR_GROUP_ORDER = [
@@ -481,6 +525,315 @@ function CardTagPopoverButton({
   );
 }
 
+/** Visual Commander Picker popover: replace commander, add Partner/Background, or promote eligible 99 legendaries. */
+function CommanderPickerPopover({
+  commanders,
+  mainboard,
+  searchCommanders,
+  onUpdateCommanders,
+}: {
+  commanders: CardHit[];
+  mainboard: DeckCardEntry[];
+  searchCommanders: (token: string) => Promise<ComboOption[]>;
+  onUpdateCommanders: (nextCommanders: string[], opts?: { moveOldToMainboard?: boolean }) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const canAddPartner =
+    commanders.length === 1 && Boolean(commanders[0]?.is_partner_capable);
+  const [mode, setMode] = useState<"replace" | "partner">("replace");
+
+  useEffect(() => {
+    if (open) {
+      setQuery("");
+      setMode(canAddPartner ? "partner" : "replace");
+    }
+  }, [open, canAddPartner]);
+
+  const cmdrKeys = useMemo(() => new Set(commanders.map((c) => cardKey(c.name))), [commanders]);
+  const eligibleFrom99 = useMemo(
+    () =>
+      mainboard
+        .map((e) => e.card)
+        .filter((c) => c.can_be_commander && !cmdrKeys.has(cardKey(c.name)))
+        .slice(0, 6),
+    [mainboard, cmdrKeys]
+  );
+
+  const pickCommander = (name: string) => {
+    const clean = name.trim();
+    if (!clean) return;
+    if (mode === "partner" && commanders.length === 1) {
+      onUpdateCommanders([commanders[0].name, clean], { moveOldToMainboard: false });
+    } else {
+      onUpdateCommanders([clean], { moveOldToMainboard: true });
+    }
+    setOpen(false);
+  };
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          title="Change commander or add a Partner / Background"
+          aria-label="Change commander"
+          className="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+        >
+          <Crown className="size-3 text-amber-500" />
+          <span>Change</span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-80 space-y-3 p-3.5 text-xs sm:w-96">
+        <div className="space-y-0.5">
+          <div className="font-semibold text-foreground">Commander Zone</div>
+          <p className="text-[11px] text-muted-foreground">
+            Replace your commander, add a Partner / Background, or promote an eligible card from your 99.
+          </p>
+        </div>
+
+        {/* Current commanders */}
+        {commanders.length > 0 && (
+          <div className="space-y-1.5">
+            {commanders.map((c) => (
+              <div
+                key={c.name}
+                className="flex items-center justify-between gap-2 rounded-md border bg-muted/40 px-2.5 py-1.5"
+              >
+                <div className="min-w-0">
+                  <div className="truncate font-medium text-foreground">{c.name}</div>
+                  {c.is_partner_capable && (
+                    <span className="text-[10px] text-sky-600 dark:text-sky-400">Partner-capable</span>
+                  )}
+                </div>
+                {commanders.length > 1 && (
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        const rest = commanders.filter((x) => x.name !== c.name).map((x) => x.name);
+                        onUpdateCommanders(rest, { moveOldToMainboard: true });
+                        setOpen(false);
+                      }}
+                      className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                    >
+                      Move to 99
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        const rest = commanders.filter((x) => x.name !== c.name).map((x) => x.name);
+                        onUpdateCommanders(rest, { moveOldToMainboard: false });
+                        setOpen(false);
+                      }}
+                      className="h-6 px-1.5 text-[11px] text-rose-600 hover:bg-rose-500/10 hover:text-rose-700 dark:text-rose-400"
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Mode selector when 1 commander is present */}
+        {commanders.length === 1 && (
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              size="xs"
+              variant={mode === "replace" ? "secondary" : "outline"}
+              onClick={() => setMode("replace")}
+              className="h-6 flex-1 text-[11px]"
+            >
+              Replace Commander
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant={mode === "partner" ? "secondary" : "outline"}
+              onClick={() => setMode("partner")}
+              className="h-6 flex-1 text-[11px]"
+            >
+              + Add Partner / BG
+            </Button>
+          </div>
+        )}
+
+        {/* Commander search combobox */}
+        <TokenCombobox
+          id="commander-picker-input"
+          value={query}
+          onChange={setQuery}
+          onCommit={pickCommander}
+          minChars={2}
+          debounceMs={70}
+          fetchOptions={searchCommanders}
+          placeholder={
+            mode === "partner" && commanders.length === 1
+              ? "Search legal Partner or Background…"
+              : "Search any legal Commander…"
+          }
+          ariaLabel="Search legal commanders"
+          inputClassName="h-8 text-xs"
+        />
+
+        {/* Quick-promote eligible legendaries from the 99 */}
+        {eligibleFrom99.length > 0 && (
+          <div className="space-y-1.5 border-t pt-2.5">
+            <div className="text-[11px] font-medium text-muted-foreground">
+              Promote from your 99 ({mode === "partner" && commanders.length === 1 ? "as Partner" : "replace"})
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {eligibleFrom99.map((c) => (
+                <Button
+                  key={c.name}
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => pickCommander(c.name)}
+                  className="h-6 max-w-full truncate px-2 text-[11px]"
+                >
+                  {c.name}
+                </Button>
+              ))}
+            </div>
+          </div>
+        )}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+/** Compact Cut → Add live changes diff popover in the Decklist toolbar. */
+function DeckChangesPopover({
+  diff,
+  onResetToBaseline,
+}: {
+  diff: DeckDiffSummary;
+  onResetToBaseline: () => void;
+}) {
+  const handleCopyChangelog = async () => {
+    const txt = formatChangelogText(diff);
+    if (txt && (await copyToClipboard(txt))) {
+      toast.success("Copied changelog to clipboard!");
+    }
+  };
+
+  const handleBuyAddedCardmarket = async () => {
+    if (!diff.added.length) return;
+    await copyToClipboard(formatCardmarketWants(diff.added));
+    toast.success(`Copied ${diff.added.length} added card(s) for Cardmarket Wants.`);
+    window.open("https://www.cardmarket.com/en/Magic/Wants", "_blank", "noopener,noreferrer");
+  };
+
+  const tcgUrl = diff.added.length ? buildTcgplayerMassEntryUrl(diff.added) : "";
+
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          title="View cards added and cut since loading this deck"
+          className="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
+        >
+          <GitCompareArrows className="size-3.5 text-primary" />
+          <span className="font-mono">
+            {diff.totalAdded > 0 && (
+              <span className="text-emerald-600 dark:text-emerald-400">+{diff.totalAdded}</span>
+            )}
+            {diff.totalAdded > 0 && diff.totalRemoved > 0 && (
+              <span className="mx-1 text-muted-foreground">/</span>
+            )}
+            {diff.totalRemoved > 0 && (
+              <span className="text-rose-600 dark:text-rose-400">−{diff.totalRemoved}</span>
+            )}
+            {diff.totalAdded === 0 && diff.totalRemoved === 0 && diff.commandersChanged && "Cmdr"}
+          </span>
+          <span className="hidden sm:inline text-muted-foreground">changes</span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-80 space-y-3 p-3.5 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-semibold text-foreground">Session Changes</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={onResetToBaseline}
+            className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-destructive"
+          >
+            <RotateCcw className="size-3" />
+            Reset
+          </Button>
+        </div>
+
+        <div className="max-h-60 space-y-2.5 overflow-y-auto pr-1">
+          {diff.added.length > 0 && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                Added (+{diff.totalAdded})
+              </div>
+              <ul className="space-y-0.5 font-mono text-[11px]">
+                {diff.added.map((e) => (
+                  <li key={e.name} className="truncate text-foreground">
+                    <span className="text-emerald-600 dark:text-emerald-400">+ {e.qty}</span> {e.name}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {diff.removed.length > 0 && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                Cut (−{diff.totalRemoved})
+              </div>
+              <ul className="space-y-0.5 font-mono text-[11px]">
+                {diff.removed.map((e) => (
+                  <li key={e.name} className="truncate text-muted-foreground line-through">
+                    <span className="text-rose-600 dark:text-rose-400">− {e.qty}</span> {e.name}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+
+        <Separator />
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button type="button" variant="secondary" size="xs" onClick={handleCopyChangelog} className="h-7 gap-1 px-2 text-[11px]">
+            <Copy className="size-3" />
+            Copy Diff
+          </Button>
+          {diff.added.length > 0 && (
+            <>
+              <Button type="button" variant="outline" size="xs" onClick={handleBuyAddedCardmarket} className="h-7 gap-1 px-2 text-[11px]">
+                <ShoppingCart className="size-3" />
+                Cardmarket
+              </Button>
+              <Button type="button" variant="outline" size="xs" asChild className="h-7 gap-1 px-2 text-[11px]">
+                <a href={tcgUrl} target="_blank" rel="noopener noreferrer">
+                  TCGplayer
+                  <ExternalLink className="size-2.5" />
+                </a>
+              </Button>
+            </>
+          )}
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 export function DeckGapsView({
   activeSection,
   onSectionChange,
@@ -504,9 +857,16 @@ export function DeckGapsView({
   onDeleteSavedDeck,
   onClearDeck,
   onOpenExport,
+  onOpenSampleHand,
+  currency,
+  onToggleCurrency,
+  deckDiff,
+  onResetDeckToBaseline,
+  onUpdateCommanders,
   onApplyGapQuery,
   onDeckDiscoveryShortcut,
   onDeckEdhrecShortcut,
+  onDeckEdhrecTheme,
   onInspectRoleCards,
   onInspectCardHits,
   getRecord,
@@ -518,6 +878,7 @@ export function DeckGapsView({
   onUndoDeckEdit,
   canUndoDeckEdit,
   searchCardNames,
+  searchCommanders,
 }: DeckGapsViewProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -714,6 +1075,16 @@ export function DeckGapsView({
       if (sortBy === "tag") {
         return getTagForCard(a.card).localeCompare(getTagForCard(b.card)) || a.card.cmc - b.card.cmc || a.card.name.localeCompare(b.card.name);
       }
+      if (sortBy === "price_desc") {
+        const pa = cardPriceValue(a.card, currency) ?? -1;
+        const pb = cardPriceValue(b.card, currency) ?? -1;
+        return pb - pa || a.card.name.localeCompare(b.card.name);
+      }
+      if (sortBy === "price_asc") {
+        const pa = cardPriceValue(a.card, currency) ?? 999999;
+        const pb = cardPriceValue(b.card, currency) ?? 999999;
+        return pa - pb || a.card.name.localeCompare(b.card.name);
+      }
       return a.card.cmc - b.card.cmc || a.card.name.localeCompare(b.card.name);
     };
 
@@ -751,7 +1122,21 @@ export function DeckGapsView({
 
     const flatCards = sections.flatMap((s) => s.entries.map((e) => e.card));
     return { sections, flatCards };
-  }, [cardFilter, customTagsByCard, deckCards, groupBy, rep, roleByName, sortBy]);
+  }, [cardFilter, currency, customTagsByCard, deckCards, groupBy, rep, roleByName, sortBy]);
+
+  // Auto-suggested EDHREC theme chips derived from the deck's strongest functional tags
+  const suggestedEdhrecThemes = useMemo(() => {
+    if (!rep) return [] as Array<{ slug: string; label: string }>;
+    const topTags = new Set(rep.top_functional_tags.slice(0, 18).map((t) => t.tag.toLowerCase()));
+    const out: Array<{ slug: string; label: string }> = [];
+    for (const entry of TAG_TO_EDHREC_THEME) {
+      if (entry.match.some((m) => topTags.has(m))) {
+        out.push({ slug: entry.slug, label: entry.label });
+        if (out.length >= 4) break;
+      }
+    }
+    return out;
+  }, [rep]);
 
   // Extra non-zero role traits for the collapsible "More traits" section
   const extraNonZeroRoles = useMemo(() => {
@@ -1378,6 +1763,14 @@ export function DeckGapsView({
                     text={rep.color_identity.split("").map((c) => `{${c}}`).join("")}
                     className="text-base"
                   />
+                  {deckCards && (
+                    <CommanderPickerPopover
+                      commanders={deckCards.commanders}
+                      mainboard={deckCards.mainboard}
+                      searchCommanders={searchCommanders}
+                      onUpdateCommanders={onUpdateCommanders}
+                    />
+                  )}
                 </div>
 
                 {/* Concise status pills (full Bracket & Game Changer details live once in Overview Bracket card! Opus 3.4) */}
@@ -1400,6 +1793,25 @@ export function DeckGapsView({
                     title={effectiveBracket.reasons.join(" ")}
                   />
 
+                  {(() => {
+                    const totalVal =
+                      currency === "usd"
+                        ? rep.composition.total_price_usd || 0
+                        : rep.composition.total_price_eur || 0;
+                    const priced = rep.composition.priced_cards || 0;
+                    if (totalVal <= 0 || priced === 0) return null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={onToggleCurrency}
+                        title={`Estimated deck value (${priced}/${rep.composition.total} cards priced in ${currency.toUpperCase()}) · Click to switch EUR / USD`}
+                        className="inline-flex cursor-pointer items-center rounded-full border border-border bg-secondary/70 px-2.5 py-0.5 font-mono text-xs font-medium text-foreground transition-colors hover:border-ring hover:bg-secondary"
+                      >
+                        ~{formatCurrencyAmount(totalVal, currency, { wholeIfLarge: true })}
+                      </button>
+                    );
+                  })()}
+
                   {!effectiveBracket.combosChecked && hasCombosManifest && (
                     <ToneBadge tone="neutral" className="rounded-full px-2 py-0.5 text-[11px] font-normal text-muted-foreground">
                       {combosLoading ? "Checking combos…" : "Combos unverified"}
@@ -1419,6 +1831,18 @@ export function DeckGapsView({
               >
                 <Sparkles className="size-3.5" />
                 Find Upgrades
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!deckCards || deckCards.mainboard.length < 7}
+                onClick={onOpenSampleHand}
+                title="Draw a sample opening hand and practice London mulligans"
+                className="gap-1.5"
+              >
+                <Dices className="size-3.5" />
+                Sample Hand
               </Button>
               <Button type="button" variant="outline" size="sm" onClick={onOpenExport} className="gap-1.5">
                 <Download className="size-3.5" />
@@ -1572,33 +1996,125 @@ export function DeckGapsView({
               </div>
 
               <div>
-                <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  Color Balance (Nonland Cards)
-                </p>
-                <div className="space-y-2.5">
-                  {(["W", "U", "B", "R", "G"] as const)
-                    .filter((c) => (rep.composition.color_counts[c] || 0) > 0 || rep.color_identity.includes(c))
-                    .map((c) => {
-                      const cnt = rep.composition.color_counts[c] || 0;
-                      const maxCol = Math.max(
-                        1,
-                        ...["W", "U", "B", "R", "G"].map((k) => rep.composition.color_counts[k] || 0)
-                      );
-                      const pct = Math.round((cnt / maxCol) * 100);
-                      return (
-                        <div key={c} className="grid grid-cols-[72px_1fr_32px] items-center gap-2 text-xs">
-                          <span className="flex items-center gap-1.5 font-medium text-foreground">
-                            <ManaSymbols text={`{${c}}`} />
-                            <span>{COLOR_NAMES[c]}</span>
-                          </span>
-                          <div className="h-2.5 overflow-hidden rounded-full bg-muted">
-                            <div className={cn("h-full rounded-full", COLOR_BAR_CLS[c])} style={{ width: `${pct}%` }} />
-                          </div>
-                          <span className="text-right font-mono text-muted-foreground">{cnt}</span>
+                {(() => {
+                  const pipsMap = rep.composition.mana_pips || {};
+                  const srcMap = rep.composition.mana_sources || {};
+                  const activeColors = (["W", "U", "B", "R", "G"] as const).filter(
+                    (c) =>
+                      (pipsMap[c] || 0) > 0 ||
+                      (srcMap[c] || 0) > 0 ||
+                      (rep.composition.color_counts[c] || 0) > 0 ||
+                      rep.color_identity.includes(c)
+                  );
+                  const totalPips = activeColors.reduce((s, c) => s + (pipsMap[c] || 0), 0);
+                  const totalSrc = activeColors.reduce((s, c) => s + (srcMap[c] || 0), 0);
+                  const hasDualMana = totalPips > 0 && totalSrc > 0;
+
+                  if (!hasDualMana) {
+                    const maxCol = Math.max(1, ...activeColors.map((k) => rep.composition.color_counts[k] || 0));
+                    return (
+                      <>
+                        <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                          Color Balance (Nonland Cards)
+                        </p>
+                        <div className="space-y-2.5">
+                          {activeColors.map((c) => {
+                            const cnt = rep.composition.color_counts[c] || 0;
+                            const pct = Math.round((cnt / maxCol) * 100);
+                            return (
+                              <div key={c} className="grid grid-cols-[72px_1fr_32px] items-center gap-2 text-xs">
+                                <span className="flex items-center gap-1.5 font-medium text-foreground">
+                                  <ManaSymbols text={`{${c}}`} />
+                                  <span>{COLOR_NAMES[c]}</span>
+                                </span>
+                                <div className="h-2.5 overflow-hidden rounded-full bg-muted">
+                                  <div className={cn("h-full rounded-full", COLOR_BAR_CLS[c])} style={{ width: `${pct}%` }} />
+                                </div>
+                                <span className="text-right font-mono text-muted-foreground">{cnt}</span>
+                              </div>
+                            );
+                          })}
                         </div>
-                      );
-                    })}
-                </div>
+                      </>
+                    );
+                  }
+
+                  const maxPct = Math.max(
+                    1,
+                    ...activeColors.flatMap((c) => [
+                      Math.round(((pipsMap[c] || 0) / totalPips) * 100),
+                      Math.round(((srcMap[c] || 0) / totalSrc) * 100),
+                    ])
+                  );
+
+                  return (
+                    <>
+                      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                          Mana Pips vs. Sources
+                        </p>
+                        <div className="flex items-center gap-2.5 text-[10px] text-muted-foreground">
+                          <span className="inline-flex items-center gap-1">
+                            <span className="size-2 rounded-full bg-foreground/80" />
+                            Pips ({totalPips})
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <span className="size-2 rounded-full bg-foreground/30" />
+                            Sources
+                          </span>
+                        </div>
+                      </div>
+                      <div className="space-y-2.5">
+                        {activeColors.map((c) => {
+                          const pCnt = pipsMap[c] || 0;
+                          const sCnt = srcMap[c] || 0;
+                          const pipPct = Math.round((pCnt / totalPips) * 100);
+                          const srcPct = Math.round((sCnt / totalSrc) * 100);
+                          const pipW = Math.round((pipPct / maxPct) * 100);
+                          const srcW = Math.round((srcPct / maxPct) * 100);
+                          const starved = totalPips >= 8 && totalSrc >= 5 && pipPct - srcPct >= 10;
+                          return (
+                            <div
+                              key={c}
+                              title={`${COLOR_NAMES[c]}: ${pCnt} spell mana pips (${pipPct}%) vs ${sCnt} mana sources (${srcPct}%)`}
+                              className="grid grid-cols-[84px_1fr_76px] items-center gap-2 text-xs"
+                            >
+                              <span className="flex items-center gap-1.5 font-medium text-foreground">
+                                <ManaSymbols text={`{${c}}`} />
+                                <span>{COLOR_NAMES[c]}</span>
+                                {starved && (
+                                  <ToneBadge tone="amber" className="px-1 py-0 text-[9px]">
+                                    Low
+                                  </ToneBadge>
+                                )}
+                              </span>
+                              <div className="space-y-1">
+                                <div className="h-2 overflow-hidden rounded-full bg-muted">
+                                  <div
+                                    className={cn("h-full rounded-full", COLOR_BAR_CLS[c])}
+                                    style={{ width: `${pipW}%` }}
+                                  />
+                                </div>
+                                <div className="h-1.5 overflow-hidden rounded-full bg-muted/70">
+                                  <div
+                                    className={cn("h-full rounded-full opacity-55", COLOR_BAR_CLS[c])}
+                                    style={{ width: `${srcW}%` }}
+                                  />
+                                </div>
+                              </div>
+                              <div className="text-right font-mono text-[11px] leading-tight">
+                                <div className="text-foreground">{pipPct}%</div>
+                                <div className={cn("text-[10px]", starved ? "font-semibold text-amber-600 dark:text-amber-400" : "text-muted-foreground")}>
+                                  {sCnt} src ({srcPct}%)
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             </CardContent>
           </Card>
@@ -1834,6 +2350,25 @@ export function DeckGapsView({
                   </span>
                 </button>
               </div>
+
+              {suggestedEdhrecThemes.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1 text-xs">
+                  <span className="text-muted-foreground">Detected EDHREC themes:</span>
+                  {suggestedEdhrecThemes.map((th) => (
+                    <Button
+                      key={th.slug}
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => onDeckEdhrecTheme(th.slug)}
+                      className="h-6 gap-1 rounded-full px-2.5 text-[11px] text-muted-foreground hover:border-violet-500/50 hover:text-foreground"
+                    >
+                      <Compass className="size-3 text-violet-500" />
+                      {th.label}
+                    </Button>
+                  ))}
+                </div>
+              )}
             </CardContent>
           </Card>
         </div>
@@ -1880,6 +2415,14 @@ export function DeckGapsView({
                     className="h-8 pl-8 text-xs [&::-webkit-search-cancel-button]:hidden"
                   />
                 </div>
+
+                {deckDiff &&
+                  (deckDiff.totalAdded > 0 || deckDiff.totalRemoved > 0 || deckDiff.commandersChanged) && (
+                    <DeckChangesPopover
+                      diff={deckDiff}
+                      onResetToBaseline={onResetDeckToBaseline}
+                    />
+                  )}
 
                 {canUndoDeckEdit && (
                   <Button
@@ -2019,10 +2562,17 @@ export function DeckGapsView({
                               )}
                             </button>
 
-                            <ManaSymbols
-                              text={entry.card.mana_cost}
-                              className="shrink-0 text-xs transition-opacity group-hover:opacity-0 group-has-[:focus-visible]:opacity-0"
-                            />
+                            <div className="flex shrink-0 items-center gap-2 transition-opacity group-hover:opacity-0 group-has-[:focus-visible]:opacity-0">
+                              {(() => {
+                                const pl = formatCardPrice(entry.card, currency);
+                                return pl ? (
+                                  <span className="font-mono text-[11px] text-muted-foreground/80">
+                                    {pl}
+                                  </span>
+                                ) : null;
+                              })()}
+                              <ManaSymbols text={entry.card.mana_cost} className="shrink-0 text-xs" />
+                            </div>
 
                             {/* Unified labeled row action buttons (Similar, Save, Tag, Remove) — clear plain-English labels */}
                             <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md border border-border/70 bg-card/95 px-1 py-0.5 opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-has-[[data-state=open]]:pointer-events-auto group-has-[[data-state=open]]:opacity-100">

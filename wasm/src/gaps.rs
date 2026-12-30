@@ -425,6 +425,11 @@ pub struct GapComposition {
     pub noncreatures: usize,
     pub effective_four_drops: usize,
     pub color_counts: BTreeMap<String, usize>,
+    pub mana_pips: BTreeMap<String, usize>,
+    pub mana_sources: BTreeMap<String, usize>,
+    pub total_price_usd: f64,
+    pub total_price_eur: f64,
+    pub priced_cards: usize,
     pub avg_mv_nonland: f64,
     pub curve: BTreeMap<String, usize>,
     pub game_changers_count: usize,
@@ -578,9 +583,68 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
         .collect();
     let mut gcs = Vec::new();
     let mut fast_mana_gcs = Vec::new();
+    let mut mana_pips: BTreeMap<String, usize> = BTreeMap::new();
+    let mut mana_sources: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_usd_cents: u64 = 0;
+    let mut total_eur_cents: u64 = 0;
+    let mut priced_cards: usize = 0;
+
+    let count_pips = |cost: &str, pips: &mut BTreeMap<String, usize>| {
+        let front = cost.split(" // ").next().unwrap_or(cost);
+        let bytes = front.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if bytes[pos] == b'{' {
+                if let Some(end_rel) = front[pos + 1..].find('}') {
+                    let sym = &front[pos + 1..pos + 1 + end_rel];
+                    for ch in sym.chars() {
+                        match ch {
+                            'W' | 'U' | 'B' | 'R' | 'G' => {
+                                *pips.entry(ch.to_string()).or_insert(0) += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    pos = pos + 2 + end_rel;
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+    };
 
     for &i in &all_idxs {
         let nm = pack.names.get(i);
+        let usd = pack.price_usd_cents.get(i).copied().unwrap_or(0);
+        let eur = pack.price_eur_cents.get(i).copied().unwrap_or(0);
+        if usd > 0 || eur > 0 {
+            priced_cards += 1;
+            total_usd_cents += usd as u64;
+            total_eur_cents += eur as u64;
+        }
+        if pack.flags[i] & FLAG_IS_LAND == 0 {
+            count_pips(pack.mana_costs.get(i), &mut mana_pips);
+        }
+        let pm_raw = pack.produced_mana_bits.get(i).copied().unwrap_or(0);
+        let pm_eff = if pm_raw != 0 {
+            pm_raw
+        } else if pack.flags[i] & FLAG_IS_LAND != 0 {
+            pack.ci_bits[i]
+        } else {
+            0
+        };
+        if pm_eff != 0 {
+            // Mask WUBRG sources by deck color identity (so Command Tower / Arcane Signet count for your deck's colors)
+            let colored = if ci_mask != 0 { pm_eff & ci_mask } else { pm_eff & 0b11111 };
+            for (bit, label) in [(1u8, "W"), (2, "U"), (4, "B"), (8, "R"), (16, "G")] {
+                if colored & bit != 0 {
+                    *mana_sources.entry(label.to_string()).or_insert(0) += 1;
+                }
+            }
+            if pm_eff & 32 != 0 {
+                *mana_sources.entry("C".to_string()).or_insert(0) += 1;
+            }
+        }
         if pack.flags[i] & FLAG_GC != 0 || is_permanent_fast_mana_gc(nm) {
             let owned = nm.to_string();
             if !gcs.contains(&owned) {
@@ -1111,6 +1175,11 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
             noncreatures,
             effective_four_drops: eff_4,
             color_counts,
+            mana_pips,
+            mana_sources,
+            total_price_usd: (total_usd_cents as f64) / 100.0,
+            total_price_eur: (total_eur_cents as f64) / 100.0,
+            priced_cards,
             avg_mv_nonland: avg_mv,
             curve,
             game_changers_count: gcs.len(),

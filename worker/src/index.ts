@@ -104,7 +104,7 @@ async function proxyStaticWebAsset(request: Request, pathname: string, pagesBase
       headers.set("X-Frame-Options", "DENY");
       headers.set(
         "Content-Security-Policy",
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' https://cards.scryfall.io data:; connect-src 'self' https://json.edhrec.com https://scrylens.agras.si; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' https://cards.scryfall.io data:; connect-src 'self' https://json.edhrec.com https://api.scryfall.com https://scrylens.agras.si; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
       );
     }
   }

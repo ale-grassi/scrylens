@@ -11,6 +11,7 @@ pub const SECTION_FIXED: u32 = 2;
 pub const SECTION_STRINGS: u32 = 3;
 pub const SECTION_TAGS: u32 = 4;
 pub const SECTION_NONLEGAL: u32 = 5;
+pub const SECTION_MARKET: u32 = 6;
 
 pub const FLAG_GC: u8 = 1 << 0;
 pub const FLAG_NEW_RELEASE: u8 = 1 << 1;
@@ -90,6 +91,10 @@ pub struct Pack {
     pub trig_bits: Vec<u8>,
     pub power_x2: Vec<i16>,
     pub toughness_x2: Vec<i16>,
+    pub price_usd_cents: Vec<u32>,
+    pub price_eur_cents: Vec<u32>,
+    pub rarity: Vec<u8>,
+    pub produced_mana_bits: Vec<u8>,
 
     pub names: StringColumn,
     pub mana_costs: StringColumn,
@@ -240,6 +245,30 @@ pub fn format_ci(bits: u8) -> String {
     out
 }
 
+pub fn format_rarity(code: u8) -> Option<&'static str> {
+    match code {
+        1 => Some("common"),
+        2 => Some("uncommon"),
+        3 => Some("rare"),
+        4 => Some("mythic"),
+        _ => None,
+    }
+}
+
+pub fn format_produced_mana(bits: u8) -> Option<String> {
+    if bits == 0 {
+        return None;
+    }
+    let mut out = String::with_capacity(6);
+    if bits & 1 != 0 { out.push('W'); }
+    if bits & 2 != 0 { out.push('U'); }
+    if bits & 4 != 0 { out.push('B'); }
+    if bits & 8 != 0 { out.push('R'); }
+    if bits & 16 != 0 { out.push('G'); }
+    if bits & 32 != 0 { out.push('C'); }
+    Some(out)
+}
+
 pub fn base_name(name: &str) -> &str {
     name.split(" // ").next().unwrap_or(name).trim()
 }
@@ -382,6 +411,18 @@ impl Pack {
             }
         }
 
+        let (price_usd_cents, price_eur_cents, rarity, produced_mana_bits) =
+            if let Some(mbytes) = sections.get(&SECTION_MARKET) {
+                let mut mc = Cursor::new(mbytes);
+                let usd = mc.read_u32_vec(n_cards)?;
+                let eur = mc.read_u32_vec(n_cards)?;
+                let rar = mc.take(n_cards)?.to_vec();
+                let prod = mc.take(n_cards)?.to_vec();
+                (usd, eur, rar, prod)
+            } else {
+                (vec![0u32; n_cards], vec![0u32; n_cards], vec![0u8; n_cards], vec![0u8; n_cards])
+            };
+
         let mut nonlegal_ci: HashMap<String, u8> = HashMap::new();
         if let Some(nlb) = sections.get(&SECTION_NONLEGAL) {
             if let Ok(pairs) = serde_json::from_slice::<Vec<(String, u8)>>(nlb) {
@@ -484,6 +525,10 @@ impl Pack {
             trig_bits,
             power_x2,
             toughness_x2,
+            price_usd_cents,
+            price_eur_cents,
+            rarity,
+            produced_mana_bits,
             names,
             mana_costs,
             type_lines,

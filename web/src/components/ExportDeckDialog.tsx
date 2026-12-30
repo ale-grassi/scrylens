@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Check, Copy, Download, ExternalLink, Link2 } from "lucide-react";
+import { Check, Copy, Download, ExternalLink, Link2, ShoppingCart } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -10,11 +10,16 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { copyToClipboard, encodeDeckFragment } from "@/lib/deckCodec";
 import {
+  buildTcgplayerMassEntryUrl,
+  type DeckDiffSummary,
   downloadTextFile,
   type ExportPlatform,
+  formatCardmarketWants,
   formatDeckForPlatform,
 } from "@/lib/deckEdit";
 import type { CommittedDeck } from "@/lib/types";
@@ -24,6 +29,7 @@ interface ExportDeckDialogProps {
   onOpenChange: (open: boolean) => void;
   committedDeck: CommittedDeck | null;
   roleByName: Map<string, string>;
+  diff?: DeckDiffSummary | null;
 }
 
 const PLATFORM_META: Record<
@@ -61,12 +67,16 @@ export function ExportDeckDialog({
   onOpenChange,
   committedDeck,
   roleByName,
+  diff,
 }: ExportDeckDialogProps) {
   const [platform, setPlatform] = useState<ExportPlatform>("moxfield");
   const [includeTags, setIncludeTags] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [buyScope, setBuyScope] = useState<"added" | "all">("added");
 
   const meta = PLATFORM_META[platform];
+  const hasAddedCards = Boolean(diff && diff.added.length > 0);
+  const effectiveBuyScope: "added" | "all" = hasAddedCards ? buyScope : "all";
 
   const exportText = useMemo(() => {
     if (!committedDeck) return "";
@@ -75,6 +85,21 @@ export function ExportDeckDialog({
       roleByName,
     });
   }, [committedDeck, platform, meta.supportsTags, includeTags, roleByName]);
+
+  const buyListCards = useMemo(() => {
+    if (!committedDeck) return [] as Array<{ name: string; qty: number }>;
+    if (effectiveBuyScope === "added" && diff && diff.added.length > 0) {
+      return diff.added;
+    }
+    const all: Array<{ name: string; qty: number }> = [];
+    for (const c of committedDeck.cards?.commanders || []) {
+      all.push({ name: c.name, qty: 1 });
+    }
+    for (const e of committedDeck.cards?.mainboard || []) {
+      all.push({ name: e.card.name, qty: e.qty });
+    }
+    return all;
+  }, [committedDeck, effectiveBuyScope, diff]);
 
   if (!committedDeck) return null;
 
@@ -114,13 +139,23 @@ export function ExportDeckDialog({
     }
   };
 
+  const handleBuyCardmarket = async () => {
+    if (!buyListCards.length) return;
+    const wants = formatCardmarketWants(buyListCards);
+    await copyToClipboard(wants);
+    toast.success(`Copied ${buyListCards.length} card(s) for Cardmarket Wants — paste into your Wants list.`);
+    window.open("https://www.cardmarket.com/en/Magic/Wants", "_blank", "noopener,noreferrer");
+  };
+
+  const tcgMassUrl = buyListCards.length ? buildTcgplayerMassEntryUrl(buyListCards) : "";
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="flex max-h-[88dvh] w-[95vw] max-w-2xl flex-col gap-3.5 overflow-hidden p-5 sm:max-w-2xl">
         <DialogHeader className="space-y-1 text-left">
           <DialogTitle className="text-lg">Export Decklist</DialogTitle>
           <DialogDescription className="text-xs">
-            Export your live {committedDeck.report.composition.total}-card list to Moxfield, Archidekt, ManaBox, MTGO, or share a direct ScryLens link.
+            Export your live {committedDeck.report.composition.total}-card list to Moxfield, Archidekt, ManaBox, MTGO, share a direct link, or buy cards in bulk.
           </DialogDescription>
         </DialogHeader>
 
@@ -146,7 +181,7 @@ export function ExportDeckDialog({
           )}
         </div>
 
-        <pre className="min-h-[200px] flex-1 overflow-y-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-relaxed text-foreground select-all">
+        <pre className="min-h-[180px] flex-1 overflow-y-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-relaxed text-foreground select-all">
           {exportText}
         </pre>
 
@@ -175,6 +210,64 @@ export function ExportDeckDialog({
             </Button>
           )}
         </div>
+
+        {/* Bulk Buy Strip: Cardmarket Wants & TCGplayer Mass Entry */}
+        {buyListCards.length > 0 && (
+          <>
+            <Separator />
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
+                  <ShoppingCart className="size-3.5" />
+                  Buy cards:
+                </span>
+                {hasAddedCards && diff && (
+                  <ToggleGroup
+                    type="single"
+                    value={effectiveBuyScope}
+                    onValueChange={(v) => {
+                      if (v === "added" || v === "all") setBuyScope(v);
+                    }}
+                    variant="outline"
+                    size="sm"
+                    aria-label="Buy list scope"
+                  >
+                    <ToggleGroupItem value="added" className="h-6 px-2 text-[11px]">
+                      Added (+{diff.totalAdded})
+                    </ToggleGroupItem>
+                    <ToggleGroupItem value="all" className="h-6 px-2 text-[11px]">
+                      Full Deck
+                    </ToggleGroupItem>
+                  </ToggleGroup>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleBuyCardmarket}
+                  className="h-7 gap-1 px-2.5 text-xs"
+                >
+                  Cardmarket Wants
+                  <ExternalLink className="size-3 text-muted-foreground" />
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  asChild
+                  className="h-7 gap-1 px-2.5 text-xs"
+                >
+                  <a href={tcgMassUrl} target="_blank" rel="noopener noreferrer">
+                    TCGplayer Mass Entry
+                    <ExternalLink className="size-3 text-muted-foreground" />
+                  </a>
+                </Button>
+              </div>
+            </div>
+          </>
+        )}
       </DialogContent>
     </Dialog>
   );

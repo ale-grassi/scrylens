@@ -1,5 +1,6 @@
 import {
   EXCLUDABLE_TYPES,
+  resolveCiAlias,
   sanitizeIsoDate,
   sanitizeNumParam,
   SEARCH_DEFAULTS,
@@ -19,6 +20,19 @@ export const CARD_TYPE_SLUGS = [
   "noncreature",
 ] as const;
 
+export const RARITY_SLUGS = ["common", "uncommon", "rare", "mythic"] as const;
+
+const RARITY_ALIAS_MAP: Record<string, (typeof RARITY_SLUGS)[number]> = {
+  c: "common",
+  common: "common",
+  u: "uncommon",
+  uncommon: "uncommon",
+  r: "rare",
+  rare: "rare",
+  m: "mythic",
+  mythic: "mythic",
+};
+
 export const SORT_ALIASES: Record<string, string> = {
   scrylens: "rrf",
   synergy: "rrf",
@@ -36,6 +50,11 @@ export const SORT_ALIASES: Record<string, string> = {
   mv: "mv",
   cmc: "mv",
   mana: "mv",
+  price: "price_eur",
+  cheapest: "price_eur",
+  budget: "price_eur",
+  eur: "price_eur",
+  usd: "price_usd",
   edhrec: "rrf",
   agreement: "agreement",
   multi: "agreement",
@@ -49,9 +68,11 @@ export interface SyntaxExample {
 
 export const QUERY_SYNTAX_EXAMPLES: SyntaxExample[] = [
   { syntax: "t:creature mv<=3", description: "Card type & max mana value", group: "scryfall" },
+  { syntax: "eur<=5 r:rare", description: "Budget price (eur<= / usd<=) & rarity", group: "scryfall" },
+  { syntax: "c:u id<=ub", description: "Card colors (c:, c=, c<=) or identity", group: "scryfall" },
   { syntax: "otag:draw-engine", description: "Require a Scryfall functional tag", group: "scryfall" },
   { syntax: "-t:land -otag:tutor", description: "Exclude lands, card types, or tags", group: "scryfall" },
-  { syntax: 'o:"second card"', description: "Oracle text phrase (or o:/regex/)", group: "scryfall" },
+  { syntax: 'o:"second card" -o:"enters tapped"', description: "Include or exclude oracle text (or o:/regex/)", group: "scryfall" },
   { syntax: "pow>=4 tou>=4", description: "Minimum creature power or toughness", group: "scryfall" },
   { syntax: "is:firstprint -is:gamechanger", description: "First printings only, no Game Changers", group: "scryfall" },
   { syntax: 'similar:"Rhystic Study"', description: "Mechanically similar cards (AI)", group: "scrylens" },
@@ -103,6 +124,32 @@ export function formatUnifiedQuery(
     if (s.mvMin) parts.push(`mv>=${s.mvMin}`);
     if (s.mv) parts.push(`mv<=${s.mv}`);
   }
+  if (s.eurMin && s.eurMax && s.eurMin === s.eurMax) {
+    parts.push(`eur=${s.eurMax}`);
+  } else {
+    if (s.eurMin) parts.push(`eur>=${s.eurMin}`);
+    if (s.eurMax) parts.push(`eur<=${s.eurMax}`);
+  }
+  if (s.usdMin && s.usdMax && s.usdMin === s.usdMax) {
+    parts.push(`usd=${s.usdMax}`);
+  } else {
+    if (s.usdMin) parts.push(`usd>=${s.usdMin}`);
+    if (s.usdMax) parts.push(`usd<=${s.usdMax}`);
+  }
+  if (s.colors) {
+    const op = s.colorMode === "exact" ? "=" : s.colorMode === "subset" ? "<=" : ":";
+    parts.push(`c${op}${s.colors.toLowerCase()}`);
+  }
+  if (s.ciFilter) {
+    const op = s.ciMode === "exact" ? "=" : "<=";
+    parts.push(`id${op}${s.ciFilter.toLowerCase()}`);
+  }
+  for (const r of s.rarities) {
+    parts.push(`r:${r}`);
+  }
+  for (const nr of s.notRarities) {
+    parts.push(`-r:${nr}`);
+  }
   if (s.powerMin && s.powerMax && s.powerMin === s.powerMax) {
     parts.push(`pow=${s.powerMin}`);
   } else {
@@ -130,6 +177,9 @@ export function formatUnifiedQuery(
   }
   if (s.rx) {
     parts.push(`o:/${s.rx.replace(/\//g, "\\/")}/`);
+  }
+  for (const no of s.notOracle) {
+    parts.push(`-o:${quoteIfNeeded(no, true)}`);
   }
   if (s.trig) {
     parts.push(`trigger:${s.trig}`);
@@ -199,6 +249,9 @@ export function parseUnifiedQuery(
     like: [],
     edhrec: [],
     notTypes: [],
+    rarities: [],
+    notRarities: [],
+    notOracle: [],
     ci: base.ci,
     sort: base.sort,
     noLands: false,
@@ -239,7 +292,7 @@ export function parseUnifiedQuery(
   // 4. Extract structured operator tokens (quoted or single-token values)
   // Matches: optional `-`, key, comparator (`<=`, `>=`, `<`, `>`, `=`, `:`), and quoted or non-space value
   const opRe =
-    /(?:^|\s)(-?)(t|type|otag|tag|oracletag|function|mv|cmc|pow|power|tou|toughness|name|n|o|oracle|is|trigger|trig|date|year|edhrec|sort|order|include)(<=|>=|<|>|=|:)(?:"([^"]+)"|'([^']+)'|([^\s]+))/gi;
+    /(?:^|\s)(-?)(t|type|otag|tag|oracletag|function|mv|cmc|eur|usd|r|rarity|c|color|id|identity|pow|power|tou|toughness|name|n|o|oracle|is|trigger|trig|date|year|edhrec|sort|order|include)(<=|>=|<|>|=|:)(?:"([^"]+)"|'([^']+)'|([^\s]+))/gi;
 
   src = src.replace(
     opRe,
@@ -308,6 +361,73 @@ export function parseUnifiedQuery(
           return " ";
         }
 
+        case "eur":
+        case "usd": {
+          if (isNeg) return full;
+          const num = Number(val);
+          if (!Number.isFinite(num) || num < 0) return full;
+          const setMin = (v: number) => {
+            const s = sanitizeNumParam(String(Math.round(v * 100) / 100), { min: 0 });
+            if (key === "eur") next.eurMin = s;
+            else next.usdMin = s;
+          };
+          const setMax = (v: number) => {
+            const s = sanitizeNumParam(String(Math.max(0, Math.round(v * 100) / 100)), { min: 0 });
+            if (key === "eur") next.eurMax = s;
+            else next.usdMax = s;
+          };
+          if (op === "<=") setMax(num);
+          else if (op === "<") setMax(Math.max(0, num - 0.01));
+          else if (op === ">=") setMin(num);
+          else if (op === ">") setMin(num + 0.01);
+          else {
+            setMin(num);
+            setMax(num);
+          }
+          return " ";
+        }
+
+        case "r":
+        case "rarity": {
+          const canon = RARITY_ALIAS_MAP[valLow];
+          if (!canon) return full;
+          const idx = RARITY_SLUGS.indexOf(canon);
+          if (isNeg) {
+            addUnique(next.notRarities, canon);
+            return " ";
+          }
+          if (op === ">=" || op === ">") {
+            const start = op === ">" ? idx + 1 : idx;
+            for (const r of RARITY_SLUGS.slice(start)) addUnique(next.rarities, r);
+          } else if (op === "<=" || op === "<") {
+            const end = op === "<" ? idx : idx + 1;
+            for (const r of RARITY_SLUGS.slice(0, end)) addUnique(next.rarities, r);
+          } else {
+            addUnique(next.rarities, canon);
+          }
+          return " ";
+        }
+
+        case "c":
+        case "color": {
+          if (isNeg) return full;
+          const resolved = resolveCiAlias(val);
+          if (!resolved || !/^(?:C|[WUBRG]+)$/.test(resolved)) return full;
+          next.colors = resolved;
+          next.colorMode = op === "=" ? "exact" : op === "<=" || op === "<" ? "subset" : "at_least";
+          return " ";
+        }
+
+        case "id":
+        case "identity": {
+          if (isNeg) return full;
+          const resolved = resolveCiAlias(val);
+          if (!resolved || !/^(?:C|[WUBRG]+)$/.test(resolved)) return full;
+          next.ciFilter = resolved;
+          next.ciMode = op === "=" ? "exact" : "subset";
+          return " ";
+        }
+
         case "pow":
         case "power": {
           const num = Number(val);
@@ -342,7 +462,10 @@ export function parseUnifiedQuery(
 
         case "o":
         case "oracle": {
-          if (isNeg) return full;
+          if (isNeg) {
+            addUnique(next.notOracle, val);
+            return " ";
+          }
           // Escape plain Scryfall oracle text literal (e.g. o:"draw a card" or o:flying) into regex
           const escaped = val.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           next.rx = next.rx ? `${next.rx}.*${escaped}` : escaped;
@@ -443,7 +566,7 @@ export function parseUnifiedQuery(
   return next;
 }
 
-export type QueryAutocompleteKind = "card" | "tag" | "type" | "flag" | "sort";
+export type QueryAutocompleteKind = "card" | "tag" | "type" | "rarity" | "flag" | "sort";
 
 export interface ExtractedQueryToken {
   kind: QueryAutocompleteKind;
@@ -495,6 +618,20 @@ export function extractQueryAutocompleteToken(rawVal: string): ExtractedQueryTok
     const matchStart = rawVal.length - typeMatch[0].length + (typeMatch[0].startsWith(" ") ? 1 : 0);
     return {
       kind: "type",
+      token,
+      prefix,
+      replaceStart: matchStart,
+      replaceEnd: rawVal.length,
+    };
+  }
+
+  const rarityMatch = rawVal.match(/(?:^|\s)(-?(?:r|rarity):)([a-z]*)$/i);
+  if (rarityMatch) {
+    const prefix = rarityMatch[1];
+    const token = rarityMatch[2];
+    const matchStart = rawVal.length - rarityMatch[0].length + (rarityMatch[0].startsWith(" ") ? 1 : 0);
+    return {
+      kind: "rarity",
       token,
       prefix,
       replaceStart: matchStart,

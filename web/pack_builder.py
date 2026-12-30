@@ -50,8 +50,11 @@ SECTION_FIXED = 2
 SECTION_STRINGS = 3
 SECTION_TAGS = 4
 SECTION_NONLEGAL = 5
+SECTION_MARKET = 6
 
 _CI_BITS = {"W": 1, "U": 2, "B": 4, "R": 8, "G": 16}
+_MANA_BITS = {"W": 1, "U": 2, "B": 4, "R": 8, "G": 16, "C": 32}
+_RARITY_CODE = {"common": 1, "uncommon": 2, "rare": 3, "mythic": 4}
 
 
 def _encode_varint(n: int, out: bytearray) -> None:
@@ -92,6 +95,44 @@ def _stat_x2(val: float | None) -> int:
         return -32768
     scaled = int(round(val * 2.0))
     return max(-32767, min(32767, scaled))
+
+
+def _parse_price_cents(prices: dict[str, Any] | None, keys: tuple[str, ...]) -> int:
+    if not isinstance(prices, dict):
+        return 0
+    for k in keys:
+        raw = prices.get(k)
+        if raw is None or raw == "":
+            continue
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(v) and v > 0.0:
+            return min(2_000_000_000, max(1, int(round(v * 100.0))))
+    return 0
+
+
+def _produced_mana_bits(card: dict[str, Any], tl_front: str, oracle_text: str) -> int:
+    bits = 0
+    for sym in card.get("produced_mana") or []:
+        bits |= _MANA_BITS.get(str(sym).upper(), 0)
+    if bits == 0 and "Land" in tl_front:
+        low = oracle_text.lower()
+        if "search your library" in low:
+            if "plains" in low:
+                bits |= 1
+            if "island" in low:
+                bits |= 2
+            if "swamp" in low:
+                bits |= 4
+            if "mountain" in low:
+                bits |= 8
+            if "forest" in low:
+                bits |= 16
+            if bits == 0 and "basic land" in low:
+                bits |= 0b11111
+    return bits
 
 
 def build_pack_bytes(
@@ -153,6 +194,10 @@ def build_pack_bytes(
     trig_bits_arr = bytearray()
     pow_x2: list[int] = []
     tou_x2: list[int] = []
+    price_usd_cents: list[int] = []
+    price_eur_cents: list[int] = []
+    rarity_arr = bytearray()
+    produced_mana_arr = bytearray()
 
     names: list[str] = []
     mana_costs: list[str] = []
@@ -233,7 +278,14 @@ def build_pack_bytes(
         layout_labels.append(card_layout_label(c))
         sets_col.append(str(c.get("set") or ""))
         keywords_col.append(" ".join(str(k) for k in (c.get("keywords") or [])))
-        oracles.append(card_oracle_text(c))
+        oracle_txt = card_oracle_text(c)
+        oracles.append(oracle_txt)
+
+        prices = c.get("prices") if isinstance(c.get("prices"), dict) else None
+        price_usd_cents.append(_parse_price_cents(prices, ("usd", "usd_foil", "usd_etched")))
+        price_eur_cents.append(_parse_price_cents(prices, ("eur", "eur_foil")))
+        rarity_arr.append(_RARITY_CODE.get(str(c.get("rarity") or "").lower(), 0))
+        produced_mana_arr.append(_produced_mana_bits(c, tl_front, oracle_txt))
 
     fixed_sec = (
         bytes(uuids)
@@ -334,6 +386,12 @@ def build_pack_bytes(
     }
     meta_sec = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     nonlegal_sec = json.dumps(nonlegal_entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    market_sec = (
+        struct.pack(f"<{n_cards}I", *price_usd_cents)
+        + struct.pack(f"<{n_cards}I", *price_eur_cents)
+        + bytes(rarity_arr)
+        + bytes(produced_mana_arr)
+    )
 
     sections = [
         (SECTION_META, meta_sec),
@@ -341,6 +399,7 @@ def build_pack_bytes(
         (SECTION_STRINGS, strings_sec),
         (SECTION_TAGS, tags_sec),
         (SECTION_NONLEGAL, nonlegal_sec),
+        (SECTION_MARKET, market_sec),
     ]
 
     # Assemble 8-byte-aligned SLPK file

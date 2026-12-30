@@ -1200,4 +1200,200 @@ mod tests {
         let huge_deck = (0..6).map(|i| format!("100 Card {i}")).collect::<Vec<_>>().join("\n");
         assert!(gaps::parse_decklist_text(&huge_deck).is_err());
     }
+
+    #[test]
+    fn test_section_market_filters_prices_and_mana_sources() {
+        let n = 4usize;
+        let meta = serde_json::to_vec(&json!({
+            "format": "SLPK",
+            "version": 1,
+            "built_at": "2026-12-30T00:00:00Z",
+            "oracle_updated_at": "2026-12-30",
+            "n_cards": n,
+            "n_tags": 0,
+            "n_game_changers": 0,
+            "n_nonlegal": 0
+        }))
+        .unwrap();
+
+        let mut fixed = Vec::new();
+        for i in 0..n {
+            let mut u = [0u8; 16];
+            u[0] = (i as u8) + 10;
+            fixed.extend_from_slice(&u);
+        }
+        // cmc_x2: 3, 2, 4, 0 (land)
+        for v in [6u16, 4, 8, 0] {
+            fixed.extend_from_slice(&v.to_le_bytes());
+        }
+        // edhrec_rank
+        for v in [300u32, 1200, 8000, 50] {
+            fixed.extend_from_slice(&v.to_le_bytes());
+        }
+        // released
+        for v in [20161111u32, 20230623, 20240209, 20110617] {
+            fixed.extend_from_slice(&v.to_le_bytes());
+        }
+        // ci_bits: WB (5), U (2), UB (6), WUBRG (31 -> Command Tower)
+        fixed.extend_from_slice(&[1 | 4, 2, 2 | 4, 0]);
+        // color_bits: WB (5), U (2), UB (6), C (0)
+        fixed.extend_from_slice(&[1 | 4, 2, 2 | 4, 0]);
+        // flags: Tymna cmdr, card1 normal, card2 normal, card3 land
+        fixed.extend_from_slice(&[pack::FLAG_SINGLE_CMDR, 0, 0, pack::FLAG_IS_LAND]);
+        fixed.extend_from_slice(&[0u8; 4]); // role_bits
+        fixed.extend_from_slice(&[pack::TRIG_GENERIC_PARTNER, 0, 0, 0]); // trig_bits
+        for v in [4i16, 2, 6, i16::MIN] {
+            fixed.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [4i16, 2, 6, i16::MIN] {
+            fixed.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut strings = Vec::new();
+        strings.extend(write_str_col(&[
+            "Tymna the Weaver",
+            "Budget Counter",
+            "Expensive Mythic",
+            "Command Tower",
+        ]));
+        strings.extend(write_str_col(&["{1}{W}{B}", "{U}{U}", "{2}{U}{B}", ""]));
+        strings.extend(write_str_col(&[
+            "Legendary Creature — Human Cleric",
+            "Instant",
+            "Creature — Horror",
+            "Land",
+        ]));
+        strings.extend(write_str_col(&["2/2", "", "3/3", ""]));
+        strings.extend(write_str_col(&["", "", "", ""]));
+        strings.extend(write_str_col(&["c16", "ltr", "mkm", "cmd"]));
+        strings.extend(write_str_col(&["Partner", "", "", ""]));
+        strings.extend(write_str_col(&[
+            "Partner\nPay X life and draw X cards.",
+            "Counter target spell.",
+            "This creature enters tapped. Draw two cards.",
+            "{T}: Add one mana of any color in your commander's color identity.",
+        ]));
+
+        // Empty tags section
+        let mut tags = Vec::new();
+        tags.extend_from_slice(&0u32.to_le_bytes());
+        tags.extend(write_str_col(&[]));
+        tags.extend(write_str_col(&[]));
+        tags.extend_from_slice(&0u32.to_le_bytes());
+        tags.extend_from_slice(&0u32.to_le_bytes());
+        let aliases = b"{}";
+        tags.extend_from_slice(&(aliases.len() as u32).to_le_bytes());
+        tags.extend_from_slice(aliases);
+
+        let nonlegal = serde_json::to_vec(&Vec::<String>::new()).unwrap();
+
+        // SECTION_MARKET: usd_cents, eur_cents, rarity (1=C,2=U,3=R,4=M), produced_mana_bits
+        let mut market = Vec::new();
+        for v in [3500u32, 150, 2400, 35] {
+            market.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [2800u32, 120, 1950, 30] {
+            market.extend_from_slice(&v.to_le_bytes());
+        }
+        market.extend_from_slice(&[4u8, 2, 4, 1]); // Mythic, Uncommon, Mythic, Common
+        market.extend_from_slice(&[0u8, 0, 0, 1 | 2 | 4 | 8 | 16]); // Command Tower produces WUBRG
+
+        let secs: Vec<(u32, Vec<u8>)> = vec![
+            (pack::SECTION_META, meta),
+            (pack::SECTION_FIXED, fixed),
+            (pack::SECTION_STRINGS, strings),
+            (pack::SECTION_TAGS, tags),
+            (pack::SECTION_NONLEGAL, nonlegal),
+            (pack::SECTION_MARKET, market),
+        ];
+
+        let mut offset = 16 + secs.len() * 16;
+        offset = (offset + 7) & !7;
+        let mut table = Vec::new();
+        let mut body = Vec::new();
+        for (sid, sbytes) in secs {
+            table.extend_from_slice(&sid.to_le_bytes());
+            table.extend_from_slice(&(offset as u32).to_le_bytes());
+            table.extend_from_slice(&(sbytes.len() as u32).to_le_bytes());
+            table.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&sbytes);
+            offset += sbytes.len();
+            while offset & 7 != 0 {
+                body.push(0);
+                offset += 1;
+            }
+        }
+        let mut slpk = Vec::new();
+        slpk.extend_from_slice(pack::PACK_MAGIC);
+        slpk.extend_from_slice(&pack::PACK_VERSION.to_le_bytes());
+        slpk.extend_from_slice(&(n as u32).to_le_bytes());
+        slpk.extend_from_slice(&6u32.to_le_bytes());
+        slpk.extend_from_slice(&table);
+        slpk.extend_from_slice(&body);
+
+        let p = Pack::parse(&slpk).expect("parse SLPK with SECTION_MARKET");
+        assert_eq!(p.price_eur_cents[1], 120);
+        assert_eq!(p.rarity[1], 2);
+        assert_eq!(p.produced_mana_bits[3], 31);
+
+        // 1. eur_max + sort=price_eur
+        let budget_req = QueryRequest {
+            eur_max: Some(5.0),
+            sort: Some("price_eur".into()),
+            top: Some(10),
+            ..Default::default()
+        };
+        let res = query::run_find(&p, None, None, &budget_req, None).expect("budget find ok");
+        assert_eq!(
+            res.top.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["Command Tower", "Budget Counter"]
+        );
+        assert_eq!(res.top[0].price_eur, Some(0.3));
+        assert_eq!(res.top[0].produced_mana.as_deref(), Some("WUBRG"));
+
+        // 2. rarity + not_rarities + colors exact + not_oracle_contains
+        let rare_req = QueryRequest {
+            rarities: Some(vec!["mythic".into()]),
+            not_oracle_contains: Some(vec!["enters tapped".into()]),
+            top: Some(10),
+            ..Default::default()
+        };
+        let res_r = query::run_find(&p, None, None, &rare_req, None).expect("rarity find ok");
+        assert_eq!(res_r.top.len(), 1);
+        assert_eq!(res_r.top[0].name, "Tymna the Weaver");
+        assert!(res_r.top[0].can_be_commander);
+        assert!(res_r.top[0].is_partner_capable);
+
+        let exact_u_req = QueryRequest {
+            colors: Some("U".into()),
+            color_mode: Some("exact".into()),
+            top: Some(10),
+            ..Default::default()
+        };
+        let res_u = query::run_find(&p, None, None, &exact_u_req, None).expect("exact color ok");
+        assert_eq!(res_u.top.len(), 1);
+        assert_eq!(res_u.top[0].name, "Budget Counter");
+
+        let cmdr_req = QueryRequest {
+            commander_only: Some(true),
+            top: Some(10),
+            ..Default::default()
+        };
+        let res_c = query::run_find(&p, None, None, &cmdr_req, None).expect("commander_only ok");
+        assert_eq!(res_c.top.len(), 1);
+        assert_eq!(res_c.top[0].name, "Tymna the Weaver");
+
+        // 3. Gap analysis computes mana_pips, masked mana_sources, and deck price totals
+        let deck = "Commander\n1 Tymna the Weaver\n\nDeck\n1 Command Tower\n";
+        let rep = gaps::analyze_gaps(&p, None, deck).expect("gaps ok");
+        assert_eq!(rep.composition.mana_pips.get("W"), Some(&1));
+        assert_eq!(rep.composition.mana_pips.get("B"), Some(&1));
+        // Command Tower masked to WB commander identity -> 1 W source, 1 B source, 0 U/R/G sources
+        assert_eq!(rep.composition.mana_sources.get("W"), Some(&1));
+        assert_eq!(rep.composition.mana_sources.get("B"), Some(&1));
+        assert_eq!(rep.composition.mana_sources.get("U"), None);
+        assert_eq!(rep.composition.priced_cards, 2);
+        assert!((rep.composition.total_price_usd - 35.35).abs() < 0.01);
+        assert!((rep.composition.total_price_eur - 28.30).abs() < 0.01);
+    }
 }

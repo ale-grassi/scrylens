@@ -252,6 +252,180 @@ export function setCardTagInDeckText(deckText: string, cardName: string, tag: st
   return deckText;
 }
 
+/**
+ * Replaces the deck's Commander(s) cleanly in `deckText`, removing any promoted cards from
+ * mainboard so they aren't duplicated and optionally moving old commanders into the 99.
+ */
+export function setCommandersInDeckText(
+  deckText: string,
+  newCommanders: string[],
+  opts: { moveOldToMainboard?: boolean } = {}
+): string {
+  const { moveOldToMainboard = false } = opts;
+  const cleanCmdrs: string[] = [];
+  const newCmdrKeys = new Set<string>();
+  for (const nm of newCommanders) {
+    const clean = nm.trim();
+    if (!clean) continue;
+    const k = cardKey(clean);
+    if (!newCmdrKeys.has(k)) {
+      newCmdrKeys.add(k);
+      cleanCmdrs.push(clean);
+    }
+  }
+
+  const parsed = parseAllDeckLines(deckText);
+  const oldCommanders: string[] = [];
+  const mainLines: string[] = [];
+  const sideLines: string[] = [];
+  const seenMainKeys = new Set<string>();
+
+  for (const p of parsed) {
+    if (!p.isCard) continue;
+    const k = cardKey(p.name);
+    if (p.section === "commander") {
+      if (!oldCommanders.some((x) => cardKey(x) === k)) oldCommanders.push(p.name);
+      continue;
+    }
+    if (p.section === "sideboard" || p.section === "maybeboard") {
+      sideLines.push(formatEditedCardLine(p.qty, p.name, p.setPart, p.tags));
+      continue;
+    }
+    if (newCmdrKeys.has(k)) continue;
+    seenMainKeys.add(k);
+    mainLines.push(formatEditedCardLine(p.qty, p.name, p.setPart, p.tags));
+  }
+
+  if (moveOldToMainboard) {
+    for (const old of oldCommanders) {
+      const k = cardKey(old);
+      if (!newCmdrKeys.has(k) && !seenMainKeys.has(k)) {
+        seenMainKeys.add(k);
+        mainLines.push(`1 ${old}`);
+      }
+    }
+  }
+
+  const out: string[] = [];
+  if (cleanCmdrs.length > 0) {
+    out.push("Commander");
+    for (const c of cleanCmdrs) out.push(`1 ${c}`);
+    out.push("");
+  }
+  out.push("Deck");
+  out.push(...mainLines);
+  if (sideLines.length > 0) {
+    out.push("", "Sideboard");
+    out.push(...sideLines);
+  }
+  return out.join("\n").trim() + "\n";
+}
+
+export interface DeckDiffEntry {
+  name: string;
+  qty: number;
+}
+
+export interface DeckDiffSummary {
+  added: DeckDiffEntry[];
+  removed: DeckDiffEntry[];
+  totalAdded: number;
+  totalRemoved: number;
+  commandersChanged: boolean;
+  addedCommanders: string[];
+  removedCommanders: string[];
+}
+
+/** Computes a crisp Cut → Add diff between the originally loaded deck baseline and the current live decklist. */
+export function computeDeckDiff(baselineText: string, currentText: string): DeckDiffSummary {
+  const tally = (txt: string) => {
+    const counts = new Map<string, { name: string; qty: number }>();
+    const cmdrs = new Map<string, string>();
+    for (const p of parseAllDeckLines(txt)) {
+      if (!p.isCard || p.section === "sideboard" || p.section === "maybeboard") continue;
+      const k = cardKey(p.name);
+      if (p.section === "commander") {
+        cmdrs.set(k, p.name);
+      }
+      const prev = counts.get(k);
+      counts.set(k, { name: prev?.name || p.name, qty: (prev?.qty || 0) + p.qty });
+    }
+    return { counts, cmdrs };
+  };
+
+  const base = tally(baselineText);
+  const curr = tally(currentText);
+  const added: DeckDiffEntry[] = [];
+  const removed: DeckDiffEntry[] = [];
+
+  for (const [k, c] of curr.counts.entries()) {
+    const bQty = base.counts.get(k)?.qty || 0;
+    if (c.qty > bQty) added.push({ name: c.name, qty: c.qty - bQty });
+  }
+  for (const [k, b] of base.counts.entries()) {
+    const cQty = curr.counts.get(k)?.qty || 0;
+    if (b.qty > cQty) removed.push({ name: b.name, qty: b.qty - cQty });
+  }
+
+  added.sort((a, b) => a.name.localeCompare(b.name));
+  removed.sort((a, b) => a.name.localeCompare(b.name));
+
+  const addedCommanders = [...curr.cmdrs.entries()]
+    .filter(([k]) => !base.cmdrs.has(k))
+    .map(([, nm]) => nm);
+  const removedCommanders = [...base.cmdrs.entries()]
+    .filter(([k]) => !curr.cmdrs.has(k))
+    .map(([, nm]) => nm);
+
+  return {
+    added,
+    removed,
+    totalAdded: added.reduce((s, e) => s + e.qty, 0),
+    totalRemoved: removed.reduce((s, e) => s + e.qty, 0),
+    commandersChanged: addedCommanders.length > 0 || removedCommanders.length > 0,
+    addedCommanders,
+    removedCommanders,
+  };
+}
+
+export function formatChangelogText(diff: DeckDiffSummary): string {
+  const lines: string[] = [];
+  if (diff.commandersChanged) {
+    if (diff.removedCommanders.length) lines.push(`Commander Out: ${diff.removedCommanders.join(", ")}`);
+    if (diff.addedCommanders.length) lines.push(`Commander In: ${diff.addedCommanders.join(", ")}`);
+    lines.push("");
+  }
+  if (diff.added.length) {
+    lines.push(`Added (+${diff.totalAdded}):`);
+    for (const e of diff.added) lines.push(`+ ${e.qty} ${e.name}`);
+  }
+  if (diff.removed.length) {
+    if (lines.length) lines.push("");
+    lines.push(`Cut (-${diff.totalRemoved}):`);
+    for (const e of diff.removed) lines.push(`- ${e.qty} ${e.name}`);
+  }
+  return lines.join("\n").trim();
+}
+
+/** Formats cards cleanly for Cardmarket Wants List import (uses front face name for DFCs). */
+export function formatCardmarketWants(cards: Array<{ name: string; qty?: number }>): string {
+  return cards
+    .slice()
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((c) => `${c.qty ?? 1} ${c.name.split(" // ")[0].trim()}`)
+    .join("\n");
+}
+
+/** Builds a direct TCGplayer Mass Entry URL prefilled with the given cards. */
+export function buildTcgplayerMassEntryUrl(cards: Array<{ name: string; qty?: number }>): string {
+  const encoded = cards
+    .slice()
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((c) => `${c.qty ?? 1} ${c.name.split(" // ")[0].trim()}`)
+    .join("||");
+  return `https://www.tcgplayer.com/massentry?productline=Magic&c=${encodeURIComponent(encoded)}`;
+}
+
 /** Resolves a Moxfield/Archidekt display tag for a card using custom user tags first, then smart functional role. */
 export function resolveDeckCardTag(
   card: CardHit,

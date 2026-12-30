@@ -60,16 +60,19 @@ import {
 import { computeEffectiveBracket, DeckGapsView, ROLE_GROUP_PRIORITY } from "@/components/DeckGapsView";
 import { ExportDeckDialog } from "@/components/ExportDeckDialog";
 import { ManaSymbols } from "@/components/ManaText";
+import { SampleHandDialog } from "@/components/SampleHandDialog";
 import { TagsView } from "@/components/TagsView";
-import { TokenCombobox } from "@/components/TokenCombobox";
+import { type ComboOption, TokenCombobox } from "@/components/TokenCombobox";
 import { TriageSheet } from "@/components/TriageSheet";
 import { useScrylensWorker } from "@/hooks/useScrylensWorker";
 import { useTriageStore } from "@/hooks/useTriageStore";
 import {
   cardKey,
   clearDeckHashFromUrl,
+  colorIdentityWithin,
   decodeDeckFragment,
   EXCLUDABLE_TYPES,
+  formatCardPrice,
   parseFiniteNumber,
   readStateFromUrl,
   sanitizeIsoDate,
@@ -87,12 +90,15 @@ import {
   formatUnifiedQuery,
   parseUnifiedQuery,
   QUERY_SYNTAX_EXAMPLES,
+  RARITY_SLUGS,
 } from "@/lib/querySyntax";
 import { detectDeckUrl, normalizeImportedDeckText } from "@/lib/deckImport";
 import {
   addCardToDeckText,
+  computeDeckDiff,
   removeCardFromDeckText,
   setCardTagInDeckText,
+  setCommandersInDeckText,
 } from "@/lib/deckEdit";
 import {
   deckIdentityKey,
@@ -101,9 +107,15 @@ import {
   type SavedDeckEntry,
   upsertSavedDeck,
 } from "@/lib/deckLibrary";
+import {
+  loadPreferredPrints,
+  persistPreferredPrints,
+  type PreferredPrint,
+} from "@/lib/preferredPrints";
 import type {
   CardHit,
   CommittedDeck,
+  Currency,
   DeckCardsResponse,
   DeckCombosReport,
   EdhrecPageData,
@@ -119,6 +131,7 @@ import { cn } from "@/lib/utils";
 
 const VIEW_KEY = "scrylens-view-v1";
 const THEME_KEY = "scrylens-theme-v1";
+const CURRENCY_KEY = "scrylens-currency-v1";
 const LAST_DECK_KEY = "scrylens-last-deck-v1";
 const DISCOVER_PAGE_SIZE = 48;
 
@@ -135,6 +148,17 @@ const PRESET_RESET: Partial<SearchState> = {
   any: [],
   notTags: [],
   mv: "",
+  usdMin: "",
+  usdMax: "",
+  eurMin: "",
+  eurMax: "",
+  rarities: [],
+  notRarities: [],
+  colors: "",
+  colorMode: "",
+  ciFilter: "",
+  ciMode: "",
+  notOracle: [],
   newOnly: false,
   noLands: true,
   sort: "rrf",
@@ -203,13 +227,24 @@ const DECK_UPGRADE_CHIPS: UpgradePreset[] = [
   },
 ];
 
-const SORT_OPTIONS: { value: string; label: string }[] = [
-  { value: "rrf", label: "ScryLens AI" },
-  { value: "sleeper", label: "Rare Gems (EDHREC #3,500+)" },
-  { value: "newest", label: "Newest Releases" },
-  { value: "mv", label: "Lowest Mana Cost" },
-  { value: "agreement", label: "Multi-Signal Match" },
-];
+function loadSavedCurrency(): Currency {
+  try {
+    return localStorage.getItem(CURRENCY_KEY) === "usd" ? "usd" : "eur";
+  } catch {
+    return "eur";
+  }
+}
+
+function getSortOptions(currency: Currency): { value: string; label: string }[] {
+  return [
+    { value: "rrf", label: "ScryLens AI" },
+    { value: "sleeper", label: "Rare Gems (EDHREC #3,500+)" },
+    { value: "newest", label: "Newest Releases" },
+    { value: "mv", label: "Lowest Mana Cost" },
+    { value: currency === "usd" ? "price_usd" : "price_eur", label: "Cheapest First" },
+    { value: "agreement", label: "Multi-Signal Match" },
+  ];
+}
 
 const CARD_TYPE_OPTIONS: { value: string; label: string }[] = [
   { value: "__any__", label: "Any type" },
@@ -329,15 +364,20 @@ export function App() {
   }, []);
 
   const engine = useScrylensWorker({ onSynergyReady: handleSynergyReady });
-  const triage = useTriageStore();
+  const [activeDeckId, setActiveDeckId] = useState<string | null>(null);
+  const triage = useTriageStore(activeDeckId);
 
   const [theme, setTheme] = useState<"dark" | "light">(loadSavedTheme);
+  const [currency, setCurrency] = useState<Currency>(loadSavedCurrency);
+  const [preferredPrints, setPreferredPrints] = useState<Record<string, PreferredPrint>>(loadPreferredPrints);
   const [activeTab, setActiveTab] = useState<TabId>("overview");
   const [deckEditorOpen, setDeckEditorOpen] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>(loadSavedView);
   const [triageOpen, setTriageOpen] = useState(false);
   const [askAiOpen, setAskAiOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [sampleHandOpen, setSampleHandOpen] = useState(false);
+  const [deckBaselineText, setDeckBaselineText] = useState<string>("");
   const [deckUndoStack, setDeckUndoStack] = useState<string[]>([]);
   const [mobileQuickFiltersOpen, setMobileQuickFiltersOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -397,7 +437,6 @@ export function App() {
     }
   });
   const [savedDecks, setSavedDecks] = useState<SavedDeckEntry[]>(loadDeckLibrary);
-  const [activeDeckId, setActiveDeckId] = useState<string | null>(null);
   const [deckCombos, setDeckCombos] = useState<DeckCombosReport | null>(null);
   const [combosLoading, setCombosLoading] = useState(false);
   const [combosError, setCombosError] = useState("");
@@ -630,8 +669,19 @@ export function App() {
         oracle_regex: st.rx || null,
         name_contains: st.name || null,
         ci: activeDeck.report.color_identity || null,
+        ci_filter: st.ciFilter || null,
+        ci_mode: st.ciMode || null,
+        colors: st.colors || null,
+        color_mode: st.colorMode || null,
         mv_min: mvMinVal,
         mv_max: mvMaxVal,
+        usd_min: parseFiniteNumber(st.usdMin),
+        usd_max: parseFiniteNumber(st.usdMax),
+        eur_min: parseFiniteNumber(st.eurMin),
+        eur_max: parseFiniteNumber(st.eurMax),
+        rarities: st.rarities.length ? st.rarities : null,
+        not_rarities: st.notRarities.length ? st.notRarities : null,
+        not_oracle_contains: st.notOracle.length ? st.notOracle : null,
         power_min: pMinVal,
         power_max: pMaxVal,
         toughness_min: tMinVal,
@@ -836,6 +886,10 @@ export function App() {
         const committed: CommittedDeck = { text: finalText, report: rep, cards };
         setCommittedDeck(committed);
         committedDeckRef.current = committed;
+        if (!silentEdit) {
+          setDeckBaselineText(finalText);
+          setDeckUndoStack([]);
+        }
         const deckId = deckIdentityKey(rep.commanders, preferredTitle || "");
         setActiveDeckId(deckId);
         setSavedDecks((prev) => {
@@ -1075,7 +1129,7 @@ export function App() {
   );
 
   const searchCardNamesCombo = useCallback(
-    async (tok: string) => {
+    async (tok: string): Promise<ComboOption[]> => {
       if (!engine.isReady || tok.length < 2) return [];
       const res = await engine.call<SearchResponse>("find", { name_contains: tok, top: 40, sort: "edhrec" });
       const q = tok.toLowerCase();
@@ -1095,6 +1149,95 @@ export function App() {
         }));
     },
     [engine]
+  );
+
+  const searchDeckQuickAddCombo = useCallback(
+    async (tok: string): Promise<ComboOption[]> => {
+      if (!engine.isReady || tok.length < 2) return [];
+      const res = await engine.call<SearchResponse>("find", { name_contains: tok, top: 50, sort: "edhrec" });
+      const q = tok.toLowerCase();
+      const deckCi = committedDeckRef.current?.report.color_identity || "";
+      const curDeckKeys = new Set<string>();
+      for (const nm of committedDeckRef.current?.report.commanders || []) curDeckKeys.add(cardKey(nm));
+      for (const e of committedDeckRef.current?.cards?.mainboard || []) curDeckKeys.add(cardKey(e.card.name));
+
+      const score = (s: string) => (s === q ? 0 : s.startsWith(q) ? 1 : s.includes(` ${q}`) ? 2 : 3);
+      return (res.top || [])
+        .slice()
+        .sort((a, b) => {
+          const ds = score(a.name.toLowerCase()) - score(b.name.toLowerCase());
+          if (ds !== 0) return ds;
+          if (deckCi) {
+            const aIn = colorIdentityWithin(a.color_identity, deckCi) ? 0 : 1;
+            const bIn = colorIdentityWithin(b.color_identity, deckCi) ? 0 : 1;
+            if (aIn !== bIn) return aIn - bIn;
+          }
+          return (a.edhrec_rank || 999999) - (b.edhrec_rank || 999999);
+        })
+        .slice(0, 10)
+        .map((c) => {
+          const badges: NonNullable<ComboOption["badges"]> = [];
+          if (curDeckKeys.has(cardKey(c.name))) {
+            badges.push({ label: "In Deck", tone: "emerald", title: "Already in your decklist" });
+          }
+          if (deckCi && !colorIdentityWithin(c.color_identity, deckCi)) {
+            badges.push({
+              label: "Off-color",
+              tone: "rose",
+              title: `Color identity ${c.color_identity || "C"} is outside your commander's ${deckCi} identity`,
+            });
+          }
+          const price = formatCardPrice(c, currency);
+          const desc = [c.type_line.split(" — ")[0], price].filter(Boolean).join(" · ");
+          return {
+            value: c.name,
+            label: c.name,
+            meta: c.mana_cost || "",
+            description: desc || undefined,
+            imageUrl: c.image_url || undefined,
+            badges: badges.length ? badges : undefined,
+          };
+        });
+    },
+    [engine, currency]
+  );
+
+  const searchCommandersCombo = useCallback(
+    async (tok: string): Promise<ComboOption[]> => {
+      if (!engine.isReady || tok.length < 2) return [];
+      const res = await engine.call<SearchResponse>("find", {
+        name_contains: tok,
+        commander_only: true,
+        top: 35,
+        sort: "edhrec",
+      });
+      const q = tok.toLowerCase();
+      const score = (s: string) => (s === q ? 0 : s.startsWith(q) ? 1 : s.includes(` ${q}`) ? 2 : 3);
+      return (res.top || [])
+        .slice()
+        .sort((a, b) => {
+          const ds = score(a.name.toLowerCase()) - score(b.name.toLowerCase());
+          return ds !== 0 ? ds : (a.edhrec_rank || 999999) - (b.edhrec_rank || 999999);
+        })
+        .slice(0, 10)
+        .map((c) => {
+          const badges: NonNullable<ComboOption["badges"]> = [];
+          if (c.is_partner_capable) {
+            badges.push({ label: "Partner", tone: "sky", title: "Can pair with another Partner / Background" });
+          }
+          const price = formatCardPrice(c, currency);
+          const desc = [c.color_identity || "Colorless", price].filter(Boolean).join(" · ");
+          return {
+            value: c.name,
+            label: c.name,
+            meta: c.mana_cost || "",
+            description: desc || undefined,
+            imageUrl: c.image_url || undefined,
+            badges: badges.length ? badges : undefined,
+          };
+        });
+    },
+    [engine, currency]
   );
 
   // Navigation & cross-tab actions
@@ -1165,6 +1308,14 @@ export function App() {
           }));
       }
 
+      if (ext.kind === "rarity") {
+        return RARITY_SLUGS.filter((r) => !q || r.startsWith(q)).map((r) => ({
+          value: `${ext.prefix}${r} `,
+          label: `${ext.prefix}${r}`,
+          meta: ext.prefix.startsWith("-") ? "exclude rarity" : "card rarity",
+        }));
+      }
+
       if (ext.kind === "flag") {
         const neg = ext.prefix.startsWith("-");
         const flags = neg
@@ -1192,6 +1343,7 @@ export function App() {
           { slug: "rare", meta: "Rare Gems (EDHREC #3,500+)" },
           { slug: "newest", meta: "Newest Releases" },
           { slug: "mv", meta: "Lowest Mana Cost" },
+          { slug: "price", meta: "Cheapest First" },
           { slug: "agreement", meta: "Multi-Signal Match" },
         ];
         return sorts
@@ -1316,6 +1468,60 @@ export function App() {
     });
   }, [analyzeDeckText]);
 
+  const handleUpdateCommanders = useCallback(
+    (nextCommanders: string[], opts: { moveOldToMainboard?: boolean } = {}) => {
+      const cur = committedDeckRef.current;
+      if (!cur || nextCommanders.length === 0) return;
+      const nextText = setCommandersInDeckText(cur.text, nextCommanders, opts);
+      applyLiveDeckEdit(nextText, `Updated commander to ${nextCommanders.join(" + ")}`);
+    },
+    [applyLiveDeckEdit]
+  );
+
+  const handleSetAsCommander = useCallback(
+    (card: CardHit) => {
+      handleUpdateCommanders([card.name], { moveOldToMainboard: true });
+    },
+    [handleUpdateCommanders]
+  );
+
+  const handleResetDeckToBaseline = useCallback(() => {
+    if (!deckBaselineText || !committedDeckRef.current) return;
+    if (deckBaselineText === committedDeckRef.current.text) return;
+    applyLiveDeckEdit(deckBaselineText, "Reset deck to original loaded list.");
+  }, [applyLiveDeckEdit, deckBaselineText]);
+
+  const toggleCurrency = useCallback(() => {
+    setCurrency((prev) => {
+      const next: Currency = prev === "eur" ? "usd" : "eur";
+      try {
+        localStorage.setItem(CURRENCY_KEY, next);
+      } catch {
+        // ignore
+      }
+      if (searchRef.current.sort === "price_eur" || searchRef.current.sort === "price_usd") {
+        updateSearch({ sort: next === "usd" ? "price_usd" : "price_eur" });
+      }
+      return next;
+    });
+  }, [updateSearch]);
+
+  const getPreferredPrint = useCallback(
+    (cardName: string): PreferredPrint | null => preferredPrints[cardKey(cardName)] ?? null,
+    [preferredPrints]
+  );
+
+  const handleSelectPrinting = useCallback((cardName: string, print: PreferredPrint | null) => {
+    const k = cardKey(cardName);
+    setPreferredPrints((prev) => {
+      const next = { ...prev };
+      if (print) next[k] = print;
+      else delete next[k];
+      persistPreferredPrints(next);
+      return next;
+    });
+  }, []);
+
   const jumpToSimilar = useCallback(
     (cardName: string) => {
       updateSearch(
@@ -1332,6 +1538,17 @@ export function App() {
           notTypes: [],
           mv: "",
           mvMin: "",
+          usdMin: "",
+          usdMax: "",
+          eurMin: "",
+          eurMax: "",
+          rarities: [],
+          notRarities: [],
+          colors: "",
+          colorMode: "",
+          ciFilter: "",
+          ciMode: "",
+          notOracle: [],
           powerMin: "",
           powerMax: "",
           toughMin: "",
@@ -1403,6 +1620,7 @@ export function App() {
     deckAnalysisSeqRef.current += 1;
     combosSeqRef.current += 1;
     setDeckText("");
+    setDeckBaselineText("");
     setDeckUndoStack([]);
     setCommittedDeck(null);
     setActiveDeckId(null);
@@ -1581,6 +1799,22 @@ export function App() {
     );
   };
 
+  const handleDeckEdhrecTheme = (themeSlug: string) => {
+    const deck = committedDeck;
+    if (!deck) return;
+    const bracketLevel = deck.report.bracket?.level ?? 2;
+    updateSearch(
+      {
+        edhrec: [`tags/${themeSlug}`],
+        useDeck: true,
+        noGc: bracketLevel < 4,
+        noLands: true,
+        sort: "rrf",
+      },
+      { reset: true, push: true, tab: "upgrades", scrollToTop: true }
+    );
+  };
+
   const handleToggleDeckBarEdhrec = () => {
     if (!committedDeck || !committedDeck.report.commanders.length) return;
     const spec = buildCommanderEdhrecSpec(committedDeck.report.commanders);
@@ -1659,6 +1893,12 @@ export function App() {
     (search.rx ? 1 : 0) +
     (search.name ? 1 : 0) +
     (search.mvMin ? 1 : 0) +
+    (search.eurMin || search.usdMin ? 1 : 0) +
+    search.rarities.length +
+    search.notRarities.length +
+    (search.colors ? 1 : 0) +
+    (search.ciFilter ? 1 : 0) +
+    search.notOracle.length +
     (search.powerMin || search.powerMax ? 1 : 0) +
     (search.toughMin ? 1 : 0) +
     search.notTypes.length +
@@ -1667,6 +1907,16 @@ export function App() {
     (search.newOnly ? 1 : 0) +
     (search.noPop ? 1 : 0) +
     (search.boost ? 1 : 0);
+
+  const deckDiff = useMemo(
+    () => (committedDeck && deckBaselineText ? computeDeckDiff(deckBaselineText, committedDeck.text) : null),
+    [committedDeck, deckBaselineText]
+  );
+
+  const sortOptions = useMemo(() => getSortOptions(currency), [currency]);
+
+  const activeBudgetMax = currency === "usd" ? search.usdMax : search.eurMax;
+  const currencySymbol = currency === "usd" ? "$" : "€";
 
   const deckCardKeys = useMemo(() => {
     const set = new Set<string>();
@@ -1715,6 +1965,7 @@ export function App() {
   const basicQuickFilterCount =
     (search.type ? 1 : 0) +
     (search.mv ? 1 : 0) +
+    (search.eurMax || search.usdMax ? 1 : 0) +
     (search.noGc ? 1 : 0) +
     (search.noLands ? 1 : 0) +
     (search.no2c ? 1 : 0);
@@ -1948,6 +2199,17 @@ export function App() {
               <Button
                 type="button"
                 variant="ghost"
+                size="sm"
+                aria-label={`Switch price currency (currently ${currency.toUpperCase()})`}
+                title={`Showing ${currency.toUpperCase()} prices — click to switch to ${currency === "eur" ? "USD" : "EUR"}`}
+                onClick={toggleCurrency}
+                className="h-8 px-2 font-mono text-xs font-semibold text-muted-foreground hover:text-foreground"
+              >
+                {currency === "usd" ? "$" : "€"}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
                 size="icon"
                 aria-label="Toggle color theme"
                 onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
@@ -2120,9 +2382,16 @@ export function App() {
               onDeleteSavedDeck={handleDeleteSavedDeck}
               onClearDeck={handleClearDeck}
               onOpenExport={() => setExportOpen(true)}
+              onOpenSampleHand={() => setSampleHandOpen(true)}
+              currency={currency}
+              onToggleCurrency={toggleCurrency}
+              deckDiff={deckDiff}
+              onResetDeckToBaseline={handleResetDeckToBaseline}
+              onUpdateCommanders={handleUpdateCommanders}
               onApplyGapQuery={handleApplyGapQuery}
               onDeckDiscoveryShortcut={handleDeckDiscoveryShortcut}
               onDeckEdhrecShortcut={handleDeckEdhrecShortcut}
+              onDeckEdhrecTheme={handleDeckEdhrecTheme}
               onInspectRoleCards={inspectCardNames}
               onInspectCardHits={(cards, idx, el) => openModalFrom("custom", idx, el, cards)}
               getRecord={triage.getRecord}
@@ -2133,7 +2402,8 @@ export function App() {
               onSetCardTag={handleSetCardTag}
               onUndoDeckEdit={handleUndoDeckEdit}
               canUndoDeckEdit={deckUndoStack.length > 0}
-              searchCardNames={searchCardNamesCombo}
+              searchCardNames={searchDeckQuickAddCombo}
+              searchCommanders={searchCommandersCombo}
             />
             )
           )}
@@ -2307,7 +2577,7 @@ export function App() {
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {SORT_OPTIONS.map((opt) => (
+                        {sortOptions.map((opt) => (
                           <SelectItem key={opt.value} value={opt.value}>
                             {opt.label}
                           </SelectItem>
@@ -2365,6 +2635,38 @@ export function App() {
                             <SelectItem value="__any__">Any</SelectItem>
                             {["1", "2", "3", "4", "5", "6", "7"].map((n) => (
                               <SelectItem key={n} value={n}>≤ {n}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-medium text-muted-foreground">Budget</span>
+                        <Select
+                          value={
+                            ["1", "2", "5", "10", "20"].includes(activeBudgetMax)
+                              ? activeBudgetMax
+                              : "__any__"
+                          }
+                          onValueChange={(v) => {
+                            const nextVal = v === "__any__" ? "" : v;
+                            updateSearch(
+                              currency === "usd"
+                                ? { usdMax: nextVal, eurMax: "" }
+                                : { eurMax: nextVal, usdMax: "" }
+                            );
+                          }}
+                        >
+                          <SelectTrigger className="h-8 w-[88px] text-xs" aria-label="Maximum card budget">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="__any__">Any</SelectItem>
+                            {["1", "2", "5", "10", "20"].map((n) => (
+                              <SelectItem key={n} value={n}>
+                                ≤ {currencySymbol}
+                                {n}
+                              </SelectItem>
                             ))}
                           </SelectContent>
                         </Select>
@@ -2447,7 +2749,7 @@ export function App() {
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
-                            {SORT_OPTIONS.map((opt) => (
+                            {sortOptions.map((opt) => (
                               <SelectItem key={opt.value} value={opt.value}>
                                 {opt.label}
                               </SelectItem>
@@ -2591,6 +2893,32 @@ export function App() {
                                     )}
                                   >
                                     {t}
+                                  </Button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                          <div className="space-y-1.5">
+                            <span className="block text-xs font-medium text-muted-foreground">Rarity</span>
+                            <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by rarity">
+                              {RARITY_SLUGS.map((r) => {
+                                const on = search.rarities.includes(r);
+                                return (
+                                  <Button
+                                    key={r}
+                                    type="button"
+                                    variant={on ? "secondary" : "outline"}
+                                    size="xs"
+                                    aria-pressed={on}
+                                    onClick={() => {
+                                      const nextR = on
+                                        ? search.rarities.filter((x) => x !== r)
+                                        : [...search.rarities, r];
+                                      updateSearch({ rarities: nextR });
+                                    }}
+                                    className="h-6 px-2 text-[11px] capitalize"
+                                  >
+                                    {r}
                                   </Button>
                                 );
                               })}
@@ -2928,6 +3256,7 @@ export function App() {
                     getRecord={triage.getRecord}
                     deckCardKeys={deckCardKeys}
                     commanderKeys={commanderKeys}
+                    currency={currency}
                     onOpen={handleOpenDiscoverCard}
                     onSimilar={jumpToSimilar}
                     onDecide={handleCardDecide}
@@ -3013,23 +3342,39 @@ export function App() {
           index={modalIndex}
           deckCardKeys={deckCardKeys}
           commanderKeys={commanderKeys}
+          currency={currency}
+          preferredPrint={getPreferredPrint}
+          onSelectPrinting={handleSelectPrinting}
           onIndexChange={setModalIndex}
           onClose={closeModalAndRestoreFocus}
           getRecord={triage.getRecord}
           onDecide={(card, dec, opts) => triage.setDecision(card, dec, opts)}
           onAddToDeck={handleAddCardToDeck}
           onRemoveFromDeck={handleRemoveCardFromDeck}
+          onSetAsCommander={committedDeck ? handleSetAsCommander : undefined}
           onAddTag={addTagToSearch}
           onSimilar={jumpToSimilar}
           fetchSimilarCards={fetchModalSimilarCards}
         />
 
-        {/* Multi-Platform Deck Export Dialog (Moxfield, Archidekt, Plain/MTGO, Arena, Share Link) */}
+        {/* Sample Opening Hand & London Mulligan Simulator */}
+        <SampleHandDialog
+          open={sampleHandOpen}
+          onOpenChange={setSampleHandOpen}
+          committedDeck={committedDeck}
+          onInspectCard={(cards, idx, el) => {
+            setSampleHandOpen(false);
+            openModalFrom("custom", idx, el, cards);
+          }}
+        />
+
+        {/* Multi-Platform Deck Export Dialog (Moxfield, Archidekt, Plain/MTGO, Arena, Share Link, Buy List) */}
         <ExportDeckDialog
           open={exportOpen}
           onOpenChange={setExportOpen}
           committedDeck={committedDeck}
           roleByName={deckRoleByName}
+          diff={deckDiff}
         />
 
         {/* Unified AI / MCP Connect Dialog (accessible from topbar AND My Deck!) */}
@@ -3049,14 +3394,18 @@ export function App() {
           open={triageOpen}
           onOpenChange={setTriageOpen}
           items={triage.items}
+          allItems={triage.allItems}
           counts={triage.counts}
           undoClearCount={triage.undoClearCount}
           onUndoClear={triage.undoClear}
           hasActiveDeck={Boolean(committedDeck)}
+          activeDeckLabel={activeCommanderShort}
+          currency={currency}
           deckCardKeys={deckCardKeys}
           onAddSavedToDeck={handleAddSavedToDeck}
           onDecide={(card, dec, opts) => triage.setDecision(card, dec, opts)}
           onClearAll={triage.clearAll}
+          onClearScoped={triage.clearScoped}
           onImportJson={triage.importJsonText}
           onExportJson={triage.exportJson}
           onExportMd={triage.exportMarkdown}

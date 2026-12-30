@@ -1,6 +1,7 @@
 export type TabId = "overview" | "cards" | "combos" | "upgrades";
 export type ViewMode = "grid" | "list";
 export type TriageDecision = "keep" | "spare" | "reject" | "pending";
+export type Currency = "eur" | "usd";
 
 export type ModelId = "synergy";
 
@@ -79,6 +80,12 @@ export interface CardHit {
   set: string;
   released_at: string;
   edhrec_rank: number | null;
+  price_usd?: number | null;
+  price_eur?: number | null;
+  rarity?: string | null;
+  can_be_commander?: boolean;
+  is_partner_capable?: boolean;
+  produced_mana?: string | null;
   game_changer: boolean;
   is_new_release: boolean;
   is_sleeper: boolean;
@@ -160,6 +167,11 @@ export interface GapReport {
     noncreatures: number;
     effective_four_drops: number;
     color_counts: Record<string, number>;
+    mana_pips?: Record<string, number>;
+    mana_sources?: Record<string, number>;
+    total_price_usd?: number;
+    total_price_eur?: number;
+    priced_cards?: number;
     avg_mv_nonland: number;
     curve: Record<string, number>;
     game_changers_count: number;
@@ -227,8 +239,19 @@ export interface SearchState {
   rx: string;
   name: string;
   ci: string;
+  ciFilter: string;
+  ciMode: string;
+  colors: string;
+  colorMode: string;
   mvMin: string;
   mv: string;
+  usdMin: string;
+  usdMax: string;
+  eurMin: string;
+  eurMax: string;
+  rarities: string[];
+  notRarities: string[];
+  notOracle: string[];
   powerMin: string;
   powerMax: string;
   toughMin: string;
@@ -251,6 +274,9 @@ export interface TriageRecord {
   decision: TriageDecision;
   mana_cost: string;
   edhrec_rank: number | null;
+  price_usd?: number | null;
+  price_eur?: number | null;
+  deck_ids?: string[];
   reason: string;
   gaps?: string[];
   sources?: string[];

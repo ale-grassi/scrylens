@@ -1,5 +1,5 @@
 import { type ReactNode, type RefObject, useCallback, useEffect, useRef, useState } from "react";
-import { CardArtworkImg } from "@/components/CardVisuals";
+import { CardArtworkImg, type SemanticTone, ToneBadge } from "@/components/CardVisuals";
 import { ManaSymbols } from "@/components/ManaText";
 import { Input } from "@/components/ui/input";
 import { smallImageUrl } from "@/lib/deckCodec";
@@ -11,6 +11,7 @@ export interface ComboOption {
   meta?: string;
   description?: string;
   imageUrl?: string;
+  badges?: Array<{ label: string; tone: SemanticTone; title?: string }>;
 }
 
 export interface TokenRange {
@@ -268,7 +269,19 @@ export function TokenCombobox({
                         </span>
                       )}
                       <span className="min-w-0">
-                        <span className="block truncate font-medium">{opt.label}</span>
+                        <span className="flex items-center gap-1.5">
+                          <span className="truncate font-medium">{opt.label}</span>
+                          {opt.badges?.map((b, bi) => (
+                            <ToneBadge
+                              key={`${b.label}-${bi}`}
+                              tone={b.tone}
+                              title={b.title}
+                              className="shrink-0 px-1.5 py-0.5 text-[9px]"
+                            >
+                              {b.label}
+                            </ToneBadge>
+                          ))}
+                        </span>
                         {opt.description && (
                           <span className="block truncate text-[11px] text-muted-foreground">
                             {opt.description}

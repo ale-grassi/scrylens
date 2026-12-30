@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Copy, Download, PlusCircle, RotateCcw, Trash2, Upload, X } from "lucide-react";
+import { Copy, Download, ExternalLink, PlusCircle, RotateCcw, ShoppingCart, Trash2, Upload, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -11,28 +11,34 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useCardPreview } from "@/components/CardHoverPreview";
 import { CardSignalBadge } from "@/components/CardVisuals";
 import { ManaSymbols } from "@/components/ManaText";
-import { cardKey, copyToClipboard } from "@/lib/deckCodec";
-import type { TriageDecision, TriageRecord } from "@/lib/types";
+import { cardKey, copyToClipboard, formatCardPrice } from "@/lib/deckCodec";
+import { buildTcgplayerMassEntryUrl, formatCardmarketWants } from "@/lib/deckEdit";
+import type { Currency, TriageDecision, TriageRecord } from "@/lib/types";
 
 interface TriageSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   items: TriageRecord[];
-  counts: { all: number; pending: number; keep: number; spare: number; reject: number };
+  allItems?: TriageRecord[];
+  counts: { all: number; globalAll?: number; pending: number; keep: number; spare: number; reject: number };
   undoClearCount: number;
   onUndoClear: () => void;
   hasActiveDeck?: boolean;
+  activeDeckLabel?: string | null;
+  currency?: Currency;
   deckCardKeys?: Set<string>;
   onAddSavedToDeck?: (names: string[]) => Promise<void>;
   onDecide: (
     card: { name: string; mana_cost?: string; edhrec_rank?: number | null },
     decision: TriageDecision | null,
-    opts?: { reason?: string; toggleOff?: boolean }
+    opts?: { reason?: string; toggleOff?: boolean; removeEverywhere?: boolean }
   ) => void;
   onClearAll: () => void;
+  onClearScoped?: (scope: "deck" | "all") => void;
   onImportJson: (text: string) => void;
   onExportJson: () => void;
   onExportMd: () => void;
@@ -43,11 +49,15 @@ interface TriageSheetProps {
 function SavedCardRow({
   item,
   inDeck,
+  currency,
+  removeEverywhere,
   onDecide,
   onInspectCard,
 }: {
   item: TriageRecord;
   inDeck: boolean;
+  currency: Currency;
+  removeEverywhere: boolean;
   onDecide: TriageSheetProps["onDecide"];
   onInspectCard: (name: string, trigger: HTMLElement | null) => void;
 }) {
@@ -77,6 +87,8 @@ function SavedCardRow({
     }
   };
 
+  const priceLabel = formatCardPrice(item, currency);
+
   return (
     <div className="space-y-1.5 rounded-lg border bg-card p-2.5">
       <div className="flex items-start justify-between gap-2">
@@ -98,6 +110,9 @@ function SavedCardRow({
             {item.name}
           </button>
           {item.mana_cost && <ManaSymbols text={item.mana_cost} className="text-xs" />}
+          {priceLabel && (
+            <span className="font-mono text-[11px] text-muted-foreground">{priceLabel}</span>
+          )}
           {inDeck && (
             <CardSignalBadge tone="inDeck" appearance="surface">
               In Deck
@@ -112,7 +127,7 @@ function SavedCardRow({
           title={`Remove ${item.name}`}
           onClick={() => {
             flushReason();
-            onDecide(item, null);
+            onDecide(item, null, { removeEverywhere });
           }}
           className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
         >
@@ -149,13 +164,17 @@ export function TriageSheet({
   open,
   onOpenChange,
   items,
+  allItems,
   undoClearCount,
   onUndoClear,
   hasActiveDeck,
+  activeDeckLabel,
+  currency = "eur",
   deckCardKeys,
   onAddSavedToDeck,
   onDecide,
   onClearAll,
+  onClearScoped,
   onImportJson,
   onExportJson,
   onExportMd,
@@ -165,8 +184,12 @@ export function TriageSheet({
   const fileRef = useRef<HTMLInputElement | null>(null);
   const undoBtnRef = useRef<HTMLButtonElement | null>(null);
   const [testingInDeck, setTestingInDeck] = useState(false);
+  const [scope, setScope] = useState<"deck" | "all">("deck");
 
-  const sorted = items.slice().sort((a, b) => a.name.localeCompare(b.name));
+  const globalList = allItems ?? items;
+  const effectiveScope: "deck" | "all" = hasActiveDeck ? scope : "all";
+  const visibleItems = effectiveScope === "deck" ? items : globalList;
+  const sorted = visibleItems.slice().sort((a, b) => a.name.localeCompare(b.name));
   const newToDeck = hasActiveDeck
     ? sorted.filter((it) => !deckCardKeys?.has(cardKey(it.name)))
     : [];
@@ -184,6 +207,17 @@ export function TriageSheet({
       toast.success(`Copied ${sorted.length} card${sorted.length === 1 ? "" : "s"} to clipboard!`);
     }
   };
+
+  const handleBuyCardmarket = async () => {
+    if (!sorted.length) return;
+    await copyToClipboard(formatCardmarketWants(sorted.map((it) => ({ name: it.name, qty: 1 }))));
+    toast.success(`Copied ${sorted.length} card(s) for Cardmarket Wants — paste into your Wants list.`);
+    window.open("https://www.cardmarket.com/en/Magic/Wants", "_blank", "noopener,noreferrer");
+  };
+
+  const tcgMassUrl = sorted.length
+    ? buildTcgplayerMassEntryUrl(sorted.map((it) => ({ name: it.name, qty: 1 })))
+    : "";
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -206,9 +240,33 @@ export function TriageSheet({
         <SheetHeader className="space-y-1 p-0 text-left">
           <SheetTitle>Saved Cards ({sorted.length})</SheetTitle>
           <SheetDescription className="text-xs">
-            Cards you bookmarked while browsing — saved locally in your browser.
+            {hasActiveDeck && effectiveScope === "deck"
+              ? `Shortlist for ${activeDeckLabel || "your active deck"} — saved locally per deck.`
+              : "All cards you bookmarked across decks — saved locally in your browser."}
           </SheetDescription>
         </SheetHeader>
+
+        {/* Per-Deck vs All Saved scope toggle */}
+        {hasActiveDeck && (
+          <ToggleGroup
+            type="single"
+            value={effectiveScope}
+            onValueChange={(v) => {
+              if (v === "deck" || v === "all") setScope(v);
+            }}
+            variant="outline"
+            size="sm"
+            aria-label="Saved cards scope"
+            className="grid w-full grid-cols-2"
+          >
+            <ToggleGroupItem value="deck" className="h-7 text-xs">
+              This Deck ({items.length})
+            </ToggleGroupItem>
+            <ToggleGroupItem value="all" className="h-7 text-xs">
+              All Saved ({globalList.length})
+            </ToggleGroupItem>
+          </ToggleGroup>
+        )}
 
         {/* Test Saved Cards directly inside active deck (re-checks Bracket, Curve, Roles & Combos!) */}
         {hasActiveDeck && onAddSavedToDeck && newToDeck.length > 0 && (
@@ -232,6 +290,30 @@ export function TriageSheet({
               ? "Testing in My Deck…"
               : `Test +${newToDeck.length} Card${newToDeck.length === 1 ? "" : "s"} in My Deck`}
           </Button>
+        )}
+
+        {/* Buy Shortlist on Cardmarket / TCGplayer */}
+        {sorted.length > 0 && (
+          <div className="grid grid-cols-2 gap-1.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleBuyCardmarket}
+              className="h-7 gap-1 text-xs"
+            >
+              <ShoppingCart className="size-3" />
+              Cardmarket
+              <ExternalLink className="size-2.5 text-muted-foreground" />
+            </Button>
+            <Button type="button" variant="outline" size="sm" asChild className="h-7 gap-1 text-xs">
+              <a href={tcgMassUrl} target="_blank" rel="noopener noreferrer">
+                <ShoppingCart className="size-3" />
+                TCGplayer
+                <ExternalLink className="size-2.5 text-muted-foreground" />
+              </a>
+            </Button>
+          </div>
         )}
 
         {/* Simple actions: Copy List + Export + Import + Clear */}
@@ -299,7 +381,10 @@ export function TriageSheet({
             variant="ghost"
             size="sm"
             disabled={sorted.length === 0}
-            onClick={onClearAll}
+            onClick={() => {
+              if (onClearScoped) onClearScoped(effectiveScope);
+              else onClearAll();
+            }}
             className="ml-auto h-7 gap-1 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
           >
             <Trash2 className="size-3.5" />
@@ -336,7 +421,8 @@ export function TriageSheet({
           <div className="space-y-2 pb-4">
             {sorted.length === 0 ? (
               <p className="py-10 text-center text-xs text-muted-foreground">
-                No saved cards yet. Click <strong>Save</strong> on any card you like to collect upgrade ideas here.
+                No saved cards {hasActiveDeck && effectiveScope === "deck" ? "for this deck " : ""}yet. Click{" "}
+                <strong>Save</strong> on any card you like to collect upgrade ideas here.
               </p>
             ) : (
               sorted.map((item) => (
@@ -344,6 +430,8 @@ export function TriageSheet({
                   key={item.name}
                   item={item}
                   inDeck={Boolean(deckCardKeys?.has(cardKey(item.name)))}
+                  currency={currency}
+                  removeEverywhere={effectiveScope === "all"}
                   onDecide={onDecide}
                   onInspectCard={onInspectCard}
                 />

@@ -10,8 +10,10 @@ use crate::lexicon::{
     build_same_ability_spec, expand_concept_query, has_same_ability_fit, normalize_query_for_bm25, Polarity,
 };
 use crate::pack::{
-    base_name, format_ci, format_date, format_uuid, Pack, FLAG_GC, FLAG_IS_LAND, FLAG_NEW_RELEASE,
-    FLAG_REPRINT, FLAG_SLEEPER, TRIG_ANY, TRIG_OPPONENT, TRIG_YOU,
+    base_name, format_ci, format_date, format_produced_mana, format_rarity, format_uuid, Pack,
+    FLAG_GC, FLAG_IS_LAND, FLAG_NEW_RELEASE, FLAG_REPRINT, FLAG_SINGLE_CMDR, FLAG_SLEEPER,
+    TRIG_ANY, TRIG_CHOOSE_BG, TRIG_DOCTORS_COMPANION, TRIG_GENERIC_PARTNER, TRIG_IS_DOCTOR,
+    TRIG_LEGENDARY_BG, TRIG_OPPONENT, TRIG_YOU,
 };
 use crate::text::{bm25_raw_tokens, keep_bm25_token, parse_color_identity_bits};
 use serde::{Deserialize, Serialize};
@@ -43,8 +45,20 @@ pub struct QueryRequest {
     pub edhrec: Option<Vec<EdhrecPage>>,
     pub edhrec_top: Option<usize>,
     pub ci: Option<String>,
+    pub ci_filter: Option<String>,
+    pub ci_mode: Option<String>,
+    pub colors: Option<String>,
+    pub color_mode: Option<String>,
     pub mv_min: Option<f32>,
     pub mv_max: Option<f32>,
+    pub usd_min: Option<f32>,
+    pub usd_max: Option<f32>,
+    pub eur_min: Option<f32>,
+    pub eur_max: Option<f32>,
+    pub rarities: Option<Vec<String>>,
+    pub not_rarities: Option<Vec<String>>,
+    pub not_oracle_contains: Option<Vec<String>>,
+    pub commander_only: Option<bool>,
     pub power_min: Option<f32>,
     pub power_max: Option<f32>,
     pub toughness_min: Option<f32>,
@@ -81,6 +95,16 @@ pub struct CardHitOut {
     pub set: String,
     pub released_at: String,
     pub edhrec_rank: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_usd: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_eur: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rarity: Option<String>,
+    pub can_be_commander: bool,
+    pub is_partner_capable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub produced_mana: Option<String>,
     pub game_changer: bool,
     pub is_new_release: bool,
     pub is_sleeper: bool,
@@ -559,6 +583,13 @@ pub fn format_hit(pack: &Pack, idx_opt: Option<&SearchIndex>, i: usize) -> CardH
     ftags.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let top_tags: Vec<String> = ftags.into_iter().take(10).map(|(_, s)| s).collect();
     let fl = pack.flags[i];
+    let tb = pack.trig_bits[i];
+    let usd_c = pack.price_usd_cents.get(i).copied().unwrap_or(0);
+    let eur_c = pack.price_eur_cents.get(i).copied().unwrap_or(0);
+    let rar_c = pack.rarity.get(i).copied().unwrap_or(0);
+    let pm_b = pack.produced_mana_bits.get(i).copied().unwrap_or(0);
+    let partner_mask =
+        TRIG_GENERIC_PARTNER | TRIG_CHOOSE_BG | TRIG_IS_DOCTOR | TRIG_DOCTORS_COMPANION | TRIG_LEGENDARY_BG;
     CardHitOut {
         idx: i,
         id: format_uuid(&pack.uuids[i]),
@@ -572,6 +603,12 @@ pub fn format_hit(pack: &Pack, idx_opt: Option<&SearchIndex>, i: usize) -> CardH
         set: pack.sets.get(i).to_string(),
         released_at: format_date(pack.released_u32[i]),
         edhrec_rank: if pack.edhrec_rank[i] > 0 { Some(pack.edhrec_rank[i]) } else { None },
+        price_usd: if usd_c > 0 { Some((usd_c as f32) / 100.0) } else { None },
+        price_eur: if eur_c > 0 { Some((eur_c as f32) / 100.0) } else { None },
+        rarity: format_rarity(rar_c).map(str::to_string),
+        can_be_commander: (fl & FLAG_SINGLE_CMDR != 0) || (tb & partner_mask != 0),
+        is_partner_capable: tb & partner_mask != 0,
+        produced_mana: format_produced_mana(pm_b),
         game_changer: fl & FLAG_GC != 0,
         is_new_release: fl & FLAG_NEW_RELEASE != 0,
         is_sleeper: fl & FLAG_SLEEPER != 0,
@@ -683,6 +720,53 @@ fn build_mask(
     let no_gc = req.no_gc.unwrap_or(false);
     let excl_lands = req.exclude_lands.unwrap_or(false);
     let new_only = req.new_only.unwrap_or(false);
+    let commander_only = req.commander_only.unwrap_or(false);
+    let partner_mask =
+        TRIG_GENERIC_PARTNER | TRIG_CHOOSE_BG | TRIG_IS_DOCTOR | TRIG_DOCTORS_COMPANION | TRIG_LEGENDARY_BG;
+    let usd_min_c = req.usd_min.filter(|v| v.is_finite() && *v >= 0.0).map(|v| (v * 100.0).round() as u32);
+    let usd_max_c = req.usd_max.filter(|v| v.is_finite() && *v >= 0.0).map(|v| (v * 100.0).round() as u32);
+    let eur_min_c = req.eur_min.filter(|v| v.is_finite() && *v >= 0.0).map(|v| (v * 100.0).round() as u32);
+    let eur_max_c = req.eur_max.filter(|v| v.is_finite() && *v >= 0.0).map(|v| (v * 100.0).round() as u32);
+
+    let parse_rarity_mask = |list: &Option<Vec<String>>| -> u8 {
+        let mut bits = 0u8;
+        if let Some(items) = list {
+            for r in items {
+                match r.trim().to_ascii_lowercase().as_str() {
+                    "c" | "common" => bits |= 1 << 1,
+                    "u" | "uncommon" => bits |= 1 << 2,
+                    "r" | "rare" => bits |= 1 << 3,
+                    "m" | "mythic" => bits |= 1 << 4,
+                    _ => {}
+                }
+            }
+        }
+        bits
+    };
+    let req_rar_mask = parse_rarity_mask(&req.rarities);
+    let not_rar_mask = parse_rarity_mask(&req.not_rarities);
+
+    let color_filter_bits = match &req.colors {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_color_identity_bits(raw)?),
+        _ => None,
+    };
+    let color_mode = req.color_mode.as_deref().unwrap_or("at_least");
+
+    let ci_sub_bits = match &req.ci_filter {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_color_identity_bits(raw)?),
+        _ => None,
+    };
+    let ci_sub_mode = req.ci_mode.as_deref().unwrap_or("subset");
+
+    let not_oracle_phrases: Vec<String> = req
+        .not_oracle_contains
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     let name_sub = req
         .name_contains
         .as_deref()
@@ -711,7 +795,41 @@ fn build_mask(
                 continue;
             }
         }
+        if let Some(sub_b) = ci_sub_bits {
+            let card_ci = pack.ci_bits[i];
+            let ok = match ci_sub_mode {
+                "exact" => card_ci == sub_b,
+                "at_least" => (card_ci & sub_b) == sub_b && (sub_b != 0 || card_ci == 0),
+                _ => (card_ci & !sub_b) == 0,
+            };
+            if !ok {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(col_b) = color_filter_bits {
+            let card_col = pack.color_bits[i];
+            let ok = match color_mode {
+                "exact" => card_col == col_b,
+                "subset" => (card_col & !col_b) == 0,
+                _ => {
+                    if col_b == 0 {
+                        card_col == 0
+                    } else {
+                        (card_col & col_b) == col_b
+                    }
+                }
+            };
+            if !ok {
+                mask[i] = false;
+                continue;
+            }
+        }
         let fl = pack.flags[i];
+        if commander_only && (fl & FLAG_SINGLE_CMDR == 0) && (pack.trig_bits[i] & partner_mask == 0) {
+            mask[i] = false;
+            continue;
+        }
         if no_gc && (fl & FLAG_GC != 0) {
             mask[i] = false;
             continue;
@@ -723,6 +841,43 @@ fn build_mask(
         if new_only && (fl & FLAG_REPRINT != 0) {
             mask[i] = false;
             continue;
+        }
+        if usd_min_c.is_some() || usd_max_c.is_some() {
+            let p = pack.price_usd_cents.get(i).copied().unwrap_or(0);
+            if p == 0
+                || usd_min_c.is_some_and(|lo| p < lo)
+                || usd_max_c.is_some_and(|hi| p > hi)
+            {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if eur_min_c.is_some() || eur_max_c.is_some() {
+            let p = pack.price_eur_cents.get(i).copied().unwrap_or(0);
+            if p == 0
+                || eur_min_c.is_some_and(|lo| p < lo)
+                || eur_max_c.is_some_and(|hi| p > hi)
+            {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if req_rar_mask != 0 || not_rar_mask != 0 {
+            let rc = pack.rarity.get(i).copied().unwrap_or(0);
+            let rbit = if rc > 0 && rc <= 4 { 1u8 << rc } else { 0u8 };
+            if (req_rar_mask != 0 && (rbit & req_rar_mask) == 0)
+                || (not_rar_mask != 0 && (rbit & not_rar_mask) != 0)
+            {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if !not_oracle_phrases.is_empty() {
+            let olow = pack.oracles.get(i).to_ascii_lowercase();
+            if not_oracle_phrases.iter().any(|p| olow.contains(p.as_str())) {
+                mask[i] = false;
+                continue;
+            }
         }
         let mv = (pack.cmc_x2[i] as f32) * 0.5;
         if let Some(lo) = req.mv_min {
@@ -888,6 +1043,24 @@ pub fn run_find(
         }),
         "mv" => idxs.sort_by(|&a, &b| {
             pack.cmc_x2[a].cmp(&pack.cmc_x2[b])
+                .then_with(|| rk_of(a).cmp(&rk_of(b)))
+                .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
+        }),
+        "price_eur" => idxs.sort_by(|&a, &b| {
+            let pa = pack.price_eur_cents.get(a).copied().unwrap_or(0);
+            let pb = pack.price_eur_cents.get(b).copied().unwrap_or(0);
+            let ka = if pa > 0 { pa } else { u32::MAX };
+            let kb = if pb > 0 { pb } else { u32::MAX };
+            ka.cmp(&kb)
+                .then_with(|| rk_of(a).cmp(&rk_of(b)))
+                .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
+        }),
+        "price_usd" => idxs.sort_by(|&a, &b| {
+            let pa = pack.price_usd_cents.get(a).copied().unwrap_or(0);
+            let pb = pack.price_usd_cents.get(b).copied().unwrap_or(0);
+            let ka = if pa > 0 { pa } else { u32::MAX };
+            let kb = if pb > 0 { pb } else { u32::MAX };
+            ka.cmp(&kb)
                 .then_with(|| rk_of(a).cmp(&rk_of(b)))
                 .then_with(|| pack.names.get(a).cmp(pack.names.get(b)))
         }),
@@ -1530,6 +1703,24 @@ pub fn run_discover(
         "mv" => ranked.sort_by(|a, b| {
             pack.cmc_x2[a.0]
                 .cmp(&pack.cmc_x2[b.0])
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| pack.names.get(a.0).cmp(pack.names.get(b.0)))
+        }),
+        "price_eur" => ranked.sort_by(|a, b| {
+            let pa = pack.price_eur_cents.get(a.0).copied().unwrap_or(0);
+            let pb = pack.price_eur_cents.get(b.0).copied().unwrap_or(0);
+            let ka = if pa > 0 { pa } else { u32::MAX };
+            let kb = if pb > 0 { pb } else { u32::MAX };
+            ka.cmp(&kb)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| pack.names.get(a.0).cmp(pack.names.get(b.0)))
+        }),
+        "price_usd" => ranked.sort_by(|a, b| {
+            let pa = pack.price_usd_cents.get(a.0).copied().unwrap_or(0);
+            let pb = pack.price_usd_cents.get(b.0).copied().unwrap_or(0);
+            let ka = if pa > 0 { pa } else { u32::MAX };
+            let kb = if pb > 0 { pb } else { u32::MAX };
+            ka.cmp(&kb)
                 .then_with(|| b.1.total_cmp(&a.1))
                 .then_with(|| pack.names.get(a.0).cmp(pack.names.get(b.0)))
         }),

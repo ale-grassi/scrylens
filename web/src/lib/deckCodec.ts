@@ -1,4 +1,4 @@
-import type { SearchState, TabId, ViewMode } from "./types";
+import type { Currency, SearchState, TabId, ViewMode } from "./types";
 
 export const MAX_DECK_FRAGMENT_BYTES = 256 * 1024;
 
@@ -75,8 +75,19 @@ export const SEARCH_DEFAULTS: SearchState = {
   rx: "",
   name: "",
   ci: "",
+  ciFilter: "",
+  ciMode: "",
+  colors: "",
+  colorMode: "",
   mvMin: "",
   mv: "",
+  usdMin: "",
+  usdMax: "",
+  eurMin: "",
+  eurMax: "",
+  rarities: [],
+  notRarities: [],
+  notOracle: [],
   powerMin: "",
   powerMax: "",
   toughMin: "",
@@ -166,6 +177,47 @@ export function resolveCiAlias(raw: string): string {
   return raw.trim();
 }
 
+export function colorIdentityWithin(cardCi: string, deckCi: string): boolean {
+  const d = (deckCi || "").toUpperCase();
+  for (const ch of (cardCi || "").toUpperCase()) {
+    if ("WUBRG".includes(ch) && !d.includes(ch)) return false;
+  }
+  return true;
+}
+
+export function formatCurrencyAmount(val: number, currency: Currency, { wholeIfLarge = false } = {}): string {
+  const sym = currency === "usd" ? "$" : "€";
+  if (wholeIfLarge && val >= 100) {
+    return `${sym}${Math.round(val).toLocaleString()}`;
+  }
+  return `${sym}${val.toFixed(2)}`;
+}
+
+export function cardPriceValue(
+  card: { price_usd?: number | null; price_eur?: number | null },
+  currency: Currency
+): number | null {
+  const primary = currency === "usd" ? card.price_usd : card.price_eur;
+  if (primary != null && Number.isFinite(primary) && primary > 0) return primary;
+  return null;
+}
+
+export function formatCardPrice(
+  card: { price_usd?: number | null; price_eur?: number | null },
+  currency: Currency
+): string {
+  const primary = currency === "usd" ? card.price_usd : card.price_eur;
+  if (primary != null && Number.isFinite(primary) && primary > 0) {
+    return formatCurrencyAmount(primary, currency);
+  }
+  const fallbackCurrency: Currency = currency === "usd" ? "eur" : "usd";
+  const fallback = fallbackCurrency === "usd" ? card.price_usd : card.price_eur;
+  if (fallback != null && Number.isFinite(fallback) && fallback > 0) {
+    return formatCurrencyAmount(fallback, fallbackCurrency);
+  }
+  return "";
+}
+
 export function formatChannelSummary(groups: string[] | null | undefined): string {
   if (!Array.isArray(groups) || !groups.length) return "";
   const map: Record<string, string> = {
@@ -211,8 +263,19 @@ export function readStateFromUrl(): {
   if (params.get("rx")) next.rx = params.get("rx")!;
   if (params.get("name")) next.name = params.get("name")!;
   if (params.get("ci")) next.ci = params.get("ci")!;
+  if (params.get("idf")) next.ciFilter = params.get("idf")!;
+  if (params.get("idm")) next.ciMode = params.get("idm")!;
+  if (params.get("c")) next.colors = params.get("c")!;
+  if (params.get("cm")) next.colorMode = params.get("cm")!;
   next.mvMin = sanitizeNumParam(params.get("mv_min"), { min: 0 });
   next.mv = sanitizeNumParam(params.get("mv"), { min: 0 });
+  next.usdMin = sanitizeNumParam(params.get("usd_min"), { min: 0 });
+  next.usdMax = sanitizeNumParam(params.get("usd_max"), { min: 0 });
+  next.eurMin = sanitizeNumParam(params.get("eur_min"), { min: 0 });
+  next.eurMax = sanitizeNumParam(params.get("eur_max"), { min: 0 });
+  if (params.get("r")) next.rarities = splitList(params.get("r"), ",");
+  if (params.get("not_r")) next.notRarities = splitList(params.get("not_r"), ",");
+  if (params.get("not_o")) next.notOracle = splitList(params.get("not_o"), ";");
   next.powerMin = sanitizeNumParam(params.get("pmin"));
   next.powerMax = sanitizeNumParam(params.get("pmax"));
   next.toughMin = sanitizeNumParam(params.get("tmin"));
@@ -265,8 +328,19 @@ export function writeStateToUrl(
   if (state.edhrec.length) params.set("edh", state.edhrec.join(";"));
   if (state.rx) params.set("rx", state.rx);
   if (state.name) params.set("name", state.name);
+  if (state.ciFilter) params.set("idf", state.ciFilter);
+  if (state.ciMode) params.set("idm", state.ciMode);
+  if (state.colors) params.set("c", state.colors);
+  if (state.colorMode) params.set("cm", state.colorMode);
   if (state.mvMin) params.set("mv_min", state.mvMin);
   if (state.mv) params.set("mv", state.mv);
+  if (state.usdMin) params.set("usd_min", state.usdMin);
+  if (state.usdMax) params.set("usd_max", state.usdMax);
+  if (state.eurMin) params.set("eur_min", state.eurMin);
+  if (state.eurMax) params.set("eur_max", state.eurMax);
+  if (state.rarities.length) params.set("r", state.rarities.join(","));
+  if (state.notRarities.length) params.set("not_r", state.notRarities.join(","));
+  if (state.notOracle.length) params.set("not_o", state.notOracle.join(";"));
   if (state.powerMin) params.set("pmin", state.powerMin);
   if (state.powerMax) params.set("pmax", state.powerMax);
   if (state.toughMin) params.set("tmin", state.toughMin);

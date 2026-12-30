@@ -19,8 +19,8 @@ import {
   SimilarCardButton,
 } from "@/components/CardVisuals";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
-import { cardKey, formatChannelSummary, smallImageUrl } from "@/lib/deckCodec";
-import type { CardHit, TriageDecision, TriageRecord, ViewMode } from "@/lib/types";
+import { cardKey, formatCardPrice, formatChannelSummary, smallImageUrl } from "@/lib/deckCodec";
+import type { CardHit, Currency, TriageDecision, TriageRecord, ViewMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 export { SaveCardButton };
@@ -148,6 +148,7 @@ export function ListCardRow({
   isCommander = false,
   qty,
   customTag,
+  currency = "eur",
   onOpen,
   onSimilar,
   onToggleSave,
@@ -163,6 +164,7 @@ export function ListCardRow({
   isCommander?: boolean;
   qty?: number;
   customTag?: string;
+  currency?: Currency;
   onOpen: (index: number, trigger: HTMLElement | null) => void;
   onSimilar: (cardName: string) => void;
   onToggleSave: (card: CardHit) => void;
@@ -175,6 +177,8 @@ export function ListCardRow({
   const metaBits = [card.type_line];
   if (card.stats) metaBits.push(card.stats);
   if (card.edhrec_rank) metaBits.push(`Rank #${card.edhrec_rank.toLocaleString()}`);
+  const priceLabel = formatCardPrice(card, currency);
+  if (priceLabel) metaBits.push(priceLabel);
   const matchLabel = formatChannelSummary(card.channel_groups);
 
   return (
@@ -286,6 +290,7 @@ export const CardResultsView = memo(function CardResultsView({
   getRecord,
   deckCardKeys,
   commanderKeys,
+  currency = "eur",
   onOpen,
   onSimilar,
   onDecide,
@@ -299,6 +304,7 @@ export const CardResultsView = memo(function CardResultsView({
   getRecord: (name: string) => TriageRecord | undefined;
   deckCardKeys?: Set<string>;
   commanderKeys?: Set<string>;
+  currency?: Currency;
   onOpen: (index: number, trigger: HTMLElement | null) => void;
   onSimilar: (cardName: string) => void;
   onDecide: (card: CardHit, decision: TriageDecision) => void;
@@ -337,6 +343,7 @@ export const CardResultsView = memo(function CardResultsView({
             isSaved={isCardSaved(card.name)}
             inDeck={Boolean(deckCardKeys?.has(cardKey(card.name)))}
             isCommander={Boolean(commanderKeys?.has(cardKey(card.name)))}
+            currency={currency}
             onOpen={onOpen}
             onSimilar={onSimilar}
             onToggleSave={handleToggleSave}

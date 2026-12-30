@@ -1,5 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, ChevronLeft, ChevronRight, Copy, ExternalLink, Sparkles, X, ZoomIn } from "lucide-react";
+import {
+  ArrowLeft,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Crown,
+  ExternalLink,
+  Images,
+  Loader2,
+  Sparkles,
+  X,
+  ZoomIn,
+} from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -26,9 +39,21 @@ import {
   SaveCardButton,
 } from "@/components/CardVisuals";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
-import { cardKey, copyToClipboard, formatChannelSummary, largeImageUrl, smallImageUrl } from "@/lib/deckCodec";
+import {
+  cardKey,
+  copyToClipboard,
+  formatCardPrice,
+  formatChannelSummary,
+  largeImageUrl,
+  smallImageUrl,
+} from "@/lib/deckCodec";
 import { formatEdhrecBadge, slugifyCardName } from "@/lib/edhrec";
-import type { CardHit, TriageDecision, TriageRecord } from "@/lib/types";
+import {
+  type CardPrinting,
+  fetchCardPrintings,
+  type PreferredPrint,
+} from "@/lib/preferredPrints";
+import type { CardHit, Currency, TriageDecision, TriageRecord } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 interface CardDetailModalProps {
@@ -37,12 +62,16 @@ interface CardDetailModalProps {
   index: number;
   deckCardKeys?: Set<string>;
   commanderKeys?: Set<string>;
+  currency?: Currency;
+  preferredPrint?: (cardName: string) => PreferredPrint | null;
+  onSelectPrinting?: (cardName: string, print: PreferredPrint | null) => void;
   onIndexChange: (next: number) => void;
   onClose: () => void;
   getRecord: (name: string) => TriageRecord | undefined;
   onDecide: (card: CardHit, decision: TriageDecision, opts?: { reason?: string; toggleOff?: boolean }) => void;
   onAddToDeck?: (card: CardHit) => void;
   onRemoveFromDeck?: (card: CardHit) => void;
+  onSetAsCommander?: (card: CardHit) => void;
   onAddTag: (slug: string) => void;
   onSimilar: (cardName: string) => void;
   fetchSimilarCards?: (cardName: string) => Promise<CardHit[]>;
@@ -54,12 +83,16 @@ export function CardDetailModal({
   index,
   deckCardKeys,
   commanderKeys,
+  currency = "eur",
+  preferredPrint,
+  onSelectPrinting,
   onIndexChange,
   onClose,
   getRecord,
   onDecide,
   onAddToDeck,
   onRemoveFromDeck,
+  onSetAsCommander,
   onAddTag,
   onSimilar,
   fetchSimilarCards,
@@ -75,6 +108,13 @@ export function CardDetailModal({
   const [similarLoading, setSimilarLoading] = useState(false);
   const [showSimilarBacks, setShowSimilarBacks] = useState(false);
   const [nameCopied, setNameCopied] = useState(false);
+
+  // Lazy on-demand Scryfall printings picker state
+  const [printsOpen, setPrintsOpen] = useState(false);
+  const [prints, setPrints] = useState<CardPrinting[]>([]);
+  const [printsLoading, setPrintsLoading] = useState(false);
+  const [printsError, setPrintsError] = useState("");
+
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const detailsRef = useRef<HTMLDivElement | null>(null);
   const preview = useCardPreview();
@@ -88,12 +128,16 @@ export function CardDetailModal({
     setDrillStack([]);
   }, [open, index, baseCard?.name]);
 
-  // Reset face, large fallback, copy badge, and details scroll position when displayed card changes
+  // Reset face, large fallback, copy badge, prints drawer, and details scroll position when displayed card changes
   useEffect(() => {
     setBackFace(false);
     setFrontLargeFailed(false);
     setBackLargeFailed(false);
     setNameCopied(false);
+    setPrintsOpen(false);
+    setPrints([]);
+    setPrintsLoading(false);
+    setPrintsError("");
     if (copyTimerRef.current) {
       clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -107,6 +151,27 @@ export function CardDetailModal({
     },
     []
   );
+
+  // Lazy fetch all printings from Scryfall only when user opens the Prints drawer
+  useEffect(() => {
+    if (!open || !printsOpen || !card?.name) return;
+    const ctrl = new AbortController();
+    setPrintsLoading(true);
+    setPrintsError("");
+    fetchCardPrintings(card.name, ctrl.signal)
+      .then((list) => {
+        if (!ctrl.signal.aborted) setPrints(list);
+      })
+      .catch((err) => {
+        if (!ctrl.signal.aborted) {
+          setPrintsError(err instanceof Error ? err.message : "Could not load printings.");
+        }
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setPrintsLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [open, printsOpen, card?.name]);
 
   // Fetch inline Similar Cards directly inside the card overview (debounced & race-safe)
   useEffect(() => {
@@ -197,8 +262,10 @@ export function CardDetailModal({
 
   if (!card) return null;
 
-  const sfUrl = card.id
-    ? `https://scryfall.com/card/${card.id}`
+  const activePrint = preferredPrint?.(card.name) ?? null;
+  const activeSfId = activePrint?.id || card.id;
+  const sfUrl = activeSfId
+    ? `https://scryfall.com/card/${activeSfId}`
     : `https://scryfall.com/search?q=${encodeURIComponent(`!"${card.name}"`)}`;
   const edhrecSlug = slugifyCardName(card.name);
   const edhrecUrl = edhrecSlug
@@ -219,10 +286,14 @@ export function CardDetailModal({
 
   const inActiveDeck = Boolean(deckCardKeys?.has(cardKey(card.name)));
   const isCommander = Boolean(commanderKeys?.has(cardKey(card.name)));
+  const priceLabel = formatCardPrice(card, currency);
+  const rarityLabel = card.rarity ? card.rarity.charAt(0).toUpperCase() + card.rarity.slice(1) : "";
   const metaBits = [
     card.type_line,
     card.stats,
-    card.edhrec_rank ? `EDHREC Popularity #${card.edhrec_rank.toLocaleString()}` : "",
+    rarityLabel,
+    priceLabel,
+    card.edhrec_rank ? `EDHREC #${card.edhrec_rank.toLocaleString()}` : "",
     card.released_at
       ? card.is_new_release
         ? `First printed ${card.released_at.slice(0, 4)}`
@@ -252,8 +323,8 @@ export function CardDetailModal({
     scoreBits.push(`${edhMeta}${decksBit}`);
   }
 
-  const frontBaseImg = card.image_url || "";
-  const backBaseImg = card.back_image_url || "";
+  const frontBaseImg = activePrint?.front || card.image_url || "";
+  const backBaseImg = (activePrint ? activePrint.back : card.back_image_url) || "";
   const frontImgSrc = !frontLargeFailed && frontBaseImg ? largeImageUrl(frontBaseImg) || frontBaseImg : frontBaseImg;
   const backImgSrc = !backLargeFailed && backBaseImg ? largeImageUrl(backBaseImg) || backBaseImg : backBaseImg;
   const hasBackFace = Boolean(backImgSrc);
@@ -283,11 +354,12 @@ export function CardDetailModal({
         >
           {/* Main two-column body (bounded height so short screens never clip Zoom/Flip buttons!) */}
           <div className="grid min-h-0 grid-cols-1 overflow-y-auto md:grid-cols-[minmax(300px,420px)_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:overflow-hidden">
-            {/* Left column: responsive crisp high-res card art with animated 3D flip + external card links */}
+            {/* Left column: responsive crisp high-res card art with animated 3D flip + Prints picker + external links */}
             <div className="flex min-h-0 flex-col items-center justify-center gap-3 border-b bg-muted/20 p-4 md:border-r md:border-b-0 md:p-5">
               {frontImgSrc && (
                 <div className="flex min-h-0 w-full max-w-[340px] flex-1 items-center justify-center md:max-w-[385px]">
                   <FlipCardArt
+                    key={`${card.name}-${activePrint?.id || "default"}`}
                     name={card.name}
                     frontUrl={frontImgSrc}
                     backUrl={hasBackFace ? backImgSrc : null}
@@ -339,26 +411,99 @@ export function CardDetailModal({
                 </div>
               )}
 
-              {/* External links docked cleanly beneath the card artwork */}
-              <div className="w-full max-w-[385px] shrink-0 space-y-1.5 pt-0.5 text-center">
-                <div className="text-[11px] font-medium text-muted-foreground">Open card on</div>
-                <div className="flex flex-wrap items-center justify-center gap-1.5">
-                  {externalLinks.map((link) => (
-                    <Button
-                      key={link.label}
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      asChild
-                      className="h-7 gap-1 px-2 text-[11px]"
-                    >
-                      <a href={link.href} target="_blank" rel="noopener noreferrer">
-                        {link.label}
-                        <ExternalLink className="size-2.5 text-muted-foreground" />
-                      </a>
-                    </Button>
-                  ))}
+              {/* External links + On-demand Prints Switcher docked cleanly beneath card artwork */}
+              <div className="w-full max-w-[385px] shrink-0 space-y-2 pt-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    {printsOpen ? `Select art / printing${prints.length ? ` (${prints.length})` : ""}` : "Open card on"}
+                  </span>
+                  <Button
+                    type="button"
+                    variant={printsOpen ? "secondary" : "ghost"}
+                    size="xs"
+                    onClick={() => setPrintsOpen((o) => !o)}
+                    className="h-6 gap-1 px-2 text-[11px]"
+                  >
+                    <Images className="size-3" />
+                    {printsOpen ? "Done" : activePrint ? `Print: ${activePrint.set}` : "Prints"}
+                  </Button>
                 </div>
+
+                {printsOpen ? (
+                  <div className="rounded-lg border bg-background/80 p-2">
+                    {printsLoading ? (
+                      <div className="flex items-center justify-center gap-1.5 py-4 text-xs text-muted-foreground">
+                        <Loader2 className="size-3.5 animate-spin" />
+                        Loading Scryfall printings…
+                      </div>
+                    ) : printsError ? (
+                      <p className="py-2 text-center text-xs text-destructive dark:text-rose-400">{printsError}</p>
+                    ) : prints.length === 0 ? (
+                      <p className="py-2 text-center text-xs text-muted-foreground">No alternate printings found.</p>
+                    ) : (
+                      <div className="flex gap-2 overflow-x-auto pb-1">
+                        {prints.map((p) => {
+                          const isSelected = (activePrint?.id || card.id) === p.id;
+                          const pPrice = formatCardPrice(p, currency);
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => {
+                                setFrontLargeFailed(false);
+                                setBackLargeFailed(false);
+                                onSelectPrinting?.(card.name, {
+                                  id: p.id,
+                                  set: p.set,
+                                  front: p.front,
+                                  back: p.back,
+                                });
+                              }}
+                              title={`${p.set_name} (${p.set} #${p.collector_number}, ${p.released_at.slice(0, 4)})${pPrice ? ` · ${pPrice}` : ""}`}
+                              className={cn(
+                                "flex w-16 shrink-0 flex-col items-center gap-1 rounded-md p-1 transition-colors",
+                                isSelected ? "bg-primary/15 ring-1 ring-primary" : "hover:bg-accent"
+                              )}
+                            >
+                              <div className={cn("aspect-[488/680] w-full overflow-hidden bg-[#14110f]", MTG_CARD_RADIUS_CLS)}>
+                                <CardArtworkImg
+                                  src={smallImageUrl(p.front) || p.front}
+                                  alt={`${card.name} (${p.set})`}
+                                  loading="lazy"
+                                  imgClassName="h-full w-full scale-[1.015] object-cover"
+                                />
+                              </div>
+                              <span className="font-mono text-[10px] font-semibold leading-none text-foreground">
+                                {p.set}
+                              </span>
+                              <span className="text-[9px] leading-none text-muted-foreground">
+                                {pPrice || p.released_at.slice(0, 4)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-center gap-1.5">
+                    {externalLinks.map((link) => (
+                      <Button
+                        key={link.label}
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        asChild
+                        className="h-7 gap-1 px-2 text-[11px]"
+                      >
+                        <a href={link.href} target="_blank" rel="noopener noreferrer">
+                          {link.label}
+                          <ExternalLink className="size-2.5 text-muted-foreground" />
+                        </a>
+                      </Button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -404,7 +549,7 @@ export function CardDetailModal({
                   <ManaSymbols text={card.mana_cost} className="text-base" />
                   {inActiveDeck && (
                     <CardSignalBadge tone="inDeck" appearance="surface" className="px-2 py-0.5 text-[11px]">
-                      In your deck
+                      {isCommander ? "Commander" : "In your deck"}
                     </CardSignalBadge>
                   )}
                 </DialogTitle>
@@ -413,9 +558,9 @@ export function CardDetailModal({
                 </DialogDescription>
               </DialogHeader>
 
-              {/* Unified Deck + Save + Note toolbar */}
-              <div className="flex flex-col gap-2 rounded-lg border bg-muted/35 p-2.5 sm:flex-row sm:items-center">
-                <div className="flex shrink-0 items-center gap-1.5">
+              {/* Unified Deck + Save + Set Commander + Note toolbar */}
+              <div className="flex flex-col gap-2 rounded-lg border bg-muted/35 p-2.5 sm:flex-row sm:flex-wrap sm:items-center">
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                   <DeckToggleButton
                     card={card}
                     inDeck={inActiveDeck}
@@ -431,6 +576,19 @@ export function CardDetailModal({
                     onToggleSave={(c) => onDecide(c, "keep", { toggleOff: true })}
                     className="h-8 shrink-0 px-2.5"
                   />
+                  {card.can_be_commander && !isCommander && onSetAsCommander && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => onSetAsCommander(card)}
+                      title={`Set ${card.name} as your deck's Commander`}
+                      className="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
+                    >
+                      <Crown className="size-3.5 text-amber-500" />
+                      Set as Commander
+                    </Button>
+                  )}
                 </div>
                 <Input
                   type="text"
@@ -454,7 +612,7 @@ export function CardDetailModal({
                       toast.success("Saved note.");
                     }
                   }}
-                  className="h-8 flex-1 text-xs"
+                  className="h-8 min-w-[160px] flex-1 text-xs"
                 />
               </div>
 
@@ -650,6 +808,7 @@ export function CardDetailModal({
               <DialogDescription>High-resolution card artwork view</DialogDescription>
             </DialogHeader>
             <FlipCardArt
+              key={`zoom-${card.name}-${activePrint?.id || "default"}`}
               name={card.name}
               frontUrl={frontImgSrc}
               backUrl={hasBackFace ? backImgSrc : null}
