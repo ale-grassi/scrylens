@@ -1,0 +1,517 @@
+import {
+  EXCLUDABLE_TYPES,
+  sanitizeIsoDate,
+  sanitizeNumParam,
+  SEARCH_DEFAULTS,
+} from "@/lib/deckCodec";
+import { edhrecSpecsMatch, MAX_EDHREC_PAGES } from "@/lib/edhrec";
+import type { SearchState } from "@/lib/types";
+
+export const CARD_TYPE_SLUGS = [
+  "permanent",
+  "creature",
+  "instant",
+  "sorcery",
+  "artifact",
+  "enchantment",
+  "planeswalker",
+  "land",
+  "noncreature",
+] as const;
+
+export const SORT_ALIASES: Record<string, string> = {
+  synergy: "rrf",
+  ai: "rrf",
+  rrf: "rrf",
+  best: "rrf",
+  rare: "sleeper",
+  gems: "sleeper",
+  sleeper: "sleeper",
+  underplayed: "sleeper",
+  new: "newest",
+  newest: "newest",
+  recent: "newest",
+  mv: "mv",
+  cmc: "mv",
+  mana: "mv",
+  agreement: "agreement",
+  multi: "agreement",
+};
+
+export interface SyntaxExample {
+  syntax: string;
+  description: string;
+}
+
+export const QUERY_SYNTAX_EXAMPLES: SyntaxExample[] = [
+  { syntax: 'similar:"Rhystic Study"', description: "Cards mechanically similar to a card" },
+  { syntax: "t:creature mv<=3", description: "Filter by card type and max mana value" },
+  { syntax: "otag:draw-engine", description: "Require a Scryfall functional tag" },
+  { syntax: "-otag:tutor -t:artifact", description: "Exclude a tag or card type" },
+  { syntax: "o:/second card each turn/", description: "Match oracle text with regex" },
+  { syntax: "pow>=4 tou>=4", description: "Filter creature power or toughness" },
+  { syntax: "is:new -is:gc -is:combo", description: "New printings, no Game Changers, no 2-card combos" },
+  { syntax: "edhrec:commander", description: "Blend live EDHREC picks (or edhrec:tags/wheels)" },
+];
+
+function quoteIfNeeded(val: string, alwaysQuote = false): string {
+  const clean = val.trim().replace(/"/g, "");
+  if (!clean) return "";
+  if (alwaysQuote || /[\s():;]/.test(clean)) {
+    return `"${clean}"`;
+  }
+  return clean;
+}
+
+export function formatSimilarToken(cardName: string): string {
+  const clean = cardName.trim().replace(/"/g, "");
+  return clean ? `similar:"${clean}"` : "";
+}
+
+/**
+ * Formats all active filter/search terms in a `SearchState` into a single Scryfall-style query string.
+ * Note: default `noLands: true` is omitted to keep the initial search bar clean and show its placeholder.
+ */
+export function formatUnifiedQuery(
+  s: SearchState,
+  opts: { commanderEdhrecSpec?: string } = {}
+): string {
+  const parts: string[] = [];
+  const commanderSpec = opts.commanderEdhrecSpec || "";
+
+  for (const card of s.like) {
+    const tok = formatSimilarToken(card);
+    if (tok) parts.push(tok);
+  }
+  if (s.type) {
+    parts.push(`t:${s.type}`);
+  }
+  for (const nt of s.notTypes) {
+    parts.push(`-t:${nt}`);
+  }
+  if (s.mvMin && s.mv && s.mvMin === s.mv) {
+    parts.push(`mv=${s.mv}`);
+  } else {
+    if (s.mvMin) parts.push(`mv>=${s.mvMin}`);
+    if (s.mv) parts.push(`mv<=${s.mv}`);
+  }
+  if (s.powerMin && s.powerMax && s.powerMin === s.powerMax) {
+    parts.push(`pow=${s.powerMin}`);
+  } else {
+    if (s.powerMin) parts.push(`pow>=${s.powerMin}`);
+    if (s.powerMax) parts.push(`pow<=${s.powerMax}`);
+  }
+  if (s.toughMin) {
+    parts.push(`tou>=${s.toughMin}`);
+  }
+  for (const tag of s.tags) {
+    parts.push(`otag:${tag}`);
+  }
+  for (const grp of s.any) {
+    if (grp.length === 1) {
+      parts.push(`otag:${grp[0]}`);
+    } else if (grp.length > 1) {
+      parts.push(`(${grp.map((t) => `otag:${t}`).join(" OR ")})`);
+    }
+  }
+  for (const nt of s.notTags) {
+    parts.push(`-otag:${nt}`);
+  }
+  if (s.name) {
+    parts.push(`name:${quoteIfNeeded(s.name)}`);
+  }
+  if (s.rx) {
+    parts.push(`o:/${s.rx.replace(/\//g, "\\/")}/`);
+  }
+  if (s.trig) {
+    parts.push(`trigger:${s.trig}`);
+  }
+  if (s.releasedAfter) {
+    parts.push(`date>=${s.releasedAfter}`);
+  }
+  if (s.newOnly) {
+    parts.push("is:new");
+  }
+  if (s.noGc) {
+    parts.push("-is:gc");
+  }
+  if (s.no2c) {
+    parts.push("-is:combo");
+  }
+  for (const spec of s.edhrec) {
+    if (commanderSpec && edhrecSpecsMatch(spec, commanderSpec)) {
+      parts.push("edhrec:commander");
+    } else {
+      parts.push(`edhrec:${quoteIfNeeded(spec)}`);
+    }
+  }
+  if (s.q.trim()) {
+    parts.push(s.q.trim());
+  }
+
+  return parts.join(" ");
+}
+
+function unquote(v: string): string {
+  const t = v.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+function addUnique(arr: string[], val: string): void {
+  const v = val.trim();
+  if (!v) return;
+  const low = v.toLowerCase();
+  if (!arr.some((x) => x.toLowerCase() === low)) {
+    arr.push(v);
+  }
+}
+
+const VALID_TYPES = new Set<string>(CARD_TYPE_SLUGS);
+const VALID_EXCLUDABLE_TYPES = new Set<string>(EXCLUDABLE_TYPES);
+
+/**
+ * Parses a Scryfall-style unified search string into a `SearchState`.
+ * Preserves non-text preferences (`sort`, `noLands`, `boost`, `noPop`, `useDeck`) from `base`
+ * unless explicitly overridden by operators in `raw`.
+ */
+export function parseUnifiedQuery(
+  raw: string,
+  base: SearchState,
+  opts: { commanderEdhrecSpec?: string } = {}
+): SearchState {
+  const commanderSpec = opts.commanderEdhrecSpec || "";
+  const next: SearchState = {
+    ...SEARCH_DEFAULTS,
+    tags: [],
+    any: [],
+    notTags: [],
+    like: [],
+    edhrec: [],
+    notTypes: [],
+    ci: base.ci,
+    sort: base.sort,
+    noLands: base.noLands,
+    noPop: base.noPop,
+    useDeck: base.useDeck,
+    boost: base.boost,
+  };
+
+  let src = raw.trim();
+  if (!src) return next;
+
+  // 1. Extract OR tag groups: (otag:a OR otag:b OR ...)
+  src = src.replace(/\(([^()]+)\)/g, (full, inner: string) => {
+    const pieces = inner.split(/\s+OR\s+/i).map((p) => p.trim()).filter(Boolean);
+    if (pieces.length < 2) return full;
+    const tagMatches: string[] = [];
+    for (const p of pieces) {
+      const m = p.match(/^(?:otag|tag|oracletag|function):([a-z0-9_-]+)$/i);
+      if (!m) return full;
+      tagMatches.push(m[1].toLowerCase());
+    }
+    next.any.push(tagMatches);
+    return " ";
+  });
+
+  // 2. Extract oracle regex: o:/pattern/ or oracle:/pattern/
+  src = src.replace(/(?:^|\s)(?:o|oracle):\/((?:\\\/|[^/])+)\//gi, (_full, pattern: string) => {
+    next.rx = pattern.replace(/\\\//g, "/").trim();
+    return " ";
+  });
+
+  // 3. Extract quoted similar:/like: tokens FIRST so trailing concept words stay in `q`
+  src = src.replace(/(?:^|\s)(?:similar|like):(?:"([^"]+)"|'([^']+)')/gi, (_full, q1: string, q2: string) => {
+    addUnique(next.like, q1 || q2 || "");
+    return " ";
+  });
+
+  // 4. Extract structured operator tokens (quoted or single-token values)
+  // Matches: optional `-`, key, comparator (`<=`, `>=`, `<`, `>`, `=`, `:`), and quoted or non-space value
+  const opRe =
+    /(?:^|\s)(-?)(t|type|otag|tag|oracletag|function|mv|cmc|pow|power|tou|toughness|name|n|is|trigger|trig|date|year|edhrec|sort|order|include)(<=|>=|<|>|=|:)(?:"([^"]+)"|'([^']+)'|([^\s]+))/gi;
+
+  src = src.replace(
+    opRe,
+    (
+      full,
+      neg: string,
+      rawKey: string,
+      op: string,
+      q1: string | undefined,
+      q2: string | undefined,
+      bare: string | undefined
+    ) => {
+      const key = rawKey.toLowerCase();
+      const val = unquote(q1 ?? q2 ?? bare ?? "");
+      if (!val) return full;
+      const valLow = val.toLowerCase();
+      const isNeg = neg === "-";
+
+      switch (key) {
+        case "t":
+        case "type": {
+          if (isNeg) {
+            if (valLow === "land") {
+              next.noLands = true;
+              return " ";
+            }
+            if (VALID_EXCLUDABLE_TYPES.has(valLow)) {
+              addUnique(next.notTypes, valLow);
+              return " ";
+            }
+            return full;
+          }
+          if (VALID_TYPES.has(valLow)) {
+            next.type = valLow;
+            if (valLow === "land") next.noLands = false;
+            return " ";
+          }
+          return full;
+        }
+
+        case "otag":
+        case "tag":
+        case "oracletag":
+        case "function": {
+          if (isNeg) {
+            addUnique(next.notTags, valLow);
+          } else {
+            addUnique(next.tags, valLow);
+          }
+          return " ";
+        }
+
+        case "mv":
+        case "cmc": {
+          const num = Number(val);
+          if (!Number.isFinite(num) || num < 0) return full;
+          if (op === "<=") next.mv = sanitizeNumParam(String(num), { min: 0 });
+          else if (op === "<") next.mv = sanitizeNumParam(String(Math.max(0, num - 1)), { min: 0 });
+          else if (op === ">=") next.mvMin = sanitizeNumParam(String(num), { min: 0 });
+          else if (op === ">") next.mvMin = sanitizeNumParam(String(num + 1), { min: 0 });
+          else {
+            const s = sanitizeNumParam(String(num), { min: 0 });
+            next.mvMin = s;
+            next.mv = s;
+          }
+          return " ";
+        }
+
+        case "pow":
+        case "power": {
+          const num = Number(val);
+          if (!Number.isFinite(num)) return full;
+          if (op === "<=") next.powerMax = sanitizeNumParam(String(num));
+          else if (op === "<") next.powerMax = sanitizeNumParam(String(num - 1));
+          else if (op === ">=") next.powerMin = sanitizeNumParam(String(num));
+          else if (op === ">") next.powerMin = sanitizeNumParam(String(num + 1));
+          else {
+            const s = sanitizeNumParam(String(num));
+            next.powerMin = s;
+            next.powerMax = s;
+          }
+          return " ";
+        }
+
+        case "tou":
+        case "toughness": {
+          const num = Number(val);
+          if (!Number.isFinite(num)) return full;
+          if (op === ">") next.toughMin = sanitizeNumParam(String(num + 1));
+          else next.toughMin = sanitizeNumParam(String(num));
+          return " ";
+        }
+
+        case "name":
+        case "n": {
+          if (isNeg) return full;
+          next.name = val;
+          return " ";
+        }
+
+        case "is": {
+          if (valLow === "new" || valLow === "firstprint") {
+            next.newOnly = !isNeg;
+            return " ";
+          }
+          if (valLow === "gc" || valLow === "gamechanger" || valLow === "game-changer") {
+            if (isNeg) {
+              next.noGc = true;
+              return " ";
+            }
+            return full;
+          }
+          if (valLow === "combo" || valLow === "2cardcombo" || valLow === "2-card-combo") {
+            if (isNeg) {
+              next.no2c = true;
+              return " ";
+            }
+            return full;
+          }
+          if (valLow === "lands" || valLow === "land") {
+            next.noLands = isNeg;
+            return " ";
+          }
+          return full;
+        }
+
+        case "include": {
+          if (valLow === "lands" || valLow === "land") {
+            next.noLands = false;
+            return " ";
+          }
+          return full;
+        }
+
+        case "trigger":
+        case "trig": {
+          if (valLow === "you" || valLow === "opponent" || valLow === "any") {
+            next.trig = valLow;
+            return " ";
+          }
+          return full;
+        }
+
+        case "date":
+        case "year": {
+          if (/^\d{4}$/.test(val)) {
+            const yr = Number(val);
+            next.releasedAfter = `${op === ">" ? yr + 1 : yr}-01-01`;
+            return " ";
+          }
+          const iso = sanitizeIsoDate(val);
+          if (iso) {
+            next.releasedAfter = iso;
+            return " ";
+          }
+          return full;
+        }
+
+        case "edhrec": {
+          if (isNeg) return full;
+          const resolved =
+            valLow === "commander" && commanderSpec ? commanderSpec : val;
+          if (resolved && next.edhrec.length < MAX_EDHREC_PAGES) {
+            addUnique(next.edhrec, resolved);
+          }
+          return " ";
+        }
+
+        case "sort":
+        case "order": {
+          const mapped = SORT_ALIASES[valLow];
+          if (mapped) {
+            next.sort = mapped;
+            return " ";
+          }
+          return full;
+        }
+
+        default:
+          return full;
+      }
+    }
+  );
+
+  // 5. Extract unquoted similar:/like: tokens (forgiving for multi-word names like `similar:Trouble in Pairs`)
+  src = src.replace(/(?:^|\s)(?:similar|like):([^"']+?)(?=\s+(?:similar|like):|$)/gi, (_full, name: string) => {
+    addUnique(next.like, name);
+    return " ";
+  });
+
+  next.q = src.replace(/\s+/g, " ").trim();
+  return next;
+}
+
+export type QueryAutocompleteKind = "card" | "tag" | "type" | "flag" | "sort";
+
+export interface ExtractedQueryToken {
+  kind: QueryAutocompleteKind;
+  token: string;
+  prefix: string;
+  replaceStart: number;
+  replaceEnd: number;
+}
+
+/**
+ * Inspects the end of the unified search bar to detect when the user is mid-operator
+ * (e.g. `similar:rhy`, `otag:draw`, `-otag:tut`, `t:cre`, `is:`, `sort:`) so live autocomplete pops.
+ */
+export function extractQueryAutocompleteToken(rawVal: string): ExtractedQueryToken | null {
+  // Don't trigger if a quoted value was already closed at the end (e.g. `similar:"Rhystic Study"`)
+  const similarMatch = rawVal.match(/(?:^|\s)((?:similar|like):)(?:"([^"]*)|([^\s"][^"]*))$/i);
+  if (similarMatch) {
+    const prefix = similarMatch[1];
+    const token = (similarMatch[2] ?? similarMatch[3] ?? "").trimStart();
+    if (token.includes('"')) return null;
+    const matchStart = rawVal.length - similarMatch[0].length + (similarMatch[0].startsWith(" ") ? 1 : 0);
+    return {
+      kind: "card",
+      token,
+      prefix,
+      replaceStart: matchStart,
+      replaceEnd: rawVal.length,
+    };
+  }
+
+  const tagMatch = rawVal.match(/(?:^|\s)(-?(?:otag|tag|oracletag|function):)([a-z0-9_-]*)$/i);
+  if (tagMatch) {
+    const prefix = tagMatch[1];
+    const token = tagMatch[2];
+    const matchStart = rawVal.length - tagMatch[0].length + (tagMatch[0].startsWith(" ") ? 1 : 0);
+    return {
+      kind: "tag",
+      token,
+      prefix,
+      replaceStart: matchStart,
+      replaceEnd: rawVal.length,
+    };
+  }
+
+  const typeMatch = rawVal.match(/(?:^|\s)(-?(?:t|type):)([a-z]*)$/i);
+  if (typeMatch) {
+    const prefix = typeMatch[1];
+    const token = typeMatch[2];
+    const matchStart = rawVal.length - typeMatch[0].length + (typeMatch[0].startsWith(" ") ? 1 : 0);
+    return {
+      kind: "type",
+      token,
+      prefix,
+      replaceStart: matchStart,
+      replaceEnd: rawVal.length,
+    };
+  }
+
+  const flagMatch = rawVal.match(/(?:^|\s)(-?is:)([a-z0-9-]*)$/i);
+  if (flagMatch) {
+    const prefix = flagMatch[1];
+    const token = flagMatch[2];
+    const matchStart = rawVal.length - flagMatch[0].length + (flagMatch[0].startsWith(" ") ? 1 : 0);
+    return {
+      kind: "flag",
+      token,
+      prefix,
+      replaceStart: matchStart,
+      replaceEnd: rawVal.length,
+    };
+  }
+
+  const sortMatch = rawVal.match(/(?:^|\s)((?:sort|order):)([a-z]*)$/i);
+  if (sortMatch) {
+    const prefix = sortMatch[1];
+    const token = sortMatch[2];
+    const matchStart = rawVal.length - sortMatch[0].length + (sortMatch[0].startsWith(" ") ? 1 : 0);
+    return {
+      kind: "sort",
+      token,
+      prefix,
+      replaceStart: matchStart,
+      replaceEnd: rawVal.length,
+    };
+  }
+
+  return null;
+}

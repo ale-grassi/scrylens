@@ -5,6 +5,7 @@ import {
   Bot,
   Compass,
   ExternalLink,
+  HelpCircle,
   Info,
   LayoutGrid,
   List,
@@ -71,6 +72,14 @@ import {
   writeStateToUrl,
 } from "@/lib/deckCodec";
 import { buildCommanderEdhrecSpec, edhrecSpecsMatch, fetchEdhrecInput, MAX_EDHREC_PAGES } from "@/lib/edhrec";
+import {
+  CARD_TYPE_SLUGS,
+  extractQueryAutocompleteToken,
+  formatSimilarToken,
+  formatUnifiedQuery,
+  parseUnifiedQuery,
+  QUERY_SYNTAX_EXAMPLES,
+} from "@/lib/querySyntax";
 import { detectDeckUrl, normalizeImportedDeckText } from "@/lib/deckImport";
 import {
   deckIdentityKey,
@@ -103,6 +112,7 @@ const DISCOVER_PAGE_SIZE = 48;
 interface UpgradePreset {
   label: string;
   patch: Partial<SearchState>;
+  reset?: boolean;
   isActive: (s: SearchState) => boolean;
 }
 
@@ -120,9 +130,22 @@ const PRESET_RESET: Partial<SearchState> = {
 const DECK_UPGRADE_CHIPS: UpgradePreset[] = [
   {
     label: "All Upgrades",
+    reset: true,
     patch: { ...PRESET_RESET, q: "" },
     isActive: (s) =>
-      !s.q && !s.type && s.tags.length === 0 && s.any.length === 0 && !s.mv && !s.newOnly && s.sort === "rrf",
+      !s.q &&
+      s.like.length === 0 &&
+      !s.name &&
+      !s.rx &&
+      !s.type &&
+      s.notTypes.length === 0 &&
+      s.tags.length === 0 &&
+      s.any.length === 0 &&
+      s.notTags.length === 0 &&
+      !s.mv &&
+      !s.mvMin &&
+      !s.newOnly &&
+      s.sort === "rrf",
   },
   {
     label: "Card Draw",
@@ -303,16 +326,14 @@ export function App() {
   const [askAiOpen, setAskAiOpen] = useState(false);
   const [mobileQuickFiltersOpen, setMobileQuickFiltersOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [similarBarOpen, setSimilarBarOpen] = useState(false);
   const [tagsDialogOpen, setTagsDialogOpen] = useState(false);
 
-  // Unified Discover state + draft strings for text inputs (so typing before submit is never erased!)
+  // Unified Scryfall-style query bar (`draftQ`) + optional More Filters panel drafts
   const [search, setSearchState] = useState<SearchState>(SEARCH_DEFAULTS);
   const [draftQ, setDraftQ] = useState("");
   const [draftTags, setDraftTags] = useState("");
   const [draftAny, setDraftAny] = useState("");
   const [draftNotTags, setDraftNotTags] = useState("");
-  const [draftLike, setDraftLike] = useState("");
   const [draftEdhrec, setDraftEdhrec] = useState("");
   const [draftName, setDraftName] = useState("");
   const [draftRx, setDraftRx] = useState("");
@@ -321,6 +342,7 @@ export function App() {
   const [draftPowerMax, setDraftPowerMax] = useState("");
   const [draftToughMin, setDraftToughMin] = useState("");
   const [draftReleasedAfter, setDraftReleasedAfter] = useState("");
+  const moreFiltersRef = useRef<HTMLDivElement | null>(null);
 
   // Discover results
   const [discoverItems, setDiscoverItems] = useState<CardHit[]>([]);
@@ -379,6 +401,12 @@ export function App() {
   const discoverAbortRef = useRef<AbortController | null>(null);
   const committedDeckRef = useRef<CommittedDeck | null>(null);
   committedDeckRef.current = committedDeck;
+  const deckCommanderEdhSpec =
+    committedDeck && committedDeck.report.commanders.length > 0
+      ? buildCommanderEdhrecSpec(committedDeck.report.commanders)
+      : "";
+  const deckCommanderEdhSpecRef = useRef<string>("");
+  deckCommanderEdhSpecRef.current = deckCommanderEdhSpec;
   const searchRef = useRef<SearchState>(search);
   searchRef.current = search;
 
@@ -393,12 +421,16 @@ export function App() {
   }, [theme]);
 
   const syncDraftsFromState = useCallback((s: SearchState) => {
-    setDraftQ(s.q);
+    const cmdSpec = deckCommanderEdhSpecRef.current;
+    setDraftQ(formatUnifiedQuery(s, { commanderEdhrecSpec: cmdSpec }));
     setDraftTags(s.tags.join(", "));
     setDraftAny(s.any.map((g) => g.join(", ")).join("; "));
     setDraftNotTags(s.notTags.join(", "));
-    setDraftLike(s.like.join("; "));
-    setDraftEdhrec(s.edhrec.join("; "));
+    setDraftEdhrec(
+      s.edhrec
+        .map((spec) => (cmdSpec && edhrecSpecsMatch(spec, cmdSpec) ? "commander" : spec))
+        .join("; ")
+    );
     setDraftName(s.name);
     setDraftRx(s.rx);
     setDraftMvMin(s.mvMin);
@@ -409,30 +441,35 @@ export function App() {
   }, []);
 
   const readDraftOverlay = useCallback(
-    (base: SearchState): SearchState => ({
-      ...base,
-      q: draftQ.trim(),
-      tags: splitList(draftTags, ","),
-      any: splitList(draftAny, ";")
-        .map((g) => splitList(g, ","))
-        .filter((g) => g.length > 0),
-      notTags: splitList(draftNotTags, ","),
-      like: splitList(draftLike, ";"),
-      edhrec: splitList(draftEdhrec, ";").slice(0, MAX_EDHREC_PAGES),
-      name: draftName.trim(),
-      rx: draftRx.trim(),
-      mvMin: sanitizeNumParam(draftMvMin, { min: 0 }),
-      powerMin: sanitizeNumParam(draftPowerMin),
-      powerMax: sanitizeNumParam(draftPowerMax),
-      toughMin: sanitizeNumParam(draftToughMin),
-      releasedAfter: sanitizeIsoDate(draftReleasedAfter),
-    }),
+    (base: SearchState, rawOverride?: string, includePanelDrafts = false): SearchState => {
+      const cmdSpec = deckCommanderEdhSpecRef.current;
+      const parsed = parseUnifiedQuery(rawOverride ?? draftQ, base, { commanderEdhrecSpec: cmdSpec });
+      if (!includePanelDrafts) return parsed;
+      const edhSpecs = splitList(draftEdhrec, ";")
+        .map((s) => (s.toLowerCase() === "commander" && cmdSpec ? cmdSpec : s))
+        .slice(0, MAX_EDHREC_PAGES);
+      return {
+        ...parsed,
+        tags: splitList(draftTags, ","),
+        any: splitList(draftAny, ";")
+          .map((g) => splitList(g, ","))
+          .filter((g) => g.length > 0),
+        notTags: splitList(draftNotTags, ","),
+        edhrec: edhSpecs,
+        name: draftName.trim(),
+        rx: draftRx.trim(),
+        mvMin: sanitizeNumParam(draftMvMin, { min: 0 }),
+        powerMin: sanitizeNumParam(draftPowerMin),
+        powerMax: sanitizeNumParam(draftPowerMax),
+        toughMin: sanitizeNumParam(draftToughMin),
+        releasedAfter: sanitizeIsoDate(draftReleasedAfter),
+      };
+    },
     [
       draftQ,
       draftTags,
       draftAny,
       draftNotTags,
-      draftLike,
       draftEdhrec,
       draftName,
       draftRx,
@@ -444,7 +481,10 @@ export function App() {
     ]
   );
 
-  const rxError = useMemo(() => validateRegex(draftRx), [draftRx]);
+  const rxError = useMemo(() => {
+    const parsedRx = parseUnifiedQuery(draftQ, search, { commanderEdhrecSpec: deckCommanderEdhSpec }).rx;
+    return validateRegex(draftRx) || validateRegex(parsedRx);
+  }, [draftQ, draftRx, search, deckCommanderEdhSpec]);
 
   // Execute Discover / Find in WASM (with optional live client-side EDHREC fetch)
   const executeDiscover = useCallback(
@@ -648,14 +688,30 @@ export function App() {
     [engine]
   );
 
-  // Unified search updater: preserves unsubmitted draft inputs unless reset=true
+  // Unified search updater: parses the Scryfall-style query bar (plus optional More Filters drafts) unless reset=true
   const updateSearch = useCallback(
     (
       patch: Partial<SearchState>,
-      opts: { reset?: boolean; push?: boolean; run?: boolean; tab?: TabId } = {}
+      opts: {
+        reset?: boolean;
+        push?: boolean;
+        run?: boolean;
+        tab?: TabId;
+        rawQuery?: string;
+        includePanelDrafts?: boolean;
+      } = {}
     ) => {
-      const { reset = false, push = false, run = true, tab } = opts;
-      const base = reset ? SEARCH_DEFAULTS : readDraftOverlay(searchRef.current);
+      const {
+        reset = false,
+        push = false,
+        run = true,
+        tab,
+        rawQuery,
+        includePanelDrafts = false,
+      } = opts;
+      const base = reset
+        ? SEARCH_DEFAULTS
+        : readDraftOverlay(searchRef.current, rawQuery, includePanelDrafts);
       const next: SearchState = { ...base, ...patch };
       const targetTab = tab ?? activeTab;
       if (tab) setActiveTab(tab);
@@ -831,9 +887,6 @@ export function App() {
       if (simParam && next.like.length === 0) {
         next.like = splitList(simParam, ";");
       }
-      if (next.like.length > 0) {
-        setSimilarBarOpen(true);
-      }
       if (legacyTagsOpen) {
         setTagsDialogOpen(true);
       }
@@ -905,7 +958,6 @@ export function App() {
       const hasDeckHash = (window.location.hash || "").startsWith("#deck=");
       const tab: TabId = explicitTab ?? "overview";
       setActiveTab(tab);
-      if (next.like.length > 0) setSimilarBarOpen(true);
       if (legacyTagsOpen) setTagsDialogOpen(true);
       setSearchState(next);
       syncDraftsFromState(next);
@@ -1011,9 +1063,96 @@ export function App() {
     }
   };
 
+  const extractMainQueryToken = useCallback((rawVal: string) => {
+    const ext = extractQueryAutocompleteToken(rawVal);
+    if (!ext) return null;
+    return {
+      token: ext.token,
+      replaceStart: ext.replaceStart,
+      replaceEnd: ext.replaceEnd,
+      minChars: ext.kind === "card" ? 2 : ext.kind === "tag" ? 1 : 0,
+    };
+  }, []);
+
+  const fetchMainQueryOptions = useCallback(
+    async (_tok: string, rawVal: string) => {
+      const ext = extractQueryAutocompleteToken(rawVal);
+      if (!ext) return [];
+      const q = ext.token.toLowerCase();
+
+      if (ext.kind === "card") {
+        const cards = await searchCardNamesCombo(ext.token);
+        return cards.map((c) => ({
+          value: `${formatSimilarToken(c.value)} `,
+          label: c.label,
+          meta: c.meta,
+        }));
+      }
+
+      if (ext.kind === "tag") {
+        return searchTagsCombo(ext.token).map((t) => ({
+          value: `${ext.prefix}${t.value} `,
+          label: `${ext.prefix}${t.label}`,
+          meta: t.meta,
+        }));
+      }
+
+      if (ext.kind === "type") {
+        const pool: readonly string[] = ext.prefix.startsWith("-") ? EXCLUDABLE_TYPES : CARD_TYPE_SLUGS;
+        return pool
+          .filter((t) => !q || t.startsWith(q))
+          .map((t) => ({
+            value: `${ext.prefix}${t} `,
+            label: `${ext.prefix}${t}`,
+            meta: ext.prefix.startsWith("-") ? "exclude type" : "card type",
+          }));
+      }
+
+      if (ext.kind === "flag") {
+        const neg = ext.prefix.startsWith("-");
+        const flags = neg
+          ? [
+              { slug: "gc", meta: "Exclude Game Changers" },
+              { slug: "combo", meta: "Hide 2-card combos" },
+              { slug: "lands", meta: "Exclude lands" },
+            ]
+          : [
+              { slug: "new", meta: "First printings only" },
+              { slug: "lands", meta: "Include lands" },
+            ];
+        return flags
+          .filter((f) => !q || f.slug.startsWith(q))
+          .map((f) => ({
+            value: `${ext.prefix}${f.slug} `,
+            label: `${ext.prefix}${f.slug}`,
+            meta: f.meta,
+          }));
+      }
+
+      if (ext.kind === "sort") {
+        const sorts = [
+          { slug: "synergy", meta: "Best AI Synergy" },
+          { slug: "rare", meta: "Rare Gems (EDHREC #3,500+)" },
+          { slug: "newest", meta: "Newest Releases" },
+          { slug: "mv", meta: "Lowest Mana Cost" },
+          { slug: "agreement", meta: "Multi-Signal Match" },
+        ];
+        return sorts
+          .filter((s) => !q || s.slug.startsWith(q))
+          .map((s) => ({
+            value: `${ext.prefix}${s.slug} `,
+            label: `${ext.prefix}${s.slug}`,
+            meta: s.meta,
+          }));
+      }
+
+      return [];
+    },
+    [searchCardNamesCombo, searchTagsCombo]
+  );
+
   const jumpToSimilar = useCallback(
     (cardName: string) => {
-      setSimilarBarOpen(true);
       updateSearch(
         {
           like: [cardName],
@@ -1024,6 +1163,16 @@ export function App() {
           edhrec: [],
           rx: "",
           name: "",
+          type: "",
+          notTypes: [],
+          mv: "",
+          mvMin: "",
+          powerMin: "",
+          powerMax: "",
+          toughMin: "",
+          trig: "",
+          releasedAfter: "",
+          newOnly: false,
           useDeck: true,
           noLands: true,
           sort: "rrf",
@@ -1321,95 +1470,16 @@ export function App() {
     }
   };
 
-  // Active filter pills (omits permanent deck defaults like color identity & synergy matching!)
+  // Compact pills ONLY for non-text ranking preferences (all query filters live directly in the Scryfall search bar!)
   const activePills = useMemo(() => {
     const list: { key: string; label: string; clear: () => void }[] = [];
-    for (const t of search.tags) {
-      list.push({
-        key: `t-${t}`,
-        label: `tag: ${t}`,
-        clear: () => updateSearch({ tags: search.tags.filter((x) => x !== t) }),
-      });
-    }
-    search.any.forEach((grp, idx) => {
-      list.push({
-        key: `any-${idx}`,
-        label: `any: ${grp.join(" | ")}`,
-        clear: () => updateSearch({ any: search.any.filter((_, i) => i !== idx) }),
-      });
-    });
-    for (const nt of search.notTags) {
-      list.push({
-        key: `nt-${nt}`,
-        label: `not tag: ${nt}`,
-        clear: () => updateSearch({ notTags: search.notTags.filter((x) => x !== nt) }),
-      });
-    }
-    for (const l of search.like) {
-      list.push({
-        key: `like-${l}`,
-        label: `like: ${l}`,
-        clear: () => updateSearch({ like: search.like.filter((x) => x !== l) }),
-      });
-    }
-    for (const edh of search.edhrec) {
-      list.push({
-        key: `edh-${edh}`,
-        label: `EDHREC: ${edh}`,
-        clear: () => updateSearch({ edhrec: search.edhrec.filter((x) => x !== edh) }),
-      });
-    }
-    if (search.name) list.push({ key: "name", label: `name: ${search.name}`, clear: () => updateSearch({ name: "" }) });
-    if (search.rx) list.push({ key: "rx", label: `/${search.rx}/i`, clear: () => updateSearch({ rx: "" }) });
-    if (search.mvMin && search.mv) {
-      list.push({ key: "mv-range", label: `MV ${search.mvMin}–${search.mv}`, clear: () => updateSearch({ mvMin: "", mv: "" }) });
-    } else if (search.mvMin) {
-      list.push({ key: "mv-min", label: `MV ≥ ${search.mvMin}`, clear: () => updateSearch({ mvMin: "" }) });
-    } else if (search.mv) {
-      list.push({ key: "mv-max", label: `MV ≤ ${search.mv}`, clear: () => updateSearch({ mv: "" }) });
-    }
-    if (search.powerMin && search.powerMax) {
-      list.push({
-        key: "pow-range",
-        label: `Power ${search.powerMin}–${search.powerMax}`,
-        clear: () => updateSearch({ powerMin: "", powerMax: "" }),
-      });
-    } else if (search.powerMin) {
-      list.push({ key: "pow-min", label: `Power ≥ ${search.powerMin}`, clear: () => updateSearch({ powerMin: "" }) });
-    } else if (search.powerMax) {
-      list.push({ key: "pow-max", label: `Power ≤ ${search.powerMax}`, clear: () => updateSearch({ powerMax: "" }) });
-    }
-    if (search.toughMin) {
-      list.push({ key: "tou-min", label: `Toughness ≥ ${search.toughMin}`, clear: () => updateSearch({ toughMin: "" }) });
-    }
-    if (search.type) list.push({ key: "type", label: `type: ${search.type}`, clear: () => updateSearch({ type: "" }) });
-    for (const nt of search.notTypes) {
-      list.push({
-        key: `ntype-${nt}`,
-        label: `not type: ${nt}`,
-        clear: () => updateSearch({ notTypes: search.notTypes.filter((x) => x !== nt) }),
-      });
-    }
-    if (search.trig) list.push({ key: "trig", label: `trigger: ${search.trig}`, clear: () => updateSearch({ trig: "" }) });
-    if (search.releasedAfter) {
-      list.push({
-        key: "after",
-        label: `Released ≥ ${search.releasedAfter}`,
-        clear: () => updateSearch({ releasedAfter: "" }),
-      });
-    }
-    if (search.noGc) list.push({ key: "nogc", label: "No Game Changers", clear: () => updateSearch({ noGc: false }) });
     if (!search.noLands && search.type !== "land") {
       list.push({ key: "inclands", label: "Including Lands", clear: () => updateSearch({ noLands: true }) });
     }
-    if (search.no2c) {
-      list.push({ key: "no2c", label: "No 2-card combos", clear: () => updateSearch({ no2c: false }) });
-    }
-    if (search.newOnly) list.push({ key: "new", label: "First printings", clear: () => updateSearch({ newOnly: false }) });
     if (search.noPop) list.push({ key: "nopop", label: "Ignore popularity", clear: () => updateSearch({ noPop: false }) });
     if (search.boost) list.push({ key: "boost", label: "Soft tag ranking", clear: () => updateSearch({ boost: false }) });
     return list;
-  }, [search, updateSearch]);
+  }, [search.noLands, search.type, search.noPop, search.boost, updateSearch]);
 
   const advancedCount =
     search.tags.length +
@@ -1453,10 +1523,6 @@ export function App() {
     (search.no2c ? 1 : 0);
 
   const hasActiveRankingChannel = Boolean(committedDeck);
-  const deckCommanderEdhSpec =
-    committedDeck && committedDeck.report.commanders.length > 0
-      ? buildCommanderEdhrecSpec(committedDeck.report.commanders)
-      : "";
   const isDeckEdhrecActive = Boolean(
     deckCommanderEdhSpec &&
       (search.edhrec.some((s) => edhrecSpecsMatch(s, deckCommanderEdhSpec)) ||
@@ -1818,100 +1884,106 @@ export function App() {
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    updateSearch({}, { push: true });
+                    const insideFilters = Boolean(
+                      filtersOpen &&
+                        moreFiltersRef.current &&
+                        document.activeElement &&
+                        moreFiltersRef.current.contains(document.activeElement)
+                    );
+                    updateSearch({}, { push: true, includePanelDrafts: insideFilters });
                   }}
                   className="space-y-3"
                   noValidate
                 >
-                  {/* 1. Search bar: semantic effect, card name, or similar-to-card */}
-                  <div className="flex flex-col gap-2 sm:flex-row">
-                    <div className="relative flex-1">
-                      <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-                      <Input
-                        ref={conceptInputRef}
-                        id="q-concept"
-                        type="search"
-                        value={draftQ}
-                        onChange={(e) => setDraftQ(e.target.value)}
-                        placeholder={`Search upgrades for ${activeCommanderShort} (e.g. draw engine, cheap protection, blink)`}
-                        aria-label="Search upgrades for your deck"
-                        className="h-10 pl-9 pr-10 text-sm [&::-webkit-search-cancel-button]:hidden"
-                      />
-                      {draftQ ? (
+                  {/* 1. Unified Scryfall-style Search Bar (semantic concepts + similar:"Card" + t: + mv<= + otag: + live autocomplete!) */}
+                  <div className="flex items-center gap-2">
+                    <TokenCombobox
+                      id="q-concept"
+                      type="search"
+                      inputRef={conceptInputRef}
+                      value={draftQ}
+                      onChange={setDraftQ}
+                      onCommit={(nextVal) => updateSearch({}, { push: true, rawQuery: nextVal })}
+                      extractToken={extractMainQueryToken}
+                      fetchOptions={fetchMainQueryOptions}
+                      minChars={0}
+                      debounceMs={60}
+                      placeholder={`Search upgrades for ${activeCommanderShort} — e.g. draw engine, t:creature mv<=3, similar:"Rhystic Study"`}
+                      ariaLabel="Search upgrades using concepts or Scryfall syntax"
+                      className="min-w-0 flex-1"
+                      inputClassName="h-10 pl-9 pr-10 text-sm [&::-webkit-search-cancel-button]:hidden"
+                      leadingAddon={
+                        <Search className="pointer-events-none absolute left-3 top-1/2 z-10 size-4 -translate-y-1/2 text-muted-foreground" />
+                      }
+                      trailingAddon={
+                        draftQ ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label="Clear search query"
+                            onClick={() => updateSearch({}, { reset: true, push: true })}
+                            className="absolute right-2 top-1/2 z-10 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                          >
+                            <X className="size-3.5" />
+                          </Button>
+                        ) : (
+                          <kbd className="pointer-events-none absolute right-2.5 top-1/2 z-10 hidden -translate-y-1/2 rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-block">
+                            /
+                          </kbd>
+                        )
+                      }
+                    />
+                    <Popover>
+                      <PopoverTrigger asChild>
                         <Button
                           type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label="Clear search concept"
-                          onClick={() => updateSearch({ q: "" })}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                          variant="outline"
+                          size="icon"
+                          aria-label="Search syntax reference"
+                          title="Scryfall search syntax reference"
+                          className="h-10 w-10 shrink-0 text-muted-foreground hover:text-foreground"
                         >
-                          <X className="size-3.5" />
+                          <HelpCircle className="size-4" />
                         </Button>
-                      ) : (
-                        <kbd className="pointer-events-none absolute right-2.5 top-1/2 hidden -translate-y-1/2 rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-block">
-                          /
-                        </kbd>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Button
-                        type="button"
-                        variant={similarBarOpen || search.like.length > 0 ? "secondary" : "outline"}
-                        onClick={() => setSimilarBarOpen((o) => !o)}
-                        className="h-9 flex-1 gap-1.5 px-3 text-xs sm:h-10 sm:flex-initial"
-                      >
-                        <Sparkles className="size-3.5 shrink-0" />
-                        <span>Similar to…</span>
-                        {search.like.length > 0 && (
-                          <Badge variant="default" className="h-4 px-1.5 text-[10px]">
-                            {search.like.length}
-                          </Badge>
-                        )}
-                      </Button>
-                      <Button type="submit" id="btn-discover" className="h-9 shrink-0 px-4 sm:h-10 sm:px-5">
-                        Search
-                      </Button>
-                    </div>
+                      </PopoverTrigger>
+                      <PopoverContent align="end" className="w-80 space-y-2.5 p-3.5 text-xs sm:w-96">
+                        <div className="space-y-0.5">
+                          <div className="font-semibold text-foreground">Search Syntax (Scryfall-style)</div>
+                          <p className="text-[11px] text-muted-foreground">
+                            Every filter syncs directly with the search bar. Type <code className="font-mono text-foreground">similar:</code>,{" "}
+                            <code className="font-mono text-foreground">otag:</code>, or{" "}
+                            <code className="font-mono text-foreground">t:</code> for live autocomplete — or click an example:
+                          </p>
+                        </div>
+                        <div className="space-y-1">
+                          {QUERY_SYNTAX_EXAMPLES.map((ex) => (
+                            <Button
+                              key={ex.syntax}
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => {
+                                const nextVal = draftQ.trim() ? `${draftQ.trim()} ${ex.syntax}` : ex.syntax;
+                                updateSearch({}, { push: true, rawQuery: nextVal });
+                              }}
+                              className="h-auto w-full justify-between gap-2 px-2 py-1.5 text-left font-normal"
+                            >
+                              <code className="shrink-0 font-mono text-[11px] font-medium text-primary">
+                                {ex.syntax}
+                              </code>
+                              <span className="truncate text-[11px] text-muted-foreground">
+                                {ex.description}
+                              </span>
+                            </Button>
+                          ))}
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                    <Button type="submit" id="btn-discover" className="h-10 shrink-0 px-4 sm:px-5">
+                      Search
+                    </Button>
                   </div>
-
-                  {/* Inline Similar-to-Card Bar (combine with any filter!) */}
-                  {(similarBarOpen || search.like.length > 0) && (
-                    <div className="flex flex-col gap-2 rounded-lg border bg-muted/30 p-2.5 sm:flex-row sm:items-center">
-                      <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                        <Sparkles className="size-3.5 text-primary" />
-                        Similar to card(s):
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <TokenCombobox
-                          id="q-like-inline"
-                          value={draftLike}
-                          onChange={setDraftLike}
-                          onCommit={(val) => updateSearch({ like: splitList(val, ";") }, { push: true })}
-                          placeholder="Type card name(s) separated by semicolons (e.g. Smuggler's Share; Trouble in Pairs)"
-                          ariaLabel="Seed card names for similarity discovery"
-                          separator=";"
-                          minChars={2}
-                          debounceMs={80}
-                          fetchOptions={searchCardNamesCombo}
-                        />
-                      </div>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => {
-                          setSimilarBarOpen(false);
-                          if (search.like.length > 0 || draftLike.trim()) {
-                            updateSearch({ like: [] }, { push: false });
-                          }
-                        }}
-                        className="h-8 shrink-0 px-2 text-xs text-muted-foreground"
-                      >
-                        Close
-                      </Button>
-                    </div>
-                  )}
 
                   {/* 2. Quick Role Presets with active selection state */}
                   <div
@@ -1928,7 +2000,7 @@ export function App() {
                           variant={active ? "secondary" : "outline"}
                           size="xs"
                           aria-pressed={active}
-                          onClick={() => updateSearch({ ...ex.patch, useDeck: true }, { push: true })}
+                          onClick={() => updateSearch({ ...ex.patch, useDeck: true }, { reset: ex.reset, push: true })}
                           className={cn(
                             "chip-example h-6 shrink-0 rounded-full px-2.5 text-xs",
                             active
@@ -2119,9 +2191,9 @@ export function App() {
                     </div>
                   </div>
 
-                  {/* Clean Flat 3-Column Advanced Filters (no hidden sub-accordions!) */}
+                  {/* Clean Flat 3-Column Advanced Filters (syncs directly into Scryfall search bar!) */}
                   {filtersOpen && (
-                    <div className="space-y-4 border-t pt-4">
+                    <div ref={moreFiltersRef} className="space-y-4 border-t pt-4">
                       <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
                         {/* Column 1: Card Properties */}
                         <div className="space-y-3">
@@ -2401,7 +2473,11 @@ export function App() {
                         >
                           Reset all filters
                         </Button>
-                        <Button type="submit" size="sm">
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={() => updateSearch({}, { push: true, includePanelDrafts: true })}
+                        >
                           Apply filters
                         </Button>
                       </div>
