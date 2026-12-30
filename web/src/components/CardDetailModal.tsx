@@ -390,12 +390,9 @@ export function CardDetailModal({
                   </button>
                   <ManaSymbols text={card.mana_cost} className="text-base" />
                   {inActiveDeck && (
-                    <Badge
-                      variant="outline"
-                      className="border-emerald-500/50 bg-emerald-500/15 px-2 py-0 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
-                    >
+                    <CardSignalBadge tone="inDeck" appearance="surface" className="px-2 py-0.5 text-[11px]">
                       In your deck
-                    </Badge>
+                    </CardSignalBadge>
                   )}
                 </DialogTitle>
                 <DialogDescription className="text-xs text-muted-foreground">

@@ -1,25 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  Bookmark,
-  BookmarkCheck,
   Bot,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
   Compass,
-  Crown,
   Download,
   ExternalLink,
   FileUp,
   Gem,
   Layers,
-  LayoutGrid,
   Link2,
-  List,
   Loader2,
-  Minus,
   Pencil,
   Plus,
   Search,
@@ -45,11 +39,20 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { EffectiveBracketInfo } from "@/components/AskAiDialog";
 import { GridCardTile, UNIFIED_CARD_GRID_CLS } from "@/components/CardGrid";
 import { CardName, useCardPreview } from "@/components/CardHoverPreview";
+import {
+  BracketBadge,
+  CardSignalBadge,
+  DeckToggleButton,
+  SaveCardButton,
+  SimilarCardButton,
+  ToneBadge,
+  ViewModeToggle,
+} from "@/components/CardVisuals";
 import { ManaSymbols } from "@/components/ManaText";
 import { TokenCombobox, type ComboOption } from "@/components/TokenCombobox";
 import {
@@ -1191,12 +1194,6 @@ export function DeckGapsView({
   const totalManaSources = rep.composition.lands + rep.composition.mdfc_lands;
   const hasLegalityIssues = rep.legality_issues.length > 0 || rep.missing_from_oracle.length > 0;
   const commanderShortNames = rep.commanders.map((c) => c.split(",")[0].split(" // ")[0]).join(" / ");
-  const bracketBadgeCls =
-    effectiveBracket.level >= 4
-      ? "border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-300"
-      : effectiveBracket.level === 3
-      ? "border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300"
-      : "border-sky-500/45 bg-sky-500/15 text-sky-800 dark:text-sky-300";
 
   return (
     <div className="space-y-4">
@@ -1379,32 +1376,27 @@ export function DeckGapsView({
                 {/* Concise status pills (full Bracket & Game Changer details live once in Overview Bracket card! Opus 3.4) */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   {hasLegalityIssues ? (
-                    <Badge variant="destructive" className="gap-1 text-xs font-medium">
+                    <ToneBadge tone="rose" className="gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium">
                       <AlertTriangle className="size-3" />
                       {rep.legality_issues.length + rep.missing_from_oracle.length} Legality Issue(s)
-                    </Badge>
+                    </ToneBadge>
                   ) : (
-                    <Badge
-                      variant="outline"
-                      className="gap-1 border-emerald-500/40 bg-emerald-500/10 text-xs font-medium text-emerald-700 dark:text-emerald-400"
-                    >
+                    <ToneBadge tone="emerald" className="gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium">
                       <CheckCircle2 className="size-3" />
                       Legal {rep.composition.total}-Card Deck
-                    </Badge>
+                    </ToneBadge>
                   )}
 
-                  <Badge
-                    variant="outline"
+                  <BracketBadge
+                    level={effectiveBracket.level}
+                    label={effectiveBracket.label}
                     title={effectiveBracket.reasons.join(" ")}
-                    className={cn("text-xs font-semibold", bracketBadgeCls)}
-                  >
-                    {effectiveBracket.label}
-                  </Badge>
+                  />
 
                   {!effectiveBracket.combosChecked && hasCombosManifest && (
-                    <Badge variant="secondary" className="text-[11px] font-normal text-muted-foreground">
+                    <ToneBadge tone="neutral" className="rounded-full px-2 py-0.5 text-[11px] font-normal text-muted-foreground">
                       {combosLoading ? "Checking combos…" : "Combos unverified"}
-                    </Badge>
+                    </ToneBadge>
                   )}
                 </div>
               </div>
@@ -1520,9 +1512,7 @@ export function DeckGapsView({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-semibold text-foreground">Estimated Minimum Bracket:</span>
-                  <Badge variant="outline" className={cn("px-2.5 py-0.5 text-xs font-semibold", bracketBadgeCls)}>
-                    {effectiveBracket.label}
-                  </Badge>
+                  <BracketBadge level={effectiveBracket.level} label={effectiveBracket.label} />
                 </div>
                 <span className="text-[11px] text-muted-foreground">
                   Dec 2026 Brackets · Game Changers, Permanent Fast Mana, MLD, extra turns{effectiveBracket.combosChecked ? " & Spellbook 2-card combos" : ""}
@@ -1534,12 +1524,17 @@ export function DeckGapsView({
                     Game Changers ({rep.composition.game_changers_count}):
                   </span>
                   {rep.composition.game_changers.map((gc, idx) => (
-                    <Badge key={gc} variant="secondary" className="h-5 px-2 text-[11px] font-normal">
+                    <CardSignalBadge
+                      key={gc}
+                      tone="gameChanger"
+                      appearance="surface"
+                      className="h-5 rounded-full px-2 text-[11px] font-medium"
+                    >
                       <CardName
                         name={gc}
                         onInspect={() => onInspectRoleCards(rep.composition.game_changers, idx, null)}
                       />
-                    </Badge>
+                    </CardSignalBadge>
                   ))}
                 </div>
               )}
@@ -1754,19 +1749,14 @@ export function DeckGapsView({
                 <div className="divide-y divide-border rounded-lg border">
                   {rep.gaps.map((g) => {
                     const sev = g.severity.toLowerCase();
-                    const badgeCls =
-                      sev === "high"
-                        ? "border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-400"
-                        : sev === "medium"
-                        ? "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-400"
-                        : "border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-400";
+                    const sevTone = sev === "high" ? "rose" : sev === "medium" ? "amber" : "sky";
                     return (
                       <div key={g.id} className="flex flex-wrap items-center justify-between gap-3 p-3">
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex items-center gap-2">
-                            <Badge variant="outline" className={cn("px-1.5 py-0 text-[10px] uppercase", badgeCls)}>
+                            <ToneBadge tone={sevTone} className="px-1.5 py-0.5 text-[10px] uppercase">
                               {g.severity}
-                            </Badge>
+                            </ToneBadge>
                             <span className="text-sm font-semibold text-foreground">
                               {GAP_TITLES[g.id] || g.id.replace(/_/g, " ")}
                             </span>
@@ -1895,14 +1885,9 @@ export function DeckGapsView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 sm:ml-auto">
-                  <Badge
-                    variant="outline"
-                    className={cn(
-                      "h-7 px-2 font-mono text-xs font-semibold",
-                      rep.composition.total === 100
-                        ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-                        : "border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300"
-                    )}
+                  <ToneBadge
+                    tone={rep.composition.total === 100 ? "emerald" : "amber"}
+                    className="h-7 rounded-full px-2.5 font-mono text-xs font-semibold"
                   >
                     {rep.composition.total} / 100
                     {rep.composition.total !== 100 && (
@@ -1910,7 +1895,7 @@ export function DeckGapsView({
                         ({rep.composition.total > 100 ? `+${rep.composition.total - 100}` : rep.composition.total - 100})
                       </span>
                     )}
-                  </Badge>
+                  </ToneBadge>
                   {canUndoDeckEdit && (
                     <Button
                       type="button"
@@ -1972,25 +1957,11 @@ export function DeckGapsView({
                   </div>
                 </div>
 
-                <ToggleGroup
-                  type="single"
+                <ViewModeToggle
                   value={deckCardView}
-                  onValueChange={(v) => {
-                    if (v === "grid" || v === "list") setDeckCardView(v);
-                  }}
-                  variant="outline"
-                  size="sm"
-                  aria-label="Decklist view layout"
-                >
-                  <ToggleGroupItem value="grid" aria-label="Grid view" className="h-7 gap-1 px-2 text-xs">
-                    <LayoutGrid className="size-3.5" />
-                    Grid
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value="list" aria-label="List view" className="h-7 gap-1 px-2 text-xs">
-                    <List className="size-3.5" />
-                    List
-                  </ToggleGroupItem>
-                </ToggleGroup>
+                  onChange={setDeckCardView}
+                  ariaLabel="Decklist view layout"
+                />
               </div>
             </div>
           </Card>
@@ -2013,8 +1984,8 @@ export function DeckGapsView({
                       {sec.count}
                     </Badge>
                   </CardHeader>
-                  <CardContent className="space-y-0.5 px-2 pb-2 pt-0">
-                    {sec.entries.map((entry) => {
+                  <CardContent className="px-2 pb-2 pt-0">
+                    {sec.entries.map((entry, rowIdx) => {
                       const flatIdx = groupedDeckSections.flatCards.findIndex((c) => c.name === entry.card.name);
                       const mdfc = isMdfcLand(entry.card);
                       const isCmdr = commanderKeySet.has(cardKey(entry.card.name));
@@ -2022,129 +1993,97 @@ export function DeckGapsView({
                       const isSaved = Boolean(rec && (rec.decision === "keep" || rec.decision === "spare"));
                       const customTag = customTagsByCard.get(cardKey(entry.card.name))?.[0] || "";
                       return (
-                        <div
-                          key={entry.card.name}
-                          className="group relative flex items-center justify-between gap-2 rounded px-2 py-1.5 text-xs transition-colors hover:bg-muted/70"
-                        >
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              preview?.hidePreview();
-                              onInspectCardHits(groupedDeckSections.flatCards, Math.max(0, flatIdx), e.currentTarget);
-                            }}
+                        <div key={entry.card.name}>
+                          {rowIdx > 0 && <Separator className="bg-border/50" />}
+                          <div
                             onPointerEnter={(e) => {
                               if (e.pointerType !== "touch") {
-                                preview?.showPreview(
-                                  entry.card.name,
-                                  e.currentTarget.getBoundingClientRect(),
-                                  entry.card.image_url
-                                );
+                                const rowRect = e.currentTarget.getBoundingClientRect();
+                                const cardRect = e.currentTarget
+                                  .closest<HTMLElement>("[data-slot='card']")
+                                  ?.getBoundingClientRect();
+                                const anchorRect = cardRect
+                                  ? new DOMRect(cardRect.left, rowRect.top, cardRect.width, rowRect.height)
+                                  : rowRect;
+                                preview?.showPreview(entry.card.name, anchorRect, entry.card.image_url);
                               }
                             }}
                             onPointerLeave={() => preview?.hidePreview()}
-                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none"
+                            className="group relative my-0.5 flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-muted/70"
                           >
-                            {entry.qty > 1 && (
-                              <span className="font-mono font-semibold text-muted-foreground">{entry.qty}×</span>
-                            )}
-                            <span className="truncate font-medium text-foreground">{entry.card.name}</span>
-                            {entry.card.game_changer && (
-                              <Badge variant="destructive" className="h-4 px-1 text-[9px]">
-                                GC
-                              </Badge>
-                            )}
-                            {mdfc && (
-                              <Badge variant="outline" className="h-4 px-1 text-[9px] text-muted-foreground">
-                                MDFC
-                              </Badge>
-                            )}
-                            {customTag && groupBy !== "tag" && (
-                              <Badge variant="secondary" className="h-4 px-1 text-[9px] font-normal">
-                                #{customTag}
-                              </Badge>
-                            )}
-                          </button>
-
-                          <ManaSymbols
-                            text={entry.card.mana_cost}
-                            className="shrink-0 text-xs transition-opacity group-hover:opacity-0 group-has-[:focus-visible]:opacity-0"
-                          />
-
-                          {/* Unified row action buttons (Similar, Save, Tag, Remove) — cleanly revealed on hover */}
-                          <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded bg-card/95 pl-2 opacity-0 shadow-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100">
-                            <Button
+                            <button
                               type="button"
-                              variant="ghost"
-                              size="icon-xs"
-                              title={`Find cards similar to ${entry.card.name}`}
-                              aria-label={`Find cards similar to ${entry.card.name}`}
                               onClick={(e) => {
-                                e.stopPropagation();
-                                if (e.detail > 0) e.currentTarget.blur();
                                 preview?.hidePreview();
-                                onSimilar(entry.card.name);
+                                onInspectCardHits(groupedDeckSections.flatCards, Math.max(0, flatIdx), e.currentTarget);
                               }}
-                              className="size-6 text-muted-foreground hover:text-foreground"
+                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none"
                             >
-                              <Sparkles className="size-3" />
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-xs"
-                              title={isSaved ? `Remove ${entry.card.name} from Saved` : `Save ${entry.card.name}`}
-                              aria-label={isSaved ? `Remove ${entry.card.name} from Saved` : `Save ${entry.card.name}`}
-                              aria-pressed={isSaved}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                if (e.detail > 0) e.currentTarget.blur();
-                                onToggleSave(entry.card);
-                              }}
-                              className={cn(
-                                "size-6",
-                                isSaved
-                                  ? "text-emerald-600 hover:text-emerald-500 dark:text-emerald-400"
-                                  : "text-muted-foreground hover:text-foreground"
+                              {entry.qty > 1 && (
+                                <span className="font-mono font-semibold text-muted-foreground">{entry.qty}×</span>
                               )}
-                            >
-                              {isSaved ? <BookmarkCheck className="size-3" /> : <Bookmark className="size-3" />}
-                            </Button>
-                            {!isCmdr && (
-                              <CardTagPopoverButton
+                              <span className="truncate font-medium text-foreground">{entry.card.name}</span>
+                              {isSaved && (
+                                <CardSignalBadge tone="saved" appearance="surface" className="px-1 py-0.5 text-[9px]">
+                                  Saved
+                                </CardSignalBadge>
+                              )}
+                              {entry.card.game_changer && (
+                                <CardSignalBadge tone="gameChanger" appearance="surface" className="px-1 py-0.5 text-[9px]">
+                                  GC
+                                </CardSignalBadge>
+                              )}
+                              {mdfc && (
+                                <CardSignalBadge tone="neutral" appearance="surface" className="px-1 py-0.5 text-[9px]">
+                                  MDFC
+                                </CardSignalBadge>
+                              )}
+                              {customTag && groupBy !== "tag" && (
+                                <CardSignalBadge tone="neutral" appearance="surface" className="px-1 py-0.5 text-[9px]">
+                                  #{customTag}
+                                </CardSignalBadge>
+                              )}
+                            </button>
+
+                            <ManaSymbols
+                              text={entry.card.mana_cost}
+                              className="shrink-0 text-xs transition-opacity group-hover:opacity-0 group-has-[:focus-visible]:opacity-0"
+                            />
+
+                            {/* Unified row action buttons (Similar, Save, Tag, Remove) — centralized shadcn controls */}
+                            <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-card/95 pl-2 opacity-0 shadow-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100">
+                              <SimilarCardButton
                                 cardName={entry.card.name}
-                                currentTag={customTag}
-                                onSetTag={onSetCardTag}
-                              />
-                            )}
-                            {isCmdr ? (
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-xs"
-                                disabled
-                                title="Commander (edit in Edit Text)"
-                                className="size-6 text-amber-500"
-                              >
-                                <Crown className="size-3" />
-                              </Button>
-                            ) : (
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-xs"
-                                title={`Remove ${entry.card.name} from deck`}
-                                aria-label={`Remove ${entry.card.name} from deck`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (e.detail > 0) e.currentTarget.blur();
+                                onSimilar={(name) => {
                                   preview?.hidePreview();
-                                  onRemoveCardFromDeck(entry.card);
+                                  onSimilar(name);
                                 }}
-                                className="size-6 text-muted-foreground hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400"
-                              >
-                                <Minus className="size-3.5" />
-                              </Button>
-                            )}
+                                appearance="icon"
+                              />
+                              <SaveCardButton
+                                card={entry.card}
+                                isSaved={isSaved}
+                                onToggleSave={onToggleSave}
+                                appearance="icon"
+                              />
+                              {!isCmdr && (
+                                <CardTagPopoverButton
+                                  cardName={entry.card.name}
+                                  currentTag={customTag}
+                                  onSetTag={onSetCardTag}
+                                />
+                              )}
+                              <DeckToggleButton
+                                card={entry.card}
+                                inDeck={true}
+                                isCommander={isCmdr}
+                                onRemoveFromDeck={(c) => {
+                                  preview?.hidePreview();
+                                  onRemoveCardFromDeck(c);
+                                }}
+                                appearance="icon"
+                              />
+                            </div>
                           </div>
                         </div>
                       );
@@ -2452,13 +2391,13 @@ export function DeckGapsView({
                                 </Badge>
                               )}
                               {c.salt != null && c.salt > 0 && (
-                                <Badge
-                                  variant="outline"
+                                <ToneBadge
+                                  tone="amber"
                                   title={`Commander Spellbook community salt score: ${c.salt.toFixed(2)}`}
-                                  className="border-amber-500/40 bg-amber-500/10 px-1.5 py-0 font-mono text-[10px] text-amber-800 dark:text-amber-300"
+                                  className="font-mono"
                                 >
                                   Salt {c.salt.toFixed(1)}
-                                </Badge>
+                                </ToneBadge>
                               )}
                               {c.url && (
                                 <Button

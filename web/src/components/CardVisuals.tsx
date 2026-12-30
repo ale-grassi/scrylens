@@ -1,9 +1,10 @@
 import { type MouseEvent, type ReactNode, useEffect, useState } from "react";
-import { Bookmark, BookmarkCheck, Crown, Minus, Plus, RotateCw } from "lucide-react";
+import { Bookmark, BookmarkCheck, Crown, LayoutGrid, List, Minus, Plus, RotateCw, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { formatEdhrecBadge } from "@/lib/edhrec";
-import type { CardHit } from "@/lib/types";
+import type { CardHit, ViewMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 /** Matches official physical MTG / Scryfall card corner geometry at every size (clips baked-in white JPEG corners). */
@@ -33,6 +34,30 @@ export const CARD_OVERLAY_BAR_BASE_CLS =
 export const CARD_RESTING_STRIP_CLS =
   "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end gap-1 bg-gradient-to-t from-black/80 via-black/30 to-transparent px-1.5 pb-1.5 pt-5 transition-opacity duration-150 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0";
 
+export type SemanticTone = "emerald" | "rose" | "amber" | "sky" | "violet" | "fuchsia" | "neutral";
+
+/** Single source of truth for tinted shadcn `<Badge>` surfaces across Grid, List, Decklist, Overview, Combos & Modal. */
+export const SEMANTIC_SURFACE_CLS: Record<SemanticTone, string> = {
+  emerald: "border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+  rose: "border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-300",
+  amber: "border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300",
+  sky: "border-sky-500/45 bg-sky-500/15 text-sky-800 dark:text-sky-300",
+  violet: "border-violet-500/45 bg-violet-500/15 text-violet-700 dark:text-violet-300",
+  fuchsia: "border-fuchsia-500/45 bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300",
+  neutral: "border-border bg-secondary text-secondary-foreground",
+};
+
+/** Matching dark frosted-glass equivalents layered directly over MTG card artwork in Grid view. */
+export const SEMANTIC_GLASS_CLS: Record<SemanticTone, string> = {
+  emerald: "border-emerald-400/55 bg-emerald-950/85 text-emerald-200",
+  rose: "border-rose-400/60 bg-rose-950/90 text-rose-200",
+  amber: "border-amber-400/55 bg-amber-950/85 text-amber-200",
+  sky: "border-sky-400/50 bg-sky-950/85 text-sky-200",
+  violet: "border-violet-400/50 bg-violet-950/85 text-violet-200",
+  fuchsia: "border-fuchsia-400/55 bg-fuchsia-950/85 text-fuchsia-200",
+  neutral: "border-white/25 bg-zinc-950/85 text-zinc-100",
+};
+
 export type CardSignalTone =
   | "saved"
   | "inDeck"
@@ -44,28 +69,16 @@ export type CardSignalTone =
   | "combo"
   | "neutral";
 
-const BADGE_TONE_GLASS: Record<CardSignalTone, string> = {
-  saved: "border-emerald-400/55 bg-emerald-950/85 text-emerald-200",
-  inDeck: "border-emerald-400/45 bg-emerald-950/80 text-emerald-200",
-  sim: "border-white/25 bg-zinc-950/85 text-zinc-100",
-  edhrec: "border-violet-400/50 bg-violet-950/85 text-violet-200",
-  gameChanger: "border-rose-400/60 bg-rose-950/90 text-rose-100",
-  newRelease: "border-fuchsia-400/55 bg-fuchsia-950/85 text-fuchsia-200",
-  sleeper: "border-sky-400/50 bg-sky-950/85 text-sky-200",
-  combo: "border-amber-400/55 bg-amber-950/85 text-amber-200",
-  neutral: "border-white/20 bg-zinc-950/85 text-white",
-};
-
-const BADGE_TONE_SURFACE: Record<CardSignalTone, string> = {
-  saved: "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
-  inDeck: "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
-  sim: "border-border bg-secondary text-secondary-foreground",
-  edhrec: "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300",
-  gameChanger: "border-destructive/60 bg-destructive text-white dark:bg-destructive/80",
-  newRelease: "border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-300",
-  sleeper: "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-400",
-  combo: "border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300",
-  neutral: "border-border bg-secondary text-secondary-foreground",
+const SIGNAL_TO_SEMANTIC: Record<CardSignalTone, SemanticTone> = {
+  saved: "emerald",
+  inDeck: "emerald",
+  sim: "neutral",
+  edhrec: "violet",
+  gameChanger: "rose",
+  newRelease: "fuchsia",
+  sleeper: "sky",
+  combo: "amber",
+  neutral: "neutral",
 };
 
 export function edhrecTooltip(card: CardHit): string {
@@ -120,7 +133,38 @@ export function hasCardSignalBadges(
   );
 }
 
-/** Centralized signal badge built on shadcn `<Badge>` for both glass overlays and list rows. */
+/** Centralized semantic badge built on shadcn `<Badge>` so Grid, List, Decklist, Overview & Modal never diverge. */
+export function ToneBadge({
+  tone,
+  appearance = "surface",
+  title,
+  className,
+  children,
+}: {
+  tone: SemanticTone;
+  appearance?: "glass" | "surface";
+  title?: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <Badge
+      variant="outline"
+      title={title}
+      className={cn(
+        "rounded-md px-1.5 py-0.5 text-[10px] leading-none font-medium",
+        appearance === "glass"
+          ? cn("shadow-sm backdrop-blur-md", SEMANTIC_GLASS_CLS[tone])
+          : SEMANTIC_SURFACE_CLS[tone],
+        className
+      )}
+    >
+      {children}
+    </Badge>
+  );
+}
+
+/** Centralized signal badge built on `<ToneBadge>` so Grid (`glass`) and List (`surface`) always share the same hue. */
 export function CardSignalBadge({
   tone,
   appearance = "glass",
@@ -135,19 +179,62 @@ export function CardSignalBadge({
   children: ReactNode;
 }) {
   return (
-    <Badge
-      variant="outline"
-      title={title}
-      className={cn(
-        "rounded-md px-1.5 py-0.5 text-[10px] leading-none font-medium",
-        appearance === "glass"
-          ? cn("shadow-sm backdrop-blur-md", BADGE_TONE_GLASS[tone])
-          : BADGE_TONE_SURFACE[tone],
-        className
-      )}
-    >
+    <ToneBadge tone={SIGNAL_TO_SEMANTIC[tone]} appearance={appearance} title={title} className={className}>
       {children}
-    </Badge>
+    </ToneBadge>
+  );
+}
+
+/** Centralized Commander Bracket badge reused identically across Overview, Bracket card, and Find Upgrades header. */
+export function BracketBadge({
+  level,
+  label,
+  title,
+  className,
+}: {
+  level: number;
+  label: string;
+  title?: string;
+  className?: string;
+}) {
+  const tone: SemanticTone = level >= 4 ? "rose" : level === 3 ? "amber" : "sky";
+  return (
+    <ToneBadge tone={tone} appearance="surface" title={title} className={cn("rounded-full px-2.5 py-0.5 text-xs font-semibold", className)}>
+      {label}
+    </ToneBadge>
+  );
+}
+
+/** Centralized shadcn `<ToggleGroup>` Grid / List layout switcher shared across Find Upgrades and Decklist. */
+export function ViewModeToggle({
+  value,
+  onChange,
+  ariaLabel = "View layout",
+}: {
+  value: ViewMode;
+  onChange: (next: ViewMode) => void;
+  ariaLabel?: string;
+}) {
+  return (
+    <ToggleGroup
+      type="single"
+      value={value}
+      onValueChange={(v) => {
+        if (v === "grid" || v === "list") onChange(v);
+      }}
+      variant="outline"
+      size="sm"
+      aria-label={ariaLabel}
+    >
+      <ToggleGroupItem value="grid" aria-label="Grid view" className="h-7 gap-1 px-2 text-xs">
+        <LayoutGrid className="size-3.5" />
+        Grid
+      </ToggleGroupItem>
+      <ToggleGroupItem value="list" aria-label="List view" className="h-7 gap-1 px-2 text-xs">
+        <List className="size-3.5" />
+        List
+      </ToggleGroupItem>
+    </ToggleGroup>
   );
 }
 
@@ -239,7 +326,82 @@ export function CardSignalBadges({
   );
 }
 
-/** Centralized Save / Saved action built on shadcn `<Button>`. */
+/** Centralized Find-Similar action built on shadcn `<Button>`, unified across Grid, List, and Decklist rows. */
+export function SimilarCardButton({
+  cardName,
+  onSimilar,
+  appearance = "outline",
+  className,
+}: {
+  cardName: string;
+  onSimilar: (cardName: string) => void;
+  appearance?: "outline" | "glass" | "icon";
+  className?: string;
+}) {
+  const label = `Find cards similar to ${cardName}`;
+
+  if (appearance === "icon") {
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        title={label}
+        aria-label={label}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (e.detail > 0) e.currentTarget.blur();
+          onSimilar(cardName);
+        }}
+        className={cn("size-6 text-muted-foreground hover:text-foreground", className)}
+      >
+        <Sparkles className="size-3" />
+      </Button>
+    );
+  }
+
+  if (appearance === "glass") {
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        size="xs"
+        title={label}
+        aria-label={label}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (e.detail > 0) e.currentTarget.blur();
+          onSimilar(cardName);
+        }}
+        className={cn("h-7 flex-1 gap-1 px-1.5 text-[11px] font-medium", CARD_GLASS_BTN_CLS, className)}
+      >
+        <Sparkles className="size-3" />
+        <span>Similar</span>
+      </Button>
+    );
+  }
+
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      title={label}
+      aria-label={label}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (e.detail > 0) e.currentTarget.blur();
+        onSimilar(cardName);
+      }}
+      className={cn("h-7 gap-1 px-2 text-xs font-medium", className)}
+    >
+      <Sparkles className="size-3" />
+      <span>Similar</span>
+    </Button>
+  );
+}
+
+/** Centralized Save / Saved action built on shadcn `<Button>`, unified across Grid, List, Decklist & Modal. */
 export function SaveCardButton({
   card,
   isSaved,
@@ -250,11 +412,39 @@ export function SaveCardButton({
   card: CardHit;
   isSaved: boolean;
   onToggleSave: (card: CardHit) => void;
-  appearance?: "outline" | "glass";
+  appearance?: "outline" | "glass" | "icon";
   className?: string;
 }) {
   const label = isSaved ? `Remove ${card.name} from Saved` : `Save ${card.name}`;
   const title = isSaved ? label : `Save ${card.name} to your Saved list`;
+
+  if (appearance === "icon") {
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        title={title}
+        aria-label={label}
+        aria-pressed={isSaved}
+        data-dec="keep"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (e.detail > 0) e.currentTarget.blur();
+          onToggleSave(card);
+        }}
+        className={cn(
+          "size-6",
+          isSaved
+            ? "text-emerald-600 hover:text-emerald-500 dark:text-emerald-400"
+            : "text-muted-foreground hover:text-foreground",
+          className
+        )}
+      >
+        {isSaved ? <BookmarkCheck className="size-3" /> : <Bookmark className="size-3" />}
+      </Button>
+    );
+  }
 
   if (appearance === "glass") {
     return (
@@ -327,11 +517,26 @@ export function DeckToggleButton({
   isCommander?: boolean;
   onAddToDeck?: (card: CardHit) => void;
   onRemoveFromDeck?: (card: CardHit) => void;
-  appearance?: "outline" | "glass";
+  appearance?: "outline" | "glass" | "icon";
   verbose?: boolean;
   className?: string;
 }) {
   if (inDeck && isCommander) {
+    if (appearance === "icon") {
+      return (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          disabled
+          title={`${card.name} is your Commander (change commander in Edit Deck)`}
+          aria-label={`${card.name} is your Commander`}
+          className={cn("size-6 text-amber-500", className)}
+        >
+          <Crown className="size-3" />
+        </Button>
+      );
+    }
     if (appearance === "glass") {
       return (
         <Button
@@ -376,6 +581,33 @@ export function DeckToggleButton({
     : verbose
       ? "Add to Deck"
       : "Deck";
+
+  if (appearance === "icon") {
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        title={title}
+        aria-label={title}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (e.detail > 0) e.currentTarget.blur();
+          if (inDeck) onRemoveFromDeck?.(card);
+          else onAddToDeck?.(card);
+        }}
+        className={cn(
+          "size-6 text-muted-foreground",
+          inDeck
+            ? "hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400"
+            : "hover:bg-sky-500/15 hover:text-sky-600 dark:hover:text-sky-400",
+          className
+        )}
+      >
+        {inDeck ? <Minus className="size-3.5" /> : <Plus className="size-3.5" />}
+      </Button>
+    );
+  }
 
   if (appearance === "glass") {
     return (

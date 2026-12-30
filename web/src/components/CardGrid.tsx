@@ -1,12 +1,9 @@
 import { memo, useState } from "react";
-import { Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useCardPreview } from "@/components/CardHoverPreview";
 import {
-  CARD_GLASS_BTN_CLS,
   CARD_OVERLAY_BAR_BASE_CLS,
   CARD_RESTING_STRIP_CLS,
   CardFlipButton,
@@ -14,7 +11,9 @@ import {
   DeckToggleButton,
   FlipCardArt,
   hasCardSignalBadges,
+  MTG_CARD_RADIUS_CLS,
   SaveCardButton,
+  SimilarCardButton,
 } from "@/components/CardVisuals";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
 import { cardKey, formatChannelSummary, smallImageUrl } from "@/lib/deckCodec";
@@ -118,22 +117,7 @@ export function GridCardTile({
           </div>
         )}
         <div className="pointer-events-auto flex items-center gap-1">
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            title={`Find cards similar to ${card.name}`}
-            aria-label={`Find cards similar to ${card.name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              if (e.detail > 0) e.currentTarget.blur();
-              onSimilar(card.name);
-            }}
-            className={cn("h-7 flex-1 gap-1 px-1.5 text-[11px] font-medium", CARD_GLASS_BTN_CLS)}
-          >
-            <Sparkles className="size-3" />
-            <span>Similar</span>
-          </Button>
+          <SimilarCardButton cardName={card.name} onSimilar={onSimilar} appearance="glass" />
           <SaveCardButton card={card} isSaved={isSaved} onToggleSave={onToggleSave} appearance="glass" />
           <DeckToggleButton
             card={card}
@@ -193,7 +177,10 @@ export function ListCardRow({
   return (
     <Card
       data-card-key={cardKey(card.name)}
-      className="grid grid-cols-[52px_minmax(0,1fr)] gap-3 border-border/80 bg-card p-3 transition-colors hover:border-ring/60 sm:grid-cols-[56px_minmax(0,1fr)_auto]"
+      className={cn(
+        "grid grid-cols-[52px_minmax(0,1fr)] gap-3 border-border/80 bg-card p-3 transition-colors hover:border-ring/60 sm:grid-cols-[56px_minmax(0,1fr)_auto]",
+        isSaved && "ring-1 ring-emerald-500/70"
+      )}
     >
       <button
         type="button"
@@ -259,9 +246,9 @@ export function ListCardRow({
             {card.functional_tags.slice(0, 5).map((slug) => (
               <Badge
                 key={slug}
-                variant="secondary"
+                variant="outline"
                 asChild
-                className="cursor-pointer rounded border border-border px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground hover:border-ring hover:text-foreground"
+                className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground hover:border-ring hover:text-foreground"
               >
                 <button type="button" onClick={() => onAddTag(slug)} title={`Filter by category: ${slug}`}>
                   {slug.replace(/-/g, " ")}
@@ -281,19 +268,7 @@ export function ListCardRow({
           onRemoveFromDeck={onRemoveFromDeck}
         />
         <SaveCardButton card={card} isSaved={isSaved} onToggleSave={onToggleSave} />
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={(e) => {
-            if (e.detail > 0) e.currentTarget.blur();
-            onSimilar(card.name);
-          }}
-          className="h-7 gap-1 text-xs"
-        >
-          <Sparkles className="size-3" />
-          Similar
-        </Button>
+        <SimilarCardButton cardName={card.name} onSimilar={onSimilar} />
       </div>
     </Card>
   );
@@ -303,7 +278,7 @@ export function CardGridSkeleton({ count = 12 }: { count?: number }) {
   return (
     <div className={UNIFIED_CARD_GRID_CLS}>
       {Array.from({ length: count }).map((_, i) => (
-        <Skeleton key={i} className="aspect-[488/680] w-full rounded-xl" />
+        <Skeleton key={i} className={cn("aspect-[488/680] w-full", MTG_CARD_RADIUS_CLS)} />
       ))}
     </div>
   );

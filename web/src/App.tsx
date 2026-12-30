@@ -8,8 +8,6 @@ import {
   ExternalLink,
   HelpCircle,
   Info,
-  LayoutGrid,
-  List,
   Loader2,
   Moon,
   Pencil,
@@ -46,11 +44,11 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Toaster } from "@/components/ui/sonner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AskAiDialog } from "@/components/AskAiDialog";
 import { CardDetailModal } from "@/components/CardDetailModal";
 import { CardGridSkeleton, CardResultsView } from "@/components/CardGrid";
 import { CardName, CardPreviewProvider } from "@/components/CardHoverPreview";
+import { BracketBadge, ViewModeToggle } from "@/components/CardVisuals";
 import { computeEffectiveBracket, DeckGapsView, ROLE_GROUP_PRIORITY } from "@/components/DeckGapsView";
 import { ExportDeckDialog } from "@/components/ExportDeckDialog";
 import { ManaSymbols } from "@/components/ManaText";
@@ -1966,9 +1964,12 @@ export function App() {
                 <ManaSymbols
                   text={committedDeck.report.color_identity.split("").map((c) => `{${c}}`).join("")}
                 />
-                <Badge variant="outline" className="hidden h-5 px-1.5 text-[10px] font-medium sm:inline-flex">
-                  {effectiveBracket.label}
-                </Badge>
+                <BracketBadge
+                  level={effectiveBracket.level}
+                  label={effectiveBracket.label}
+                  title={effectiveBracket.reasons.join(" ")}
+                  className="hidden h-5 px-2 text-[10px] sm:inline-flex"
+                />
                 <span className="hidden text-muted-foreground md:inline">
                   · Locked to deck colors · Current cards hidden
                 </span>
@@ -2813,23 +2814,11 @@ export function App() {
                   )}
                 </div>
 
-                <ToggleGroup
-                  type="single"
+                <ViewModeToggle
                   value={viewMode}
-                  onValueChange={handleViewModeChange}
-                  variant="outline"
-                  size="sm"
-                  aria-label="Result view layout"
-                >
-                  <ToggleGroupItem value="grid" aria-label="Grid view" className="h-7 gap-1 px-2 text-xs">
-                    <LayoutGrid className="size-3.5" />
-                    Grid
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value="list" aria-label="List view" className="h-7 gap-1 px-2 text-xs">
-                    <List className="size-3.5" />
-                    List
-                  </ToggleGroupItem>
-                </ToggleGroup>
+                  onChange={handleViewModeChange}
+                  ariaLabel="Result view layout"
+                />
               </div>
 
               {/* Results Grid / List / Skeletons */}
