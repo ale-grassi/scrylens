@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Copy, ExternalLink, Sparkles, X, ZoomIn } from "lucide-react";
+import { ArrowLeft, ChevronLeft, ChevronRight, Copy, ExternalLink, Sparkles, X, ZoomIn } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -11,15 +11,18 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
+import { useCardPreview } from "@/components/CardHoverPreview";
 import {
   CARD_GLASS_BTN_CLS,
   CARD_OVERLAY_BAR_BASE_CLS,
   CardFlipButton,
+  CardSignalBadge,
   FlipCardArt,
   SaveCardButton,
 } from "@/components/CardVisuals";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
-import { cardKey, copyToClipboard, formatChannelSummary, largeImageUrl } from "@/lib/deckCodec";
+import { cardKey, copyToClipboard, formatChannelSummary, largeImageUrl, smallImageUrl } from "@/lib/deckCodec";
 import { formatEdhrecBadge, slugifyCardName } from "@/lib/edhrec";
 import type { CardHit, TriageDecision, TriageRecord } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -35,6 +38,7 @@ interface CardDetailModalProps {
   onDecide: (card: CardHit, decision: TriageDecision, opts?: { reason?: string; toggleOff?: boolean }) => void;
   onAddTag: (slug: string) => void;
   onSimilar: (cardName: string) => void;
+  fetchSimilarCards?: (cardName: string) => Promise<CardHit[]>;
 }
 
 export function CardDetailModal({
@@ -48,25 +52,63 @@ export function CardDetailModal({
   onDecide,
   onAddTag,
   onSimilar,
+  fetchSimilarCards,
 }: CardDetailModalProps) {
-  const card = cards[index];
+  const baseCard = cards[index];
+  const [drillStack, setDrillStack] = useState<CardHit[]>([]);
+  const card = drillStack.length > 0 ? drillStack[drillStack.length - 1] : baseCard;
   const [backFace, setBackFace] = useState(false);
   const [frontLargeFailed, setFrontLargeFailed] = useState(false);
   const [backLargeFailed, setBackLargeFailed] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
+  const [similarCards, setSimilarCards] = useState<CardHit[]>([]);
+  const [similarLoading, setSimilarLoading] = useState(false);
   const detailsRef = useRef<HTMLDivElement | null>(null);
+  const preview = useCardPreview();
 
   const rec = card ? getRecord(card.name) : undefined;
   const isSaved = Boolean(rec && rec.decision !== "reject");
   const [note, setNote] = useState(rec?.reason || "");
 
-  // Reset face, large fallback, and details scroll position when stepping across cards
+  // Clear similar drill-down stack when modal closes or outer index changes
+  useEffect(() => {
+    setDrillStack([]);
+  }, [open, index, baseCard?.name]);
+
+  // Reset face, large fallback, and details scroll position when displayed card changes
   useEffect(() => {
     setBackFace(false);
     setFrontLargeFailed(false);
     setBackLargeFailed(false);
     if (detailsRef.current) detailsRef.current.scrollTop = 0;
   }, [card?.name]);
+
+  // Fetch inline Similar Cards directly inside the card overview (debounced & race-safe)
+  useEffect(() => {
+    if (!open || !card?.name || !fetchSimilarCards) {
+      setSimilarCards([]);
+      setSimilarLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setSimilarLoading(true);
+    const timer = setTimeout(async () => {
+      try {
+        const hits = await fetchSimilarCards(card.name);
+        if (!cancelled) {
+          setSimilarCards(hits);
+        }
+      } catch {
+        if (!cancelled) setSimilarCards([]);
+      } finally {
+        if (!cancelled) setSimilarLoading(false);
+      }
+    }, 60);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [open, card?.name, fetchSimilarCards]);
 
   // Close zoom lightbox if main dialog closes
   useEffect(() => {
@@ -263,6 +305,20 @@ export function CardDetailModal({
 
             {/* Right column: independently scrollable details (resets scrollTop on card change) */}
             <div ref={detailsRef} className="flex min-h-0 flex-col gap-3.5 p-5 md:overflow-y-auto">
+              {drillStack.length > 0 && baseCard && (
+                <div className="-mt-1 flex items-center">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setDrillStack((st) => st.slice(0, -1))}
+                    className="-ml-2 h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    <ArrowLeft className="size-3.5" />
+                    Back to {drillStack.length > 1 ? drillStack[drillStack.length - 2].name : baseCard.name}
+                  </Button>
+                </div>
+              )}
               <DialogHeader className="min-w-0 space-y-1 text-left">
                 <DialogTitle className="flex flex-wrap items-center gap-2 pr-8 text-xl leading-tight">
                   <span>{card.name}</span>
@@ -349,55 +405,142 @@ export function CardDetailModal({
                 <p className="text-xs text-muted-foreground">{scoreBits.join(" · ")}</p>
               )}
 
+              {/* Inline Similar Cards directly inside the card overview */}
+              {fetchSimilarCards && (
+                <div className="space-y-2 border-t border-border/60 pt-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                      <Sparkles className="size-3.5 text-primary" />
+                      <span>Similar Cards</span>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        preview?.hidePreview();
+                        onClose();
+                        onSimilar(card.name);
+                      }}
+                      className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                    >
+                      Browse all in grid
+                      <ChevronRight className="size-3" />
+                    </Button>
+                  </div>
+
+                  {similarLoading && similarCards.length === 0 ? (
+                    <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                      {Array.from({ length: 4 }).map((_, i) => (
+                        <Skeleton key={i} className="aspect-[488/680] w-full rounded-lg" />
+                      ))}
+                    </div>
+                  ) : similarCards.length > 0 ? (
+                    <div
+                      className={cn(
+                        "grid grid-cols-3 gap-2 sm:grid-cols-4",
+                        similarLoading && "opacity-60 transition-opacity"
+                      )}
+                    >
+                      {similarCards.slice(0, 8).map((simCard) => {
+                        const simThumb = smallImageUrl(simCard.image_url) || simCard.image_url || "";
+                        const simInDeck = Boolean(deckCardKeys?.has(cardKey(simCard.name)));
+                        const simRec = getRecord(simCard.name);
+                        const simSaved = Boolean(simRec && simRec.decision !== "reject");
+                        return (
+                          <button
+                            key={simCard.name}
+                            type="button"
+                            onClick={() => {
+                              preview?.hidePreview();
+                              setDrillStack((st) => [...st, simCard]);
+                            }}
+                            onPointerEnter={(e) => {
+                              if (e.pointerType !== "touch") {
+                                preview?.showPreview(
+                                  simCard.name,
+                                  e.currentTarget.getBoundingClientRect(),
+                                  simCard.image_url
+                                );
+                              }
+                            }}
+                            onPointerLeave={() => preview?.hidePreview()}
+                            aria-label={`Inspect similar card ${simCard.name}`}
+                            className={cn(
+                              "group relative aspect-[488/680] w-full overflow-hidden rounded-lg bg-muted text-left transition-all duration-150 hover:-translate-y-0.5 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                              simSaved ? "ring-2 ring-emerald-500/85" : "ring-1 ring-border/75 hover:ring-ring/75"
+                            )}
+                          >
+                            {simThumb ? (
+                              <img
+                                src={simThumb}
+                                alt={simCard.name}
+                                loading="lazy"
+                                decoding="async"
+                                className="h-full w-full object-cover"
+                              />
+                            ) : (
+                              <span className="flex h-full w-full items-center justify-center p-2 text-center text-[11px] font-medium text-muted-foreground">
+                                {simCard.name}
+                              </span>
+                            )}
+                            {(simCard.sim != null || simInDeck) && (
+                              <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-wrap items-end gap-1 bg-gradient-to-t from-black/85 via-black/40 to-transparent px-1.5 pb-1 pt-4">
+                                {simCard.sim != null && (
+                                  <CardSignalBadge tone="sim" appearance="glass" className="px-1 py-0 text-[9px]">
+                                    {Math.round(simCard.sim * 100)}%
+                                  </CardSignalBadge>
+                                )}
+                                {simInDeck && (
+                                  <CardSignalBadge tone="inDeck" appearance="glass" className="px-1 py-0 text-[9px]">
+                                    In Deck
+                                  </CardSignalBadge>
+                                )}
+                              </div>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">No close matches found in your deck's colors.</p>
+                  )}
+                </div>
+              )}
+
               {/* Quick actions & external links */}
-              <div className="mt-auto space-y-2.5 pt-2">
-                <div className="flex flex-wrap gap-2">
+              <div className="mt-auto space-y-2 border-t border-border/60 pt-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] font-medium text-muted-foreground">Open card on</div>
                   <Button
                     type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => {
-                      onClose();
-                      onSimilar(card.name);
-                    }}
-                    className="gap-1.5"
-                  >
-                    <Sparkles className="size-3.5" />
-                    Find Similar
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
+                    variant="ghost"
+                    size="xs"
                     onClick={async () => {
                       if (await copyToClipboard(card.name)) toast.success(`Copied "${card.name}"`);
                     }}
-                    className="gap-1.5"
+                    className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
                   >
-                    <Copy className="size-3.5" />
+                    <Copy className="size-3" />
                     Copy Name
                   </Button>
                 </div>
-
-                <div className="space-y-1.5 border-t border-border/60 pt-2.5">
-                  <div className="text-[11px] font-medium text-muted-foreground">Open card on</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {externalLinks.map((link) => (
-                      <Button
-                        key={link.label}
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        asChild
-                        className="h-7 gap-1 px-2 text-xs"
-                      >
-                        <a href={link.href} target="_blank" rel="noopener noreferrer">
-                          {link.label}
-                          <ExternalLink className="size-3 text-muted-foreground" />
-                        </a>
-                      </Button>
-                    ))}
-                  </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {externalLinks.map((link) => (
+                    <Button
+                      key={link.label}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      asChild
+                      className="h-7 gap-1 px-2 text-xs"
+                    >
+                      <a href={link.href} target="_blank" rel="noopener noreferrer">
+                        {link.label}
+                        <ExternalLink className="size-3 text-muted-foreground" />
+                      </a>
+                    </Button>
+                  ))}
                 </div>
               </div>
             </div>

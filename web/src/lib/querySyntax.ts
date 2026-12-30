@@ -31,9 +31,11 @@ export const SORT_ALIASES: Record<string, string> = {
   new: "newest",
   newest: "newest",
   recent: "newest",
+  released: "newest",
   mv: "mv",
   cmc: "mv",
   mana: "mv",
+  edhrec: "rrf",
   agreement: "agreement",
   multi: "agreement",
 };
@@ -41,17 +43,19 @@ export const SORT_ALIASES: Record<string, string> = {
 export interface SyntaxExample {
   syntax: string;
   description: string;
+  group: "scryfall" | "scrylens";
 }
 
 export const QUERY_SYNTAX_EXAMPLES: SyntaxExample[] = [
-  { syntax: 'similar:"Rhystic Study"', description: "Cards mechanically similar to a card" },
-  { syntax: "t:creature mv<=3", description: "Filter by card type and max mana value" },
-  { syntax: "otag:draw-engine", description: "Require a Scryfall functional tag" },
-  { syntax: "-otag:tutor -t:artifact", description: "Exclude a tag or card type" },
-  { syntax: "o:/second card each turn/", description: "Match oracle text with regex" },
-  { syntax: "pow>=4 tou>=4", description: "Filter creature power or toughness" },
-  { syntax: "is:new -is:gc -is:combo", description: "New printings, no Game Changers, no 2-card combos" },
-  { syntax: "edhrec:commander", description: "Blend live EDHREC picks (or edhrec:tags/wheels)" },
+  { syntax: "t:creature mv<=3", description: "Card type & max mana value", group: "scryfall" },
+  { syntax: "otag:draw-engine", description: "Require a Scryfall functional tag", group: "scryfall" },
+  { syntax: "-otag:tutor -t:artifact", description: "Exclude a tag or card type", group: "scryfall" },
+  { syntax: 'o:"second card"', description: "Oracle text phrase (or o:/regex/)", group: "scryfall" },
+  { syntax: "pow>=4 tou>=4", description: "Minimum creature power or toughness", group: "scryfall" },
+  { syntax: "is:firstprint -is:gamechanger", description: "First printings only, no Game Changers", group: "scryfall" },
+  { syntax: 'similar:"Rhystic Study"', description: "Mechanically similar cards (AI)", group: "scrylens" },
+  { syntax: "edhrec:commander", description: "Blend live EDHREC picks (or edhrec:tags/wheels)", group: "scrylens" },
+  { syntax: "-is:combo trigger:opponent", description: "Hide 2-card combos / filter trigger subject", group: "scrylens" },
 ];
 
 function quoteIfNeeded(val: string, alwaysQuote = false): string {
@@ -130,10 +134,10 @@ export function formatUnifiedQuery(
     parts.push(`date>=${s.releasedAfter}`);
   }
   if (s.newOnly) {
-    parts.push("is:new");
+    parts.push("is:firstprint");
   }
   if (s.noGc) {
-    parts.push("-is:gc");
+    parts.push("-is:gamechanger");
   }
   if (s.no2c) {
     parts.push("-is:combo");
@@ -231,7 +235,7 @@ export function parseUnifiedQuery(
   // 4. Extract structured operator tokens (quoted or single-token values)
   // Matches: optional `-`, key, comparator (`<=`, `>=`, `<`, `>`, `=`, `:`), and quoted or non-space value
   const opRe =
-    /(?:^|\s)(-?)(t|type|otag|tag|oracletag|function|mv|cmc|pow|power|tou|toughness|name|n|is|trigger|trig|date|year|edhrec|sort|order|include)(<=|>=|<|>|=|:)(?:"([^"]+)"|'([^']+)'|([^\s]+))/gi;
+    /(?:^|\s)(-?)(t|type|otag|tag|oracletag|function|mv|cmc|pow|power|tou|toughness|name|n|o|oracle|is|trigger|trig|date|year|edhrec|sort|order|include)(<=|>=|<|>|=|:)(?:"([^"]+)"|'([^']+)'|([^\s]+))/gi;
 
   src = src.replace(
     opRe,
@@ -329,6 +333,15 @@ export function parseUnifiedQuery(
         case "n": {
           if (isNeg) return full;
           next.name = val;
+          return " ";
+        }
+
+        case "o":
+        case "oracle": {
+          if (isNeg) return full;
+          // Escape plain Scryfall oracle text literal (e.g. o:"draw a card" or o:flying) into regex
+          const escaped = val.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          next.rx = next.rx ? `${next.rx}.*${escaped}` : escaped;
           return " ";
         }
 

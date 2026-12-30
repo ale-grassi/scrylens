@@ -1112,12 +1112,12 @@ export function App() {
         const neg = ext.prefix.startsWith("-");
         const flags = neg
           ? [
-              { slug: "gc", meta: "Exclude Game Changers" },
-              { slug: "combo", meta: "Hide 2-card combos" },
+              { slug: "gamechanger", meta: "Exclude Game Changers (Scryfall)" },
+              { slug: "combo", meta: "Hide 2-card combos (ScryLens)" },
               { slug: "lands", meta: "Exclude lands" },
             ]
           : [
-              { slug: "new", meta: "First printings only" },
+              { slug: "firstprint", meta: "First printings only (Scryfall)" },
               { slug: "lands", meta: "Include lands" },
             ];
         return flags
@@ -1149,6 +1149,30 @@ export function App() {
       return [];
     },
     [searchCardNamesCombo, searchTagsCombo]
+  );
+
+  const similarCacheRef = useRef<Map<string, CardHit[]>>(new Map());
+
+  const fetchModalSimilarCards = useCallback(
+    async (cardName: string): Promise<CardHit[]> => {
+      if (!engine.isReady || !cardName.trim()) return [];
+      const ci = committedDeckRef.current?.report.color_identity || "";
+      const cacheKey = `${cardKey(cardName)}::${ci}`;
+      const cached = similarCacheRef.current.get(cacheKey);
+      if (cached) return cached;
+      const res = await engine.call<SearchResponse>("similar", {
+        like: [cardName],
+        ci: ci || null,
+        top: 8,
+      });
+      const hits = (res.top || []).filter((c) => cardKey(c.name) !== cardKey(cardName));
+      if (similarCacheRef.current.size > 80) {
+        similarCacheRef.current.clear();
+      }
+      similarCacheRef.current.set(cacheKey, hits);
+      return hits;
+    },
+    [engine]
   );
 
   const jumpToSimilar = useCallback(
@@ -1949,35 +1973,41 @@ export function App() {
                       </PopoverTrigger>
                       <PopoverContent align="end" className="w-80 space-y-2.5 p-3.5 text-xs sm:w-96">
                         <div className="space-y-0.5">
-                          <div className="font-semibold text-foreground">Search Syntax (Scryfall-style)</div>
+                          <div className="font-semibold text-foreground">Search Syntax</div>
                           <p className="text-[11px] text-muted-foreground">
-                            Every filter syncs directly with the search bar. Type <code className="font-mono text-foreground">similar:</code>,{" "}
+                            Standard Scryfall filters plus ScryLens AI operators. Type{" "}
+                            <code className="font-mono text-foreground">similar:</code>,{" "}
                             <code className="font-mono text-foreground">otag:</code>, or{" "}
                             <code className="font-mono text-foreground">t:</code> for live autocomplete — or click an example:
                           </p>
                         </div>
-                        <div className="space-y-1">
-                          {QUERY_SYNTAX_EXAMPLES.map((ex) => (
-                            <Button
-                              key={ex.syntax}
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => {
-                                const nextVal = draftQ.trim() ? `${draftQ.trim()} ${ex.syntax}` : ex.syntax;
-                                updateSearch({}, { push: true, rawQuery: nextVal });
-                              }}
-                              className="h-auto w-full justify-between gap-2 px-2 py-1.5 text-left font-normal"
-                            >
-                              <code className="shrink-0 font-mono text-[11px] font-medium text-primary">
-                                {ex.syntax}
-                              </code>
-                              <span className="truncate text-[11px] text-muted-foreground">
-                                {ex.description}
-                              </span>
-                            </Button>
-                          ))}
-                        </div>
+                        {(["scryfall", "scrylens"] as const).map((grp) => (
+                          <div key={grp} className="space-y-1">
+                            <div className="px-2 text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">
+                              {grp === "scryfall" ? "Standard Scryfall" : "ScryLens AI Extensions"}
+                            </div>
+                            {QUERY_SYNTAX_EXAMPLES.filter((e) => e.group === grp).map((ex) => (
+                              <Button
+                                key={ex.syntax}
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => {
+                                  const nextVal = draftQ.trim() ? `${draftQ.trim()} ${ex.syntax}` : ex.syntax;
+                                  updateSearch({}, { push: true, rawQuery: nextVal });
+                                }}
+                                className="h-auto w-full justify-between gap-2 px-2 py-1 text-left font-normal"
+                              >
+                                <code className="shrink-0 font-mono text-[11px] font-medium text-primary">
+                                  {ex.syntax}
+                                </code>
+                                <span className="truncate text-[11px] text-muted-foreground">
+                                  {ex.description}
+                                </span>
+                              </Button>
+                            ))}
+                          </div>
+                        ))}
                       </PopoverContent>
                     </Popover>
                     <Button type="submit" id="btn-discover" className="h-10 shrink-0 px-4 sm:px-5">
@@ -2745,6 +2775,7 @@ export function App() {
           onDecide={(card, dec, opts) => triage.setDecision(card, dec, opts)}
           onAddTag={addTagToSearch}
           onSimilar={jumpToSimilar}
+          fetchSimilarCards={fetchModalSimilarCards}
         />
 
         {/* Unified AI / MCP Connect Dialog (accessible from topbar AND My Deck!) */}
