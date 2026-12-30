@@ -3,8 +3,6 @@ import {
   AlertCircle,
   Bookmark,
   Bot,
-  ChevronDown,
-  ChevronUp,
   Compass,
   ExternalLink,
   Info,
@@ -272,7 +270,7 @@ function EdhrecControlGroup({
             </li>
             <li>
               <strong className="text-foreground">Zero wait on brand-new sets:</strong>{" "}
-              <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">New card (2026)</span>{" "}
+              <span className="font-mono text-[11px] text-fuchsia-600 dark:text-fuchsia-400">New card (2026)</span>{" "}
               releases match immediately from rules text without waiting months for EDHREC deck counts.
             </li>
           </ul>
@@ -1946,47 +1944,44 @@ export function App() {
 
                   <Separator className="opacity-60" />
 
-                  {/* Mobile compact bar: Filters toggle on left, unified Sort + EDHREC on right */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 sm:hidden">
+                  {/* Mobile compact bar: Filters + Sort + EDHREC cleanly on 1 row */}
+                  <div className="flex items-center gap-1.5 sm:hidden">
                     <Button
                       type="button"
                       variant={mobileQuickFiltersOpen || basicQuickFilterCount + advancedCount > 0 ? "secondary" : "outline"}
                       size="sm"
                       aria-expanded={mobileQuickFiltersOpen}
                       onClick={() => setMobileQuickFiltersOpen((o) => !o)}
-                      className="h-8 gap-1.5 text-xs"
+                      className="h-8 shrink-0 gap-1 px-2 text-xs"
                     >
                       <SlidersHorizontal className="size-3.5" />
-                      Filters
+                      <span>Filters</span>
                       {basicQuickFilterCount + advancedCount > 0 && (
-                        <Badge variant="default" className="h-4 px-1.5 text-[10px]">
+                        <Badge variant="default" className="h-4 px-1 text-[10px]">
                           {basicQuickFilterCount + advancedCount}
                         </Badge>
                       )}
-                      {mobileQuickFiltersOpen ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
                     </Button>
 
-                    <div className="flex items-center gap-1.5">
-                      <Select value={search.sort} onValueChange={(v) => updateSearch({ sort: v })}>
-                        <SelectTrigger className="h-8 w-[144px] text-xs" aria-label="Sort order mobile">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {SORT_OPTIONS.map((opt) => (
-                            <SelectItem key={opt.value} value={opt.value}>
-                              {opt.label}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
+                    <Select value={search.sort} onValueChange={(v) => updateSearch({ sort: v })}>
+                      <SelectTrigger className="h-8 min-w-0 flex-1 px-2 text-xs" aria-label="Sort order mobile">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {SORT_OPTIONS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
 
-                      <EdhrecControlGroup
-                        showToggle={Boolean(deckCommanderEdhSpec)}
-                        isActive={isDeckEdhrecActive}
-                        onToggle={handleToggleDeckBarEdhrec}
-                        compact
-                      />
-                    </div>
+                    <EdhrecControlGroup
+                      showToggle={Boolean(deckCommanderEdhSpec)}
+                      isActive={isDeckEdhrecActive}
+                      onToggle={handleToggleDeckBarEdhrec}
+                      compact
+                    />
                   </div>
 
                   {/* 3. Unified Controls Row: Filters (left) + Ranking & EDHREC (right) */}
