@@ -256,14 +256,16 @@ export function TokenCombobox({
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       {thumb && (
-                        <img
-                          src={thumb}
-                          alt=""
-                          aria-hidden="true"
-                          loading="lazy"
-                          decoding="async"
-                          className="h-8 w-6 shrink-0 rounded-[3px] bg-muted object-cover"
-                        />
+                        <span className="mtg-card-radius aspect-[488/680] h-8 shrink-0 overflow-hidden bg-muted">
+                          <img
+                            src={thumb}
+                            alt=""
+                            aria-hidden="true"
+                            loading="lazy"
+                            decoding="async"
+                            className="h-full w-full scale-[1.02] object-cover"
+                          />
+                        </span>
                       )}
                       <span className="truncate font-medium">{opt.label}</span>
                     </span>
@@ -287,13 +289,15 @@ export function TokenCombobox({
                 title={`Select ${activeOpt.label}`}
                 className="hidden w-[236px] shrink-0 cursor-pointer flex-col items-center justify-center border-l border-border/60 bg-muted/20 p-2.5 sm:flex lg:w-[272px]"
               >
-                <img
-                  key={activeOpt.imageUrl}
-                  src={activeOpt.imageUrl}
-                  alt={activeOpt.label}
-                  decoding="async"
-                  className="aspect-[488/680] w-full rounded-[11px] bg-muted object-cover shadow-md"
-                />
+                <div className="mtg-card-radius aspect-[488/680] w-full overflow-hidden bg-muted shadow-md">
+                  <img
+                    key={activeOpt.imageUrl}
+                    src={activeOpt.imageUrl}
+                    alt={activeOpt.label}
+                    decoding="async"
+                    className="h-full w-full scale-[1.008] object-cover"
+                  />
+                </div>
               </div>
             )}
           </div>

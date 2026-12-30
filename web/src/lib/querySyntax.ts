@@ -49,7 +49,7 @@ export interface SyntaxExample {
 export const QUERY_SYNTAX_EXAMPLES: SyntaxExample[] = [
   { syntax: "t:creature mv<=3", description: "Card type & max mana value", group: "scryfall" },
   { syntax: "otag:draw-engine", description: "Require a Scryfall functional tag", group: "scryfall" },
-  { syntax: "-otag:tutor -t:artifact", description: "Exclude a tag or card type", group: "scryfall" },
+  { syntax: "-t:land -otag:tutor", description: "Exclude lands, card types, or tags", group: "scryfall" },
   { syntax: 'o:"second card"', description: "Oracle text phrase (or o:/regex/)", group: "scryfall" },
   { syntax: "pow>=4 tou>=4", description: "Minimum creature power or toughness", group: "scryfall" },
   { syntax: "is:firstprint -is:gamechanger", description: "First printings only, no Game Changers", group: "scryfall" },
@@ -73,8 +73,8 @@ export function formatSimilarToken(cardName: string): string {
 }
 
 /**
- * Formats all active filter/search terms in a `SearchState` into a single Scryfall-style query string.
- * Note: default `noLands: true` is omitted to keep the initial search bar clean and show its placeholder.
+ * Formats all active filter/search terms in a `SearchState` into a single Scryfall-style query string,
+ * including `-t:land` whenever `noLands` is enabled so every filter is visible and editable 1-to-1.
  */
 export function formatUnifiedQuery(
   s: SearchState,
@@ -89,6 +89,9 @@ export function formatUnifiedQuery(
   }
   if (s.type) {
     parts.push(`t:${s.type}`);
+  }
+  if (s.noLands && s.type !== "land" && !s.notTypes.includes("land")) {
+    parts.push("-t:land");
   }
   for (const nt of s.notTypes) {
     parts.push(`-t:${nt}`);
@@ -178,7 +181,7 @@ const VALID_EXCLUDABLE_TYPES = new Set<string>(EXCLUDABLE_TYPES);
 
 /**
  * Parses a Scryfall-style unified search string into a `SearchState`.
- * Preserves non-text preferences (`sort`, `noLands`, `boost`, `noPop`, `useDeck`) from `base`
+ * Preserves non-text ranking preferences (`sort`, `boost`, `noPop`, `useDeck`) from `base`
  * unless explicitly overridden by operators in `raw`.
  */
 export function parseUnifiedQuery(
@@ -197,7 +200,7 @@ export function parseUnifiedQuery(
     notTypes: [],
     ci: base.ci,
     sort: base.sort,
-    noLands: base.noLands,
+    noLands: false,
     noPop: base.noPop,
     useDeck: base.useDeck,
     boost: base.boost,

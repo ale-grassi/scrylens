@@ -6,6 +6,9 @@ import { formatEdhrecBadge } from "@/lib/edhrec";
 import type { CardHit } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+/** Matches official physical MTG / Scryfall card corner geometry at every size (clips baked-in white JPEG corners). */
+export const MTG_CARD_RADIUS_CLS = "mtg-card-radius";
+
 /** Shared translucent frosted-glass styling layered onto shadcn `<Button>` over card artwork. */
 export const CARD_GLASS_BTN_CLS =
   "border border-white/20 bg-zinc-950/75 text-white shadow-sm backdrop-blur-md hover:border-white/35 hover:bg-white/20 hover:text-white dark:hover:bg-white/20 focus-visible:ring-white/75";
@@ -28,7 +31,7 @@ export const CARD_OVERLAY_BAR_BASE_CLS =
   "pointer-events-none absolute inset-x-0 bottom-0 z-20 flex translate-y-1 flex-col gap-1.5 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-2 pb-2 pt-10 opacity-0 transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-has-[:focus-visible]:translate-y-0 group-has-[:focus-visible]:opacity-100";
 
 export const CARD_RESTING_STRIP_CLS =
-  "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end gap-1 rounded-b-xl bg-gradient-to-t from-black/80 via-black/30 to-transparent px-1.5 pb-1.5 pt-5 transition-opacity duration-150 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0";
+  "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end gap-1 bg-gradient-to-t from-black/80 via-black/30 to-transparent px-1.5 pb-1.5 pt-5 transition-opacity duration-150 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0";
 
 export type CardSignalTone =
   | "saved"
@@ -502,7 +505,7 @@ export function FlipCardArt({
   backUrl,
   flipped,
   sizing = "aspect",
-  roundedClass = "rounded-xl",
+  roundedClass = MTG_CARD_RADIUS_CLS,
   ringClass = "ring-1 ring-border/75 shadow-sm group-hover:ring-ring/75 group-hover:shadow-xl",
   imgLoading = "lazy",
   sizerClassName = "max-h-full max-w-full",
@@ -577,7 +580,7 @@ export function FlipCardArt({
                   setFrontFailed(true);
                 }
               }}
-              className="h-full w-full object-cover"
+              className="h-full w-full scale-[1.008] object-cover"
             />
           ) : (
             <span className="flex h-full w-full items-center justify-center p-4 text-center text-sm font-semibold text-muted-foreground">
@@ -611,7 +614,7 @@ export function FlipCardArt({
                     setBackFailed(true);
                   }
                 }}
-                className="h-full w-full object-cover"
+                className="h-full w-full scale-[1.008] object-cover"
               />
             ) : (
               <span className="flex h-full w-full items-center justify-center p-4 text-center text-sm font-semibold text-muted-foreground">
@@ -639,7 +642,11 @@ export function FlipCardArt({
           />
         )}
         <div className="card-flip-scene absolute inset-0">{scene}</div>
-        {children}
+        {children && (
+          <div className={cn("pointer-events-none absolute inset-0 overflow-hidden", roundedClass)}>
+            {children}
+          </div>
+        )}
       </div>
     );
   }
@@ -653,7 +660,11 @@ export function FlipCardArt({
       )}
     >
       {scene}
-      {children}
+      {children && (
+        <div className={cn("pointer-events-none absolute inset-0 overflow-hidden", roundedClass)}>
+          {children}
+        </div>
+      )}
     </div>
   );
 }

@@ -104,7 +104,7 @@ export function GridCardTile({
       )}
 
       {/* Hover / focus-visible glass overlay (completely hidden at rest!) */}
-      <div className={cn(CARD_OVERLAY_BAR_BASE_CLS, "rounded-b-xl")}>
+      <div className={CARD_OVERLAY_BAR_BASE_CLS}>
         {hasSignalBadges && (
           <div className="pointer-events-auto flex flex-wrap gap-1">
             <CardSignalBadges
@@ -208,7 +208,7 @@ export function ListCardRow({
           }
         }}
         onPointerLeave={() => preview?.hidePreview()}
-        className="aspect-[488/680] w-14 overflow-hidden rounded bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="mtg-card-radius aspect-[488/680] w-14 overflow-hidden bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         {thumb && (
           <img
@@ -216,7 +216,7 @@ export function ListCardRow({
             alt={card.name}
             loading={index >= 12 ? "lazy" : "eager"}
             decoding="async"
-            className="h-full w-full object-cover"
+            className="h-full w-full scale-[1.015] object-cover"
           />
         )}
       </button>

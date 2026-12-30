@@ -122,6 +122,11 @@
 .mb-G { --b: #8fd19c; }
 .mb-C { --b: #c6ccd4; }
 
+/* Physical MTG / Scryfall card corner geometry — clips baked-in white JPEG corners cleanly at every size */
+.mtg-card-radius {
+  border-radius: 4.75% / 3.5%;
+}
+
 /* Smooth 3D physical card-flip animation for double-faced MTG cards */
 .card-flip-scene {
   perspective: 1200px;

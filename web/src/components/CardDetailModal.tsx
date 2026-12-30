@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ChevronLeft, ChevronRight, Copy, ExternalLink, Sparkles, X, ZoomIn } from "lucide-react";
+import { ArrowLeft, Check, ChevronLeft, ChevronRight, Copy, ExternalLink, Sparkles, X, ZoomIn } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,6 +20,7 @@ import {
   CardSignalBadge,
   DeckToggleButton,
   FlipCardArt,
+  MTG_CARD_RADIUS_CLS,
   SaveCardButton,
 } from "@/components/CardVisuals";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
@@ -70,6 +71,8 @@ export function CardDetailModal({
   const [zoomOpen, setZoomOpen] = useState(false);
   const [similarCards, setSimilarCards] = useState<CardHit[]>([]);
   const [similarLoading, setSimilarLoading] = useState(false);
+  const [nameCopied, setNameCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const detailsRef = useRef<HTMLDivElement | null>(null);
   const preview = useCardPreview();
 
@@ -82,13 +85,25 @@ export function CardDetailModal({
     setDrillStack([]);
   }, [open, index, baseCard?.name]);
 
-  // Reset face, large fallback, and details scroll position when displayed card changes
+  // Reset face, large fallback, copy badge, and details scroll position when displayed card changes
   useEffect(() => {
     setBackFace(false);
     setFrontLargeFailed(false);
     setBackLargeFailed(false);
+    setNameCopied(false);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     if (detailsRef.current) detailsRef.current.scrollTop = 0;
   }, [card?.name]);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    },
+    []
+  );
 
   // Fetch inline Similar Cards directly inside the card overview (debounced & race-safe)
   useEffect(() => {
@@ -255,10 +270,10 @@ export function CardDetailModal({
         >
           {/* Main two-column body (bounded height so short screens never clip Zoom/Flip buttons!) */}
           <div className="grid min-h-0 grid-cols-1 overflow-y-auto md:grid-cols-[minmax(300px,420px)_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:overflow-hidden">
-            {/* Left column: responsive crisp high-res card art with animated 3D flip + minimalist hover controls */}
-            <div className="flex min-h-0 flex-col items-center justify-center gap-2.5 border-b bg-muted/20 p-4 md:border-r md:border-b-0 md:p-5">
+            {/* Left column: responsive crisp high-res card art with animated 3D flip + external card links */}
+            <div className="flex min-h-0 flex-col items-center justify-center gap-3 border-b bg-muted/20 p-4 md:border-r md:border-b-0 md:p-5">
               {frontImgSrc && (
-                <div className="flex min-h-0 max-h-full w-full max-w-[340px] flex-1 items-center justify-center md:max-w-[385px]">
+                <div className="flex min-h-0 w-full max-w-[340px] flex-1 items-center justify-center md:max-w-[385px]">
                   <FlipCardArt
                     name={card.name}
                     frontUrl={frontImgSrc}
@@ -280,7 +295,7 @@ export function CardDetailModal({
                     <div
                       className={cn(
                         CARD_OVERLAY_BAR_BASE_CLS,
-                        "flex-row items-center justify-center rounded-b-xl px-3 [@media(pointer:coarse)]:translate-y-0 [@media(pointer:coarse)]:opacity-100"
+                        "flex-row items-center justify-center px-3 [@media(pointer:coarse)]:translate-y-0 [@media(pointer:coarse)]:opacity-100"
                       )}
                     >
                       <Button
@@ -310,6 +325,28 @@ export function CardDetailModal({
                   </FlipCardArt>
                 </div>
               )}
+
+              {/* External links docked cleanly beneath the card artwork */}
+              <div className="w-full max-w-[385px] shrink-0 space-y-1.5 pt-0.5 text-center">
+                <div className="text-[11px] font-medium text-muted-foreground">Open card on</div>
+                <div className="flex flex-wrap items-center justify-center gap-1.5">
+                  {externalLinks.map((link) => (
+                    <Button
+                      key={link.label}
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      asChild
+                      className="h-7 gap-1 px-2 text-[11px]"
+                    >
+                      <a href={link.href} target="_blank" rel="noopener noreferrer">
+                        {link.label}
+                        <ExternalLink className="size-2.5 text-muted-foreground" />
+                      </a>
+                    </Button>
+                  ))}
+                </div>
+              </div>
             </div>
 
             {/* Right column: independently scrollable details (resets scrollTop on card change) */}
@@ -330,7 +367,27 @@ export function CardDetailModal({
               )}
               <DialogHeader className="min-w-0 space-y-1 text-left">
                 <DialogTitle className="flex flex-wrap items-center gap-2 pr-8 text-xl leading-tight">
-                  <span>{card.name}</span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (await copyToClipboard(card.name)) {
+                        setNameCopied(true);
+                        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+                        copyTimerRef.current = setTimeout(() => setNameCopied(false), 1600);
+                        toast.success(`Copied "${card.name}"`);
+                      }
+                    }}
+                    title="Click to copy card name"
+                    aria-label={`Copy card name: ${card.name}`}
+                    className="group/copy inline-flex cursor-pointer items-center gap-1.5 rounded-md text-left transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <span>{card.name}</span>
+                    {nameCopied ? (
+                      <Check className="size-4 shrink-0 text-emerald-500" />
+                    ) : (
+                      <Copy className="size-3.5 shrink-0 text-muted-foreground/50 transition-colors group-hover/copy:text-primary" />
+                    )}
+                  </button>
                   <ManaSymbols text={card.mana_cost} className="text-base" />
                   {inActiveDeck && (
                     <Badge
@@ -452,7 +509,7 @@ export function CardDetailModal({
                   {similarLoading && similarCards.length === 0 ? (
                     <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
                       {Array.from({ length: 4 }).map((_, i) => (
-                        <Skeleton key={i} className="aspect-[488/680] w-full rounded-lg" />
+                        <Skeleton key={i} className={cn("aspect-[488/680] w-full", MTG_CARD_RADIUS_CLS)} />
                       ))}
                     </div>
                   ) : similarCards.length > 0 ? (
@@ -487,7 +544,8 @@ export function CardDetailModal({
                             onPointerLeave={() => preview?.hidePreview()}
                             aria-label={`Inspect similar card ${simCard.name}`}
                             className={cn(
-                              "group relative aspect-[488/680] w-full overflow-hidden rounded-lg bg-muted text-left transition-all duration-150 hover:-translate-y-0.5 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                              "group relative aspect-[488/680] w-full overflow-hidden bg-muted text-left transition-all duration-150 hover:-translate-y-0.5 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                              MTG_CARD_RADIUS_CLS,
                               simSaved ? "ring-2 ring-emerald-500/85" : "ring-1 ring-border/75 hover:ring-ring/75"
                             )}
                           >
@@ -497,7 +555,7 @@ export function CardDetailModal({
                                 alt={simCard.name}
                                 loading="lazy"
                                 decoding="async"
-                                className="h-full w-full object-cover"
+                                className="h-full w-full scale-[1.01] object-cover"
                               />
                             ) : (
                               <span className="flex h-full w-full items-center justify-center p-2 text-center text-[11px] font-medium text-muted-foreground">
@@ -527,42 +585,6 @@ export function CardDetailModal({
                   )}
                 </div>
               )}
-
-              {/* Quick actions & external links */}
-              <div className="mt-auto space-y-2 border-t border-border/60 pt-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-[11px] font-medium text-muted-foreground">Open card on</div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    onClick={async () => {
-                      if (await copyToClipboard(card.name)) toast.success(`Copied "${card.name}"`);
-                    }}
-                    className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-                  >
-                    <Copy className="size-3" />
-                    Copy Name
-                  </Button>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {externalLinks.map((link) => (
-                    <Button
-                      key={link.label}
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      asChild
-                      className="h-7 gap-1 px-2 text-xs"
-                    >
-                      <a href={link.href} target="_blank" rel="noopener noreferrer">
-                        {link.label}
-                        <ExternalLink className="size-3 text-muted-foreground" />
-                      </a>
-                    </Button>
-                  ))}
-                </div>
-              </div>
             </div>
           </div>
 
@@ -624,7 +646,6 @@ export function CardDetailModal({
               flipped={backFace}
               sizing="intrinsic"
               imgLoading="eager"
-              roundedClass="rounded-2xl"
               ringClass="border border-white/15 shadow-2xl"
               sizerClassName="max-h-[85dvh] w-auto max-w-[92vw]"
               buttonClassName="cursor-zoom-out"
@@ -640,7 +661,7 @@ export function CardDetailModal({
               <div
                 className={cn(
                   CARD_OVERLAY_BAR_BASE_CLS,
-                  "flex-row items-center justify-center gap-2 rounded-b-2xl px-4 pb-3 [@media(pointer:coarse)]:translate-y-0 [@media(pointer:coarse)]:opacity-100"
+                  "flex-row items-center justify-center gap-2 px-4 pb-3 [@media(pointer:coarse)]:translate-y-0 [@media(pointer:coarse)]:opacity-100"
                 )}
               >
                 {hasBackFace && (

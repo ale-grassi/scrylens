@@ -155,7 +155,7 @@ export function CardPreviewProvider({
       {hover && hover.imageUrl && (
         <div
           aria-hidden="true"
-          className="pointer-events-none fixed z-[70] hidden overflow-hidden rounded-xl border border-border/80 bg-popover shadow-2xl md:block"
+          className="mtg-card-radius pointer-events-none fixed z-[70] hidden overflow-hidden border border-border/80 bg-popover shadow-2xl md:block"
           style={{
             left: `${hover.x}px`,
             top: `${hover.y}px`,
@@ -166,7 +166,7 @@ export function CardPreviewProvider({
           <img
             src={hover.imageUrl}
             alt={hover.name}
-            className="h-full w-full object-cover"
+            className="h-full w-full scale-[1.008] object-cover"
           />
         </div>
       )}

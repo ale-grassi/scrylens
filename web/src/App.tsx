@@ -1601,16 +1601,13 @@ export function App() {
     }
   };
 
-  // Compact pills ONLY for non-text ranking preferences (all query filters live directly in the Scryfall search bar!)
+  // Compact pills ONLY for non-text ranking preferences (all query filters — including -t:land — live in the Scryfall search bar!)
   const activePills = useMemo(() => {
     const list: { key: string; label: string; clear: () => void }[] = [];
-    if (!search.noLands && search.type !== "land") {
-      list.push({ key: "inclands", label: "Including Lands", clear: () => updateSearch({ noLands: true }) });
-    }
     if (search.noPop) list.push({ key: "nopop", label: "Ignore popularity", clear: () => updateSearch({ noPop: false }) });
     if (search.boost) list.push({ key: "boost", label: "Soft tag ranking", clear: () => updateSearch({ boost: false }) });
     return list;
-  }, [search.noLands, search.type, search.noPop, search.boost, updateSearch]);
+  }, [search.noPop, search.boost, updateSearch]);
 
   const advancedCount =
     search.tags.length +
@@ -1678,7 +1675,7 @@ export function App() {
     (search.type ? 1 : 0) +
     (search.mv ? 1 : 0) +
     (search.noGc ? 1 : 0) +
-    (!search.noLands ? 1 : 0) +
+    (search.noLands ? 1 : 0) +
     (search.no2c ? 1 : 0);
 
   const hasActiveRankingChannel = Boolean(committedDeck);
@@ -2103,7 +2100,7 @@ export function App() {
                             variant="ghost"
                             size="icon-xs"
                             aria-label="Clear search query"
-                            onClick={() => updateSearch({}, { reset: true, push: true })}
+                            onClick={() => updateSearch({ noLands: false }, { reset: true, push: true })}
                             className="absolute right-2 top-1/2 z-10 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                           >
                             <X className="size-3.5" />
@@ -2330,7 +2327,13 @@ export function App() {
                         <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
                           <Checkbox
                             checked={search.noLands}
-                            onCheckedChange={(v) => updateSearch({ noLands: v === true })}
+                            onCheckedChange={(v) => {
+                              const nextNoLands = v === true;
+                              updateSearch({
+                                noLands: nextNoLands,
+                                ...(nextNoLands && search.type === "land" ? { type: "" } : {}),
+                              });
+                            }}
                           />
                           No Lands
                         </label>
@@ -2475,7 +2478,7 @@ export function App() {
                             <span className="block text-xs font-medium text-muted-foreground">Exclude card types</span>
                             <div className="flex flex-wrap gap-1" role="group" aria-label="Exclude card types">
                               {EXCLUDABLE_TYPES.map((t) => {
-                                const on = search.notTypes.includes(t);
+                                const on = t === "land" ? search.noLands : search.notTypes.includes(t);
                                 return (
                                   <Button
                                     key={t}
@@ -2484,6 +2487,14 @@ export function App() {
                                     size="xs"
                                     aria-pressed={on}
                                     onClick={() => {
+                                      if (t === "land") {
+                                        const nextNoLands = !search.noLands;
+                                        updateSearch({
+                                          noLands: nextNoLands,
+                                          ...(nextNoLands && search.type === "land" ? { type: "" } : {}),
+                                        });
+                                        return;
+                                      }
                                       const nextTypes = on
                                         ? search.notTypes.filter((x) => x !== t)
                                         : [...search.notTypes, t];
