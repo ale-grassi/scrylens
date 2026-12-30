@@ -1,5 +1,4 @@
 import { type ReactNode, type RefObject, useCallback, useEffect, useRef, useState } from "react";
-import { useCardPreview } from "@/components/CardHoverPreview";
 import { ManaSymbols } from "@/components/ManaText";
 import { Input } from "@/components/ui/input";
 import { smallImageUrl } from "@/lib/deckCodec";
@@ -69,8 +68,6 @@ export function TokenCombobox({
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const internalInputRef = useRef<HTMLInputElement | null>(null);
   const activeRangeRef = useRef<TokenRange | null>(null);
-  const listRef = useRef<HTMLUListElement | null>(null);
-  const preview = useCardPreview();
   const listId = `${id || "cb"}-listbox`;
 
   const setMergedRef = useCallback(
@@ -113,11 +110,10 @@ export function TokenCombobox({
     }
     seqRef.current += 1;
     activeRangeRef.current = null;
-    preview?.hidePreview();
     setOpen(false);
     setOptions([]);
     setActiveIdx(-1);
-  }, [preview]);
+  }, []);
 
   useEffect(() => {
     const form = internalInputRef.current?.form;
@@ -126,27 +122,16 @@ export function TokenCombobox({
     return () => form.removeEventListener("submit", close);
   }, [close]);
 
-  // Keep active keyboard-selected option scrolled into view & show live card art preview when available
+  // Keep active keyboard-selected option scrolled into view
   useEffect(() => {
-    if (!open || activeIdx < 0) {
-      preview?.hidePreview();
-      return;
-    }
+    if (!open || activeIdx < 0) return;
     const el = document.getElementById(`${listId}-opt-${activeIdx}`);
     el?.scrollIntoView({ block: "nearest" });
-    const opt = options[activeIdx];
-    if (opt?.imageUrl && (el || listRef.current)) {
-      const rect = (listRef.current || el)!.getBoundingClientRect();
-      preview?.showPreview(opt.label, rect, opt.imageUrl);
-    } else {
-      preview?.hidePreview();
-    }
-  }, [open, activeIdx, listId, options, preview]);
+  }, [open, activeIdx, listId]);
 
   useEffect(() => () => {
     if (timerRef.current) clearTimeout(timerRef.current);
-    preview?.hidePreview();
-  }, [preview]);
+  }, []);
 
   const triggerFetch = (rawVal: string) => {
     if (timerRef.current) clearTimeout(timerRef.current);
@@ -233,64 +218,87 @@ export function TokenCombobox({
       />
       {trailingAddon}
 
-      {open && options.length > 0 && (
-        <ul
-          ref={listRef}
-          id={listId}
-          role="listbox"
-          onPointerLeave={() => {
-            if (!open) preview?.hidePreview();
-          }}
-          className="absolute left-0 right-0 top-[calc(100%+4px)] z-50 max-h-64 overflow-y-auto rounded-md border bg-popover p-1 text-popover-foreground shadow-md"
-        >
-          {options.map((opt, idx) => {
-            const thumb = opt.imageUrl ? smallImageUrl(opt.imageUrl) || opt.imageUrl : "";
-            return (
-              <li
-                key={`${opt.value}-${idx}`}
-                id={`${listId}-opt-${idx}`}
-                role="option"
-                aria-selected={idx === activeIdx}
-                onPointerEnter={(e) => {
-                  setActiveIdx(idx);
-                  if (e.pointerType !== "touch" && opt.imageUrl) {
-                    const rect = (listRef.current || e.currentTarget).getBoundingClientRect();
-                    preview?.showPreview(opt.label, rect, opt.imageUrl);
-                  }
-                }}
+      {open && options.length > 0 && (() => {
+        const hasImages = options.some((o) => Boolean(o.imageUrl));
+        const activeOpt = activeIdx >= 0 ? options[activeIdx] : options[0];
+        return (
+          <div
+            className={cn(
+              "absolute left-0 right-0 top-[calc(100%+4px)] z-50 overflow-hidden rounded-md border bg-popover text-popover-foreground shadow-lg",
+              hasImages && "flex sm:min-w-[min(calc(100vw-2rem),34rem)]"
+            )}
+          >
+            <ul
+              id={listId}
+              role="listbox"
+              className={cn(
+                "min-w-0 flex-1 overflow-y-auto p-1",
+                hasImages ? "max-h-[376px]" : "max-h-64"
+              )}
+            >
+              {options.map((opt, idx) => {
+                const thumb = opt.imageUrl ? smallImageUrl(opt.imageUrl) || opt.imageUrl : "";
+                return (
+                  <li
+                    key={`${opt.value}-${idx}`}
+                    id={`${listId}-opt-${idx}`}
+                    role="option"
+                    aria-selected={idx === activeIdx}
+                    onPointerEnter={() => setActiveIdx(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      commit(opt);
+                    }}
+                    className={cn(
+                      "flex cursor-pointer items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-sm",
+                      idx === activeIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent/60"
+                    )}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      {thumb && (
+                        <img
+                          src={thumb}
+                          alt=""
+                          aria-hidden="true"
+                          loading="lazy"
+                          decoding="async"
+                          className="h-8 w-6 shrink-0 rounded-[3px] bg-muted object-cover"
+                        />
+                      )}
+                      <span className="truncate font-medium">{opt.label}</span>
+                    </span>
+                    {opt.meta &&
+                      (opt.meta.includes("{") ? (
+                        <ManaSymbols text={opt.meta} className="shrink-0 text-xs" />
+                      ) : (
+                        <span className="shrink-0 text-xs text-muted-foreground">{opt.meta}</span>
+                      ))}
+                  </li>
+                );
+              })}
+            </ul>
+            {hasImages && activeOpt?.imageUrl && (
+              <div
+                aria-hidden="true"
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  commit(opt);
+                  commit(activeOpt);
                 }}
-                className={cn(
-                  "flex cursor-pointer items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-sm",
-                  idx === activeIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent/60"
-                )}
+                title={`Select ${activeOpt.label}`}
+                className="hidden w-[236px] shrink-0 cursor-pointer flex-col items-center justify-center border-l border-border/60 bg-muted/20 p-2.5 sm:flex lg:w-[272px]"
               >
-                <span className="flex min-w-0 items-center gap-2">
-                  {thumb && (
-                    <img
-                      src={thumb}
-                      alt=""
-                      aria-hidden="true"
-                      loading="lazy"
-                      decoding="async"
-                      className="h-8 w-6 shrink-0 rounded-[3px] bg-muted object-cover"
-                    />
-                  )}
-                  <span className="truncate font-medium">{opt.label}</span>
-                </span>
-                {opt.meta &&
-                  (opt.meta.includes("{") ? (
-                    <ManaSymbols text={opt.meta} className="shrink-0 text-xs" />
-                  ) : (
-                    <span className="shrink-0 text-xs text-muted-foreground">{opt.meta}</span>
-                  ))}
-              </li>
-            );
-          })}
-        </ul>
-      )}
+                <img
+                  key={activeOpt.imageUrl}
+                  src={activeOpt.imageUrl}
+                  alt={activeOpt.label}
+                  decoding="async"
+                  className="aspect-[488/680] w-full rounded-[11px] bg-muted object-cover shadow-md"
+                />
+              </div>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }
