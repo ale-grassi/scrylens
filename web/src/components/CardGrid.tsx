@@ -178,7 +178,7 @@ function GridCardTile({
             {card.game_changer && (
               <Badge
                 variant="destructive"
-                title="Official Commander Game Changer (Bracket 3 allows up to 3)"
+                title="Official Commander Game Changer (Bracket 3 allows up to 3; Bracket 4 allows up to 6)"
                 className="px-1.5 py-0 text-[10px]"
               >
                 Game Changer
@@ -187,9 +187,10 @@ function GridCardTile({
             {card.is_new_release && (
               <Badge
                 variant="outline"
+                title={`First-ever Magic printing in ${card.released_at.slice(0, 4)} (recently released, not a reprint)`}
                 className="border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-400"
               >
-                New {card.released_at.slice(0, 4)}
+                New card ({card.released_at.slice(0, 4)})
               </Badge>
             )}
             {card.is_sleeper && (
@@ -197,12 +198,12 @@ function GridCardTile({
                 variant="outline"
                 title={
                   card.edhrec_rank
-                    ? `Underplayed in Commander (EDHREC rank #${card.edhrec_rank.toLocaleString()} — outside the top 3,500 staples)`
-                    : "Rarely played / unranked on EDHREC — outside the top 3,500 staples"
+                    ? `Rarely played in Commander — EDHREC popularity rank #${card.edhrec_rank.toLocaleString()} (outside top 3,500 staples)`
+                    : "Rarely played in Commander — unranked on EDHREC (outside top 3,500 staples)"
                 }
                 className="border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-400"
               >
-                {card.edhrec_rank ? `#${card.edhrec_rank.toLocaleString()}` : "Underplayed"}
+                Underplayed
               </Badge>
             )}
             {card.two_card_combo_with && card.two_card_combo_with.length > 0 && (
@@ -328,13 +329,21 @@ function ListCardRow({
             </Badge>
           )}
           {card.game_changer && (
-            <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
+            <Badge
+              variant="destructive"
+              title="Official Commander Game Changer (Bracket 3 allows up to 3; Bracket 4 allows up to 6)"
+              className="px-1.5 py-0 text-[10px]"
+            >
               Game Changer
             </Badge>
           )}
           {card.is_new_release && (
-            <Badge variant="outline" className="border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-400">
-              New {card.released_at.slice(0, 4)}
+            <Badge
+              variant="outline"
+              title={`First-ever Magic printing in ${card.released_at.slice(0, 4)} (recently released, not a reprint)`}
+              className="border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-400"
+            >
+              New card ({card.released_at.slice(0, 4)})
             </Badge>
           )}
           {card.is_sleeper && (
@@ -342,12 +351,12 @@ function ListCardRow({
               variant="outline"
               title={
                 card.edhrec_rank
-                  ? `Underplayed in Commander (EDHREC rank #${card.edhrec_rank.toLocaleString()} — outside the top 3,500 staples)`
-                  : "Rarely played / unranked on EDHREC — outside the top 3,500 staples"
+                  ? `Rarely played in Commander — EDHREC popularity rank #${card.edhrec_rank.toLocaleString()} (outside top 3,500 staples)`
+                  : "Rarely played in Commander — unranked on EDHREC (outside top 3,500 staples)"
               }
               className="border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-400"
             >
-              {card.edhrec_rank ? `Underplayed #${card.edhrec_rank.toLocaleString()}` : "Underplayed"}
+              Underplayed
             </Badge>
           )}
           {matchLabel && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">{matchLabel}</Badge>}

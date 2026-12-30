@@ -132,11 +132,11 @@ export function CardDetailModal({
   const metaBits = [
     card.type_line,
     card.stats,
-    card.edhrec_rank ? `EDHREC #${card.edhrec_rank.toLocaleString()}` : "",
+    card.edhrec_rank ? `EDHREC Popularity #${card.edhrec_rank.toLocaleString()}` : "",
     card.released_at
       ? card.is_new_release
-        ? `New in ${card.released_at.slice(0, 4)}`
-        : `Printed ${card.released_at.slice(0, 4)}`
+        ? `First printed ${card.released_at.slice(0, 4)}`
+        : `Latest print ${card.released_at.slice(0, 4)}`
       : "",
   ].filter(Boolean);
 
@@ -147,8 +147,8 @@ export function CardDetailModal({
   if (card.is_sleeper) {
     scoreBits.push(
       card.edhrec_rank
-        ? `Underplayed Gem: ranked #${card.edhrec_rank.toLocaleString()} on EDHREC (outside top 3,500 staples)`
-        : "Underplayed Gem: unranked on EDHREC (outside top 3,500 staples)"
+        ? `Underplayed: EDHREC popularity rank #${card.edhrec_rank.toLocaleString()} (outside top 3,500 staples)`
+        : "Underplayed: unranked on EDHREC (outside top 3,500 staples)"
     );
   }
   const edhMeta = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
