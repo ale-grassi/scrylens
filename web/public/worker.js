@@ -299,13 +299,17 @@ async function initEngine() {
     oracles = raw.split("\x1e");
   }
 
-  // Unlock interactive light-mode search immediately (~250ms), then build full TF-IDF/BM25 index
-  // quietly right after initial paint so users see real cards in <0.5s instead of waiting 3-4s.
+  // Unlock interactive light-mode immediately (~250ms). Defer full TF-IDF/BM25 build until
+  // after a deck is analyzed (`load_synergy`) so clicking Paste / Sample / Analyze is instant (<60ms)!
   self.postMessage({ type: "pack_ready", manifest, meta });
+}
+
+function scheduleFullIndexBuild(delayMs = 1500) {
+  if (!wasm || indexBuilt || indexTimer) return;
   indexTimer = setTimeout(() => {
     indexTimer = null;
     buildFullIndexBackground();
-  }, 450);
+  }, delayMs);
 }
 
 async function buildFullIndexBackground() {
@@ -350,7 +354,7 @@ self.onmessage = async (ev) => {
   }
 
   if (msg.type === "load_synergy") {
-    ensureSynergyLoaded();
+    ensureSynergyLoaded().finally(() => scheduleFullIndexBuild(1200));
     return;
   }
 
