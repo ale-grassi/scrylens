@@ -204,7 +204,7 @@ const DECK_UPGRADE_CHIPS: UpgradePreset[] = [
 ];
 
 const SORT_OPTIONS: { value: string; label: string }[] = [
-  { value: "rrf", label: "Best AI Synergy" },
+  { value: "rrf", label: "ScryLens AI" },
   { value: "sleeper", label: "Rare Gems (EDHREC #3,500+)" },
   { value: "newest", label: "Newest Releases" },
   { value: "mv", label: "Lowest Mana Cost" },
@@ -241,7 +241,7 @@ function loadSavedTheme(): "dark" | "light" {
 }
 
 function formatModelLabel(id: string): string {
-  if (id === "synergy") return "Synergy-192 AI";
+  if (id === "synergy") return "ScryLens AI";
   return id;
 }
 
@@ -292,17 +292,17 @@ function EdhrecControlGroup({
           </Button>
         </PopoverTrigger>
         <PopoverContent align="end" className="w-80 space-y-2.5 p-3.5 text-xs">
-          <div className="font-semibold text-foreground">Synergy-192 AI vs. EDHREC</div>
+          <div className="font-semibold text-foreground">ScryLens AI vs. EDHREC</div>
           <ul className="space-y-2 text-muted-foreground">
             <li>
               <strong className="text-foreground">Reads all 100 cards, not just your commander:</strong>{" "}
-              EDHREC averages generic decks for one commander. Synergy-192 scores all 32,654 legal cards against your entire 99 to match your exact sub-themes.
+              EDHREC averages generic decks for one commander. ScryLens AI scores all 32,654 legal cards against your entire 99 to match your exact sub-themes.
             </li>
             <li>
               <strong className="text-foreground">Surfaces Rare · EDHREC #3,500+ gems:</strong>{" "}
               Popularity pages bury deep cuts below staples. Badges like{" "}
               <span className="font-mono text-[11px] text-sky-600 dark:text-sky-400">Rare · EDHREC #14,332</span>{" "}
-              show the exact EDHREC rank of overlooked fits our AI pulled up.
+              show the exact EDHREC rank of overlooked fits ScryLens AI pulled up.
             </li>
             <li>
               <strong className="text-foreground">Zero wait on brand-new sets:</strong>{" "}
@@ -311,7 +311,7 @@ function EdhrecControlGroup({
             </li>
           </ul>
           <p className="border-t pt-2 text-[11px] text-muted-foreground">
-            Toggle <strong>Include EDHREC</strong> beside this button to blend live community staples alongside Synergy-192 AI (or add custom EDHREC themes under <strong>More Filters</strong>).
+            Toggle <strong>Include EDHREC</strong> beside this button to blend live community staples alongside ScryLens AI (or add custom EDHREC themes under <strong>More Filters</strong>).
           </p>
         </PopoverContent>
       </Popover>
@@ -1188,7 +1188,7 @@ export function App() {
 
       if (ext.kind === "sort") {
         const sorts = [
-          { slug: "synergy", meta: "Best AI Synergy" },
+          { slug: "ai", meta: "ScryLens AI" },
           { slug: "rare", meta: "Rare Gems (EDHREC #3,500+)" },
           { slug: "newest", meta: "Newest Releases" },
           { slug: "mv", meta: "Lowest Mana Cost" },
@@ -2874,7 +2874,7 @@ export function App() {
                       {discoverMeta.activeModels.length > 0 && (
                         <span
                           id="discover-active-models"
-                          title="Synergy-192 reads all 100 cards in your deck and scores all 32,654 Commander-legal cards — not just generic commander staples."
+                          title="ScryLens AI reads all 100 cards in your deck and scores all 32,654 Commander-legal cards — not just generic commander staples."
                           className="font-medium text-emerald-700 dark:text-emerald-400"
                         >
                           · {discoverMeta.activeModels.map(formatModelLabel).join(" + ")} (your 99)
@@ -2886,7 +2886,7 @@ export function App() {
                         </span>
                       ) : sleeperResultCount > 0 ? (
                         <span
-                          title="Cards in these results ranked #3,500+ or unranked on EDHREC, surfaced by Synergy-192 from your full 99."
+                          title="Cards in these results ranked #3,500+ or unranked on EDHREC, surfaced by ScryLens AI from your full 99."
                           className="font-medium text-sky-700 dark:text-sky-400"
                         >
                           · {sleeperResultCount} rare {sleeperResultCount === 1 ? "gem" : "gems"} (EDHREC #3,500+)

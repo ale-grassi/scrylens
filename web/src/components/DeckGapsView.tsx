@@ -1035,12 +1035,12 @@ export function DeckGapsView({
             Upgrade Your Commander Deck
           </h1>
           <p className="mx-auto max-w-2xl text-sm text-muted-foreground">
-            Load your 100-card list to audit your Commander Bracket, uncover every combo, and find deck-specific upgrades powered by Synergy-192 AI.
+            Load your 100-card list to audit your Commander Bracket, uncover every combo, and find deck-specific upgrades powered by ScryLens AI.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1 text-[11px] text-muted-foreground">
             <Badge variant="secondary" className="gap-1 font-normal">
               <Sparkles className="size-3 text-primary" />
-              Synergy-192 v3 AI
+              ScryLens AI
             </Badge>
             <Badge variant="secondary" className="gap-1 font-normal">
               <Zap className="size-3 text-amber-500" />
@@ -1786,10 +1786,10 @@ export function DeckGapsView({
                 >
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
                     <Sparkles className="size-3.5 text-primary" />
-                    Top Deck Synergy
+                    Top ScryLens AI Picks
                   </span>
                   <span className="text-[11px] leading-snug text-muted-foreground">
-                    Best overall upgrades ranked by Deck Synergy AI.
+                    Best overall upgrades ranked by ScryLens AI.
                   </span>
                 </button>
                 {rep.commanders.length > 0 && (

@@ -172,7 +172,7 @@ export function formatChannelSummary(groups: string[] | null | undefined): strin
     structured: "Tag Match",
     concept: "Effect Match",
     like: "Similar",
-    for_deck: "Deck Synergy",
+    for_deck: "ScryLens AI",
     edhrec: "EDHREC",
   };
   return groups.map((g) => map[g] || g).join(" + ");

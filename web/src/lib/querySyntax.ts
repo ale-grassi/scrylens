@@ -20,6 +20,7 @@ export const CARD_TYPE_SLUGS = [
 ] as const;
 
 export const SORT_ALIASES: Record<string, string> = {
+  scrylens: "rrf",
   synergy: "rrf",
   ai: "rrf",
   rrf: "rrf",

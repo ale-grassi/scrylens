@@ -112,13 +112,13 @@ export function formatSleeperBadge(card: CardHit): string {
 
 export function sleeperTooltip(card: CardHit): string {
   return card.edhrec_rank
-    ? `AI sleeper find — EDHREC popularity rank #${card.edhrec_rank.toLocaleString()} (outside top 3,500 staples). Synergy-192 matched this card to your whole 99 even though EDHREC staple lists bury it.`
-    : "AI sleeper find — unranked on EDHREC (outside top 3,500 staples). Synergy-192 matched this card to your whole 99 even though EDHREC rarely shows it.";
+    ? `AI sleeper find — EDHREC popularity rank #${card.edhrec_rank.toLocaleString()} (outside top 3,500 staples). ScryLens AI matched this card to your whole 99 even though EDHREC staple lists bury it.`
+    : "AI sleeper find — unranked on EDHREC (outside top 3,500 staples). ScryLens AI matched this card to your whole 99 even though EDHREC rarely shows it.";
 }
 
 export function newReleaseTooltip(card: CardHit): string {
   const year = card.released_at.slice(0, 4);
-  return `First-ever Magic printing in ${year} — matched by Synergy-192 from its rules text before EDHREC decklists catch up.`;
+  return `First-ever Magic printing in ${year} — matched by ScryLens AI from its rules text before EDHREC decklists catch up.`;
 }
 
 export function hasCardSignalBadges(

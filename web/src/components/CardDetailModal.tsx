@@ -237,13 +237,13 @@ export function CardDetailModal({
   if (card.is_sleeper) {
     scoreBits.push(
       card.edhrec_rank
-        ? `AI sleeper pick: EDHREC #${card.edhrec_rank.toLocaleString()} (outside top 3,500 staples) — matched by Synergy-192 to your full 99 instead of EDHREC popularity`
-        : "AI sleeper pick: unranked on EDHREC (outside top 3,500 staples) — matched by Synergy-192 to your full 99 instead of EDHREC popularity"
+        ? `AI sleeper pick: EDHREC #${card.edhrec_rank.toLocaleString()} (outside top 3,500 staples) — matched by ScryLens AI to your full 99 instead of EDHREC popularity`
+        : "AI sleeper pick: unranked on EDHREC (outside top 3,500 staples) — matched by ScryLens AI to your full 99 instead of EDHREC popularity"
     );
   }
   if (card.is_new_release && card.released_at) {
     scoreBits.push(
-      `New in ${card.released_at.slice(0, 4)}: matched by Synergy-192 from rules text before EDHREC decklists catch up`
+      `New in ${card.released_at.slice(0, 4)}: matched by ScryLens AI from rules text before EDHREC decklists catch up`
     );
   }
   const edhMeta = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
