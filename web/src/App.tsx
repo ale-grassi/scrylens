@@ -1539,7 +1539,8 @@ export function App() {
           const summary = parseLegalitySummary(
             probe.legality_issues,
             probe.missing_from_oracle,
-            probe.color_identity
+            probe.color_identity,
+            probe.commanders
           );
           if (summary.offColorCards.length > 0) {
             const cutRes = removeCardsFromDeckText(nextText, summary.offColorCards, nextCommanders);
@@ -1563,7 +1564,8 @@ export function App() {
       const summary = parseLegalitySummary(
         res.deck.report.legality_issues,
         res.deck.report.missing_from_oracle,
-        res.deck.report.color_identity
+        res.deck.report.color_identity,
+        res.deck.report.commanders
       );
 
       if (summary.offColorCards.length > 0) {

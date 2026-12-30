@@ -688,6 +688,7 @@ function CommanderPickerPopover({
           value={query}
           onChange={setQuery}
           onCommit={pickCommander}
+          separator=""
           minChars={2}
           debounceMs={70}
           fetchOptions={searchCommanders}
@@ -1439,7 +1440,7 @@ export function DeckGapsView({
   const legalitySummary = useMemo(
     () =>
       rep
-        ? parseLegalitySummary(rep.legality_issues, rep.missing_from_oracle, rep.color_identity)
+        ? parseLegalitySummary(rep.legality_issues, rep.missing_from_oracle, rep.color_identity, rep.commanders)
         : parseLegalitySummary([], [], ""),
     [rep]
   );
@@ -2713,6 +2714,7 @@ export function DeckGapsView({
                       onAddCardToDeck(clean, 1);
                       setQuickAddCard("");
                     }}
+                    separator=""
                     minChars={2}
                     debounceMs={70}
                     fetchOptions={(tok) => searchCardNames(tok)}

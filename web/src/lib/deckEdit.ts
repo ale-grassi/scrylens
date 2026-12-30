@@ -446,8 +446,10 @@ export interface LegalitySummary {
 export function parseLegalitySummary(
   legalityIssues: string[],
   missingFromOracle: string[],
-  colorIdentity: string
+  colorIdentity: string,
+  commanderNames: string[] = []
 ): LegalitySummary {
+  const cmdrKeys = new Set(commanderNames.map((c) => cardKey(c)));
   const offColorCards: string[] = [];
   const nonLegalCards: string[] = [];
   const duplicates: Array<{ name: string; qty: number }> = [];
@@ -466,7 +468,12 @@ export function parseLegalitySummary(
     }
     const nlM = s.match(/^not Commander-legal:\s*(.+)$/i);
     if (nlM) {
-      nonLegalCards.push(nlM[1].trim());
+      const nm = nlM[1].trim();
+      if (cmdrKeys.has(cardKey(nm))) {
+        commanderIssues.push(s);
+      } else {
+        nonLegalCards.push(nm);
+      }
       continue;
     }
     const dupM = s.match(/^duplicate non-basic card \((\d+)x\):\s*(.+)$/i);
@@ -487,12 +494,21 @@ export function parseLegalitySummary(
     otherIssues.push(s);
   }
 
-  const missingCards = missingFromOracle.map((m) => m.trim()).filter(Boolean);
+  const missingCards: string[] = [];
+  for (const rawM of missingFromOracle) {
+    const m = rawM.trim();
+    if (!m) continue;
+    if (cmdrKeys.has(cardKey(m))) {
+      commanderIssues.push(`unrecognized commander: ${m}`);
+    } else {
+      missingCards.push(m);
+    }
+  }
   const fixableCount =
     offColorCards.length + nonLegalCards.length + duplicates.length + missingCards.length;
 
   return {
-    totalIssues: legalityIssues.length + missingCards.length,
+    totalIssues: legalityIssues.length + missingFromOracle.filter((m) => m.trim()).length,
     colorIdentity,
     offColorCards,
     nonLegalCards,

@@ -91,7 +91,7 @@ export function TokenCombobox({
       }
       return last;
     }
-    return v.lastIndexOf(separator);
+    return separator ? v.lastIndexOf(separator) : -1;
   };
 
   const resolveTokenRange = (rawVal: string): TokenRange | null => {
