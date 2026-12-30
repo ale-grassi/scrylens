@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Compass,
   ExternalLink,
+  Info,
   LayoutGrid,
   List,
   Loader2,
@@ -34,6 +35,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Select,
   SelectContent,
@@ -128,7 +130,7 @@ function loadSavedTheme(): "dark" | "light" {
 }
 
 function formatModelLabel(id: string): string {
-  if (id === "synergy") return "Deck Synergy AI";
+  if (id === "synergy") return "Synergy-192 AI";
   return id;
 }
 
@@ -174,6 +176,10 @@ export function App() {
 
   // Discover results
   const [discoverItems, setDiscoverItems] = useState<CardHit[]>([]);
+  const sleeperResultCount = useMemo(
+    () => discoverItems.reduce((acc, card) => acc + (card.is_sleeper ? 1 : 0), 0),
+    [discoverItems]
+  );
   const [discoverMeta, setDiscoverMeta] = useState<{
     total: number;
     shown: number;
@@ -1796,7 +1802,7 @@ export function App() {
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value="rrf">Best Synergy</SelectItem>
-                          <SelectItem value="sleeper">Underplayed Gems (#3,500+)</SelectItem>
+                          <SelectItem value="sleeper">Underplayed Gems (EDHREC #3,500+)</SelectItem>
                           <SelectItem value="newest">Newest Releases</SelectItem>
                           <SelectItem value="mv">Lowest Mana Cost</SelectItem>
                           <SelectItem value="agreement">Multi-Signal Match</SelectItem>
@@ -1866,7 +1872,7 @@ export function App() {
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value="rrf">Best Synergy</SelectItem>
-                          <SelectItem value="sleeper">Underplayed Gems (#3,500+)</SelectItem>
+                          <SelectItem value="sleeper">Underplayed Gems (EDHREC #3,500+)</SelectItem>
                           <SelectItem value="newest">Newest Releases</SelectItem>
                           <SelectItem value="mv">Lowest Mana Cost</SelectItem>
                           <SelectItem value="agreement">Multi-Signal Match</SelectItem>
@@ -2311,7 +2317,7 @@ export function App() {
 
               {/* Results toolbar */}
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div id="discover-meta" aria-live="polite" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <div id="discover-meta" aria-live="polite" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
                   {discoverLoading && (
                     <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
                       <Loader2 className="size-3.5 animate-spin" />
@@ -2329,14 +2335,69 @@ export function App() {
                         <span>· Blended with EDHREC</span>
                       )}
                       {discoverMeta.activeModels.length > 0 && (
-                        <span id="discover-active-models" className="font-medium text-emerald-700 dark:text-emerald-400">
-                          · {discoverMeta.activeModels.map(formatModelLabel).join(" + ")} active
+                        <span
+                          id="discover-active-models"
+                          title="Synergy-192 reads all 100 cards in your deck and scores all 32,654 Commander-legal cards — not just generic commander staples."
+                          className="font-medium text-emerald-700 dark:text-emerald-400"
+                        >
+                          · {discoverMeta.activeModels.map(formatModelLabel).join(" + ")} · matched to your 99
                         </span>
                       )}
-                      {search.sort === "sleeper" && (
+                      {search.sort === "sleeper" ? (
                         <span className="text-sky-700 dark:text-sky-400">
-                          · Prioritizing rarely played cards (EDHREC #3,500+ or unranked)
+                          · Prioritizing rare picks (EDHREC #3,500+ or unranked)
                         </span>
+                      ) : sleeperResultCount > 0 ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => updateSearch({ sort: "sleeper" })}
+                          title="Synergy-192 surfaced these cards outside EDHREC's top 3,500 staples. Click to prioritize underplayed gems."
+                          className="h-5 rounded-full border-sky-500/35 bg-sky-500/10 px-2 text-[11px] font-medium text-sky-700 hover:bg-sky-500/20 hover:text-sky-800 dark:text-sky-300 dark:hover:text-sky-200"
+                        >
+                          {sleeperResultCount} rare {sleeperResultCount === 1 ? "gem" : "gems"} (EDHREC #3,500+)
+                        </Button>
+                      ) : null}
+                      {discoverMeta.activeModels.length > 0 && (
+                        <Popover>
+                          <PopoverTrigger asChild>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              className="h-5 gap-1 rounded-full bg-muted/40 px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                            >
+                              <Info className="size-3" />
+                              vs EDHREC
+                            </Button>
+                          </PopoverTrigger>
+                          <PopoverContent align="start" className="w-80 space-y-2.5 p-3.5 text-xs">
+                            <div className="font-semibold text-foreground">
+                              Why ScryLens AI finds cards EDHREC misses
+                            </div>
+                            <ul className="space-y-2 text-muted-foreground">
+                              <li>
+                                <strong className="text-foreground">Reads your full 99, not just your commander:</strong>{" "}
+                                EDHREC averages generic decks for one commander. Synergy-192 scores all 32,654 legal cards against your entire list to match your exact sub-themes.
+                              </li>
+                              <li>
+                                <strong className="text-foreground">Surfaces Rare · EDHREC #3,500+ gems:</strong>{" "}
+                                Popularity pages bury deep cuts below the same staples. Badges like{" "}
+                                <span className="font-mono text-[11px] text-sky-600 dark:text-sky-400">Rare · EDHREC #14,332</span>{" "}
+                                show the exact EDHREC rank of overlooked fits our AI pulled up.
+                              </li>
+                              <li>
+                                <strong className="text-foreground">Zero wait on brand-new sets:</strong>{" "}
+                                <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">New card (2026)</span>{" "}
+                                releases match immediately from their rules text without waiting months for EDHREC deck counts.
+                              </li>
+                            </ul>
+                            <p className="border-t pt-2 text-[11px] text-muted-foreground">
+                              Want community consensus too? Blend live EDHREC pages anytime under <strong>More Filters</strong>.
+                            </p>
+                          </PopoverContent>
+                        </Popover>
                       )}
                     </>
                   )}

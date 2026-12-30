@@ -1,70 +1,30 @@
 import { memo, useState } from "react";
-import { Bookmark, BookmarkCheck, RotateCw, Sparkles } from "lucide-react";
+import { Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useCardPreview } from "@/components/CardHoverPreview";
+import {
+  CARD_GLASS_BTN_CLS,
+  CARD_OVERLAY_BAR_BASE_CLS,
+  CARD_RESTING_STRIP_CLS,
+  CardFlipButton,
+  CardSignalBadges,
+  FlipCardArt,
+  hasCardSignalBadges,
+  SaveCardButton,
+} from "@/components/CardVisuals";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
 import { cardKey, formatChannelSummary, smallImageUrl } from "@/lib/deckCodec";
-import { formatEdhrecBadge } from "@/lib/edhrec";
 import type { CardHit, TriageDecision, TriageRecord, ViewMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+export { SaveCardButton };
 
 /** Unified responsive full-width grid for readable card images across Discover and My Deck Visual view. */
 export const UNIFIED_CARD_GRID_CLS =
   "grid grid-cols-2 gap-3.5 sm:grid-cols-[repeat(auto-fill,minmax(240px,1fr))]";
-
-interface SaveButtonProps {
-  card: CardHit;
-  isSaved: boolean;
-  onToggleSave: (card: CardHit) => void;
-  className?: string;
-}
-
-export function SaveCardButton({ card, isSaved, onToggleSave, className }: SaveButtonProps) {
-  return (
-    <Button
-      type="button"
-      variant="outline"
-      size="sm"
-      title={isSaved ? `Remove ${card.name} from Saved` : `Save ${card.name} to your Saved list`}
-      aria-label={isSaved ? `Remove ${card.name} from Saved` : `Save ${card.name}`}
-      aria-pressed={isSaved}
-      data-dec="keep"
-      onClick={(e) => {
-        e.stopPropagation();
-        onToggleSave(card);
-      }}
-      className={cn(
-        "h-7 gap-1 px-2 text-xs font-medium",
-        isSaved
-          ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 hover:text-emerald-800 dark:text-emerald-400 dark:hover:text-emerald-300"
-          : "text-muted-foreground hover:text-foreground",
-        className
-      )}
-    >
-      {isSaved ? <BookmarkCheck className="size-3.5 shrink-0" /> : <Bookmark className="size-3.5 shrink-0" />}
-      <span>{isSaved ? "Saved" : "Save"}</span>
-    </Button>
-  );
-}
-
-function edhrecTooltip(card: CardHit): string {
-  const parts: string[] = [];
-  if (card.edhrec_synergy != null && Number.isFinite(card.edhrec_synergy) && Math.round(card.edhrec_synergy) !== 0) {
-    const r = Math.round(card.edhrec_synergy);
-    parts.push(
-      r > 0
-        ? `Played ${r}% more often on this EDHREC page than in average decks of the same colors`
-        : `Played ${Math.abs(r)}% less often on this EDHREC page than average`
-    );
-  }
-  if (card.edhrec_num_decks && card.edhrec_num_decks > 0) {
-    parts.push(`Seen in ${card.edhrec_num_decks.toLocaleString()} EDHREC decks`);
-  }
-  return parts.join(" · ") || "Live EDHREC.com community synergy";
-}
 
 function GridCardTile({
   card,
@@ -84,160 +44,83 @@ function GridCardTile({
   onToggleSave: (card: CardHit) => void;
 }) {
   const [back, setBack] = useState(false);
-  const [imgFailed, setImgFailed] = useState(false);
 
-  const imgSrc = back && card.back_image_url ? card.back_image_url : card.image_url || "";
-  const edhBadge = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
-
-  // Only render metadata that is NOT already printed on the card image itself
-  const hasOverlayBadges = Boolean(
-    inDeck ||
-      card.sim != null ||
-      edhBadge ||
-      card.game_changer ||
-      card.is_new_release ||
-      card.is_sleeper ||
-      (card.two_card_combo_with && card.two_card_combo_with.length > 0)
-  );
+  const hasBackFace = Boolean(card.back_image_url);
+  const hasSignalBadges = hasCardSignalBadges(card, inDeck);
+  const hasRestingSignals = hasSignalBadges || isSaved;
 
   return (
-    <Card
-      data-card-key={cardKey(card.name)}
-      className="group flex flex-col gap-0 overflow-hidden border-border/75 bg-card p-0 transition-all duration-150 hover:-translate-y-0.5 hover:border-ring/70 hover:shadow-lg motion-reduce:hover:translate-y-0"
+    <FlipCardArt
+      name={card.name}
+      frontUrl={card.image_url}
+      backUrl={card.back_image_url}
+      flipped={back}
+      sizing="aspect"
+      imgLoading={index >= 12 ? "lazy" : "eager"}
+      dataCardKey={cardKey(card.name)}
+      buttonClassName="card-name-btn"
+      ringClass={
+        isSaved
+          ? "ring-2 ring-emerald-500/90 shadow-md group-hover:shadow-xl"
+          : "ring-1 ring-border/75 shadow-sm group-hover:ring-ring/75 group-hover:shadow-xl"
+      }
+      onClick={(e) => onOpen(index, e.currentTarget)}
     >
-      {/* Full-bleed readable card image (no redundant card name / cost / P&T repeated underneath) */}
-      <div className="relative aspect-[488/680] w-full overflow-hidden bg-muted">
-        <button
-          type="button"
-          aria-label={`Inspect ${card.name}`}
-          onClick={(e) => onOpen(index, e.currentTarget)}
-          className="card-name-btn block h-full w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          {imgSrc && !imgFailed ? (
-            <img
-              src={imgSrc}
-              alt={card.name}
-              loading={index >= 12 ? "lazy" : "eager"}
-              decoding="async"
-              onError={() => setImgFailed(true)}
-              className="h-full w-full object-cover"
-            />
-          ) : (
-            <span className="flex h-full w-full items-center justify-center p-4 text-center text-sm font-semibold text-muted-foreground">
-              {card.name}
-            </span>
+      {/* Resting bottom-edge signals ONLY when high-signal metadata or Saved state exists */}
+      {hasRestingSignals && (
+        <div
+          className={cn(
+            CARD_RESTING_STRIP_CLS,
+            hasBackFace ? "[@media(hover:none)]:pr-16" : "[@media(hover:none)]:pr-10"
           )}
-        </button>
+        >
+          <CardSignalBadges card={card} inDeck={inDeck} isSaved={isSaved} includeSaved appearance="glass" />
+        </div>
+      )}
 
-        {card.back_image_url && (
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            title="Flip double-faced card"
-            onClick={(e) => {
-              e.stopPropagation();
-              setImgFailed(false);
-              setBack((b) => !b);
-            }}
-            className="absolute right-2 top-2 h-7 gap-1 bg-background/90 px-2 text-[11px] shadow-md backdrop-blur-xs hover:bg-background"
-          >
-            <RotateCw className="size-3" />
-            Flip
-          </Button>
-        )}
-      </div>
-
-      {/* Compact non-redundant signal strip + 1-row action buttons */}
-      <div className="flex flex-col gap-1.5 p-2">
-        {hasOverlayBadges && (
-          <div className="flex flex-wrap gap-1">
-            {inDeck && (
-              <Badge
-                variant="outline"
-                title="Already in your loaded Commander deck"
-                className="border-emerald-500/50 bg-emerald-500/15 px-1.5 py-0 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
-              >
-                In Deck
-              </Badge>
-            )}
-            {card.sim != null && (
-              <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
-                {Math.round(card.sim * 100)}% similar
-              </Badge>
-            )}
-            {edhBadge && (
-              <Badge
-                variant="outline"
-                title={edhrecTooltip(card)}
-                className="border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
-              >
-                {edhBadge}
-              </Badge>
-            )}
-            {card.game_changer && (
-              <Badge
-                variant="destructive"
-                title="Official Commander Game Changer (Bracket 3 allows up to 3; Bracket 4 allows up to 6)"
-                className="px-1.5 py-0 text-[10px]"
-              >
-                Game Changer
-              </Badge>
-            )}
-            {card.is_new_release && (
-              <Badge
-                variant="outline"
-                title={`First-ever Magic printing in ${card.released_at.slice(0, 4)} (recently released, not a reprint)`}
-                className="border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-400"
-              >
-                New card ({card.released_at.slice(0, 4)})
-              </Badge>
-            )}
-            {card.is_sleeper && (
-              <Badge
-                variant="outline"
-                title={
-                  card.edhrec_rank
-                    ? `Rarely played in Commander — EDHREC popularity rank #${card.edhrec_rank.toLocaleString()} (outside top 3,500 staples)`
-                    : "Rarely played in Commander — unranked on EDHREC (outside top 3,500 staples)"
-                }
-                className="border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-400"
-              >
-                Underplayed
-              </Badge>
-            )}
-            {card.two_card_combo_with && card.two_card_combo_with.length > 0 && (
-              <Badge
-                variant="outline"
-                title={`Completes a known 2-card Commander Spellbook combo with: ${card.two_card_combo_with.join(", ")}`}
-                className="border-amber-500/50 bg-amber-500/15 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
-              >
-                2-card combo w/ {card.two_card_combo_with[0].split(",")[0].split(" // ")[0]}
-              </Badge>
-            )}
+      {/* Desktop hover / focus-within glass overlay (hidden completely at rest!) */}
+      <div className={cn(CARD_OVERLAY_BAR_BASE_CLS, "rounded-b-xl [@media(hover:none)]:hidden")}>
+        {hasSignalBadges && (
+          <div className="pointer-events-auto flex flex-wrap gap-1">
+            <CardSignalBadges card={card} inDeck={inDeck} appearance="glass" />
           </div>
         )}
-
-        <div className="grid grid-cols-2 gap-1.5">
+        <div className="pointer-events-auto flex items-center gap-1.5">
           <Button
             type="button"
-            variant="outline"
-            size="sm"
+            variant="ghost"
+            size="xs"
             title={`Find cards similar to ${card.name}`}
             aria-label={`Find cards similar to ${card.name}`}
             onClick={(e) => {
               e.stopPropagation();
               onSimilar(card.name);
             }}
-            className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            className={cn("h-7 flex-1 gap-1 px-2 text-[11px] font-medium", CARD_GLASS_BTN_CLS)}
           >
-            <Sparkles className="size-3 shrink-0" />
+            <Sparkles className="size-3" />
             <span>Similar</span>
           </Button>
-          <SaveCardButton card={card} isSaved={isSaved} onToggleSave={onToggleSave} />
+          <SaveCardButton card={card} isSaved={isSaved} onToggleSave={onToggleSave} appearance="glass" />
+          {hasBackFace && (
+            <CardFlipButton cardName={card.name} flipped={back} onToggleFlip={() => setBack((b) => !b)} layout="icon" />
+          )}
         </div>
       </div>
-    </Card>
+
+      {/* Touch-only subtle corner quick-actions (keeps mobile cards full-bleed while preserving 1-tap Save & Flip) */}
+      <div className="hidden items-center gap-1 [@media(hover:none)]:absolute [@media(hover:none)]:right-1.5 [@media(hover:none)]:bottom-1.5 [@media(hover:none)]:z-20 [@media(hover:none)]:flex">
+        {hasBackFace && (
+          <CardFlipButton
+            cardName={card.name}
+            flipped={back}
+            onToggleFlip={() => setBack((b) => !b)}
+            layout="touch-circle"
+          />
+        )}
+        <SaveCardButton card={card} isSaved={isSaved} onToggleSave={onToggleSave} appearance="touch-circle" />
+      </div>
+    </FlipCardArt>
   );
 }
 
@@ -266,7 +149,6 @@ function ListCardRow({
   if (card.stats) metaBits.push(card.stats);
   if (card.edhrec_rank) metaBits.push(`Rank #${card.edhrec_rank.toLocaleString()}`);
   const matchLabel = formatChannelSummary(card.channel_groups);
-  const edhBadge = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
 
   return (
     <Card
@@ -319,65 +201,8 @@ function ListCardRow({
           </button>
           <ManaSymbols text={card.mana_cost} className="text-sm" />
           <span className="text-xs text-muted-foreground">{metaBits.join(" · ")}</span>
-          {inDeck && (
-            <Badge
-              variant="outline"
-              title="Already in your loaded Commander deck"
-              className="border-emerald-500/50 bg-emerald-500/15 px-1.5 py-0 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
-            >
-              In Deck
-            </Badge>
-          )}
-          {card.game_changer && (
-            <Badge
-              variant="destructive"
-              title="Official Commander Game Changer (Bracket 3 allows up to 3; Bracket 4 allows up to 6)"
-              className="px-1.5 py-0 text-[10px]"
-            >
-              Game Changer
-            </Badge>
-          )}
-          {card.is_new_release && (
-            <Badge
-              variant="outline"
-              title={`First-ever Magic printing in ${card.released_at.slice(0, 4)} (recently released, not a reprint)`}
-              className="border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-400"
-            >
-              New card ({card.released_at.slice(0, 4)})
-            </Badge>
-          )}
-          {card.is_sleeper && (
-            <Badge
-              variant="outline"
-              title={
-                card.edhrec_rank
-                  ? `Rarely played in Commander — EDHREC popularity rank #${card.edhrec_rank.toLocaleString()} (outside top 3,500 staples)`
-                  : "Rarely played in Commander — unranked on EDHREC (outside top 3,500 staples)"
-              }
-              className="border-sky-500/40 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-400"
-            >
-              Underplayed
-            </Badge>
-          )}
+          <CardSignalBadges card={card} inDeck={inDeck} appearance="surface" />
           {matchLabel && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">{matchLabel}</Badge>}
-          {edhBadge && (
-            <Badge
-              variant="outline"
-              title={edhrecTooltip(card)}
-              className="border-violet-500/40 bg-violet-500/10 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
-            >
-              {edhBadge}
-            </Badge>
-          )}
-          {card.two_card_combo_with && card.two_card_combo_with.length > 0 && (
-            <Badge
-              variant="outline"
-              title={`Completes a known 2-card Commander Spellbook combo with: ${card.two_card_combo_with.join(", ")}`}
-              className="border-amber-500/50 bg-amber-500/15 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
-            >
-              2-card combo w/ {card.two_card_combo_with[0].split(",")[0].split(" // ")[0]}
-            </Badge>
-          )}
         </div>
 
         <OracleText text={card.oracle} className="text-xs text-foreground/85 sm:text-sm" />
@@ -385,15 +210,16 @@ function ListCardRow({
         {card.functional_tags.length > 0 && (
           <div className="flex flex-wrap gap-1 pt-0.5">
             {card.functional_tags.slice(0, 5).map((slug) => (
-              <button
+              <Badge
                 key={slug}
-                type="button"
-                onClick={() => onAddTag(slug)}
-                title={`Filter by category: ${slug}`}
-                className="rounded border border-border bg-secondary/70 px-1.5 py-0.5 text-[11px] text-muted-foreground hover:border-ring hover:text-foreground"
+                variant="secondary"
+                asChild
+                className="cursor-pointer rounded border border-border px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground hover:border-ring hover:text-foreground"
               >
-                {slug.replace(/-/g, " ")}
-              </button>
+                <button type="button" onClick={() => onAddTag(slug)} title={`Filter by category: ${slug}`}>
+                  {slug.replace(/-/g, " ")}
+                </button>
+              </Badge>
             ))}
           </div>
         )}
@@ -420,13 +246,7 @@ export function CardGridSkeleton({ count = 12 }: { count?: number }) {
   return (
     <div className={UNIFIED_CARD_GRID_CLS}>
       {Array.from({ length: count }).map((_, i) => (
-        <Card key={i} className="overflow-hidden border-border/60 p-0">
-          <Skeleton className="aspect-[488/680] w-full rounded-none" />
-          <div className="grid grid-cols-2 gap-1.5 p-2">
-            <Skeleton className="h-7 w-full" />
-            <Skeleton className="h-7 w-full" />
-          </div>
-        </Card>
+        <Skeleton key={i} className="aspect-[488/680] w-full rounded-xl" />
       ))}
     </div>
   );

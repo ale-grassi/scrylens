@@ -121,3 +121,36 @@
 .mb-R { --b: #f09575; }
 .mb-G { --b: #8fd19c; }
 .mb-C { --b: #c6ccd4; }
+
+/* Smooth 3D physical card-flip animation for double-faced MTG cards */
+.card-flip-scene {
+  perspective: 1200px;
+}
+.card-flip-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+.card-flip-inner[data-flipped="true"] {
+  transform: rotateY(180deg);
+}
+.card-flip-face {
+  position: absolute;
+  inset: 0;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+.card-flip-front {
+  transform: rotateY(0deg);
+}
+.card-flip-back {
+  transform: rotateY(180deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .card-flip-inner {
+    transition-duration: 0.01ms;
+  }
+}

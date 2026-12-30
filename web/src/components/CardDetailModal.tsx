@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Copy, ExternalLink, RotateCw, Sparkles, X, ZoomIn } from "lucide-react";
+import { ChevronLeft, ChevronRight, Copy, ExternalLink, Sparkles, X, ZoomIn } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -11,11 +11,18 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { SaveCardButton } from "@/components/CardGrid";
+import {
+  CARD_GLASS_BTN_CLS,
+  CARD_OVERLAY_BAR_BASE_CLS,
+  CardFlipButton,
+  FlipCardArt,
+  SaveCardButton,
+} from "@/components/CardVisuals";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
 import { cardKey, copyToClipboard, formatChannelSummary, largeImageUrl } from "@/lib/deckCodec";
 import { formatEdhrecBadge, slugifyCardName } from "@/lib/edhrec";
 import type { CardHit, TriageDecision, TriageRecord } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 interface CardDetailModalProps {
   open: boolean;
@@ -44,7 +51,8 @@ export function CardDetailModal({
 }: CardDetailModalProps) {
   const card = cards[index];
   const [backFace, setBackFace] = useState(false);
-  const [largeFailed, setLargeFailed] = useState(false);
+  const [frontLargeFailed, setFrontLargeFailed] = useState(false);
+  const [backLargeFailed, setBackLargeFailed] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
   const detailsRef = useRef<HTMLDivElement | null>(null);
 
@@ -55,7 +63,8 @@ export function CardDetailModal({
   // Reset face, large fallback, and details scroll position when stepping across cards
   useEffect(() => {
     setBackFace(false);
-    setLargeFailed(false);
+    setFrontLargeFailed(false);
+    setBackLargeFailed(false);
     if (detailsRef.current) detailsRef.current.scrollTop = 0;
   }, [card?.name]);
 
@@ -80,7 +89,7 @@ export function CardDetailModal({
     }
   }, [open, cards, index]);
 
-  // Modal keyboard shortcuts: Left/Right, S/K to save, Z to toggle zoom
+  // Modal keyboard shortcuts: Left/Right, S/K to save, Z to toggle zoom, F to flip double-faced cards
   useEffect(() => {
     if (!open || !card) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -100,6 +109,9 @@ export function CardDetailModal({
       } else if (e.key.toLowerCase() === "z") {
         e.preventDefault();
         setZoomOpen((z) => !z);
+      } else if (e.key.toLowerCase() === "f" && card.back_image_url) {
+        e.preventDefault();
+        setBackFace((b) => !b);
       }
     };
     document.addEventListener("keydown", onKeyDown, true);
@@ -147,8 +159,13 @@ export function CardDetailModal({
   if (card.is_sleeper) {
     scoreBits.push(
       card.edhrec_rank
-        ? `Underplayed: EDHREC popularity rank #${card.edhrec_rank.toLocaleString()} (outside top 3,500 staples)`
-        : "Underplayed: unranked on EDHREC (outside top 3,500 staples)"
+        ? `AI sleeper pick: EDHREC #${card.edhrec_rank.toLocaleString()} (outside top 3,500 staples) — matched by Synergy-192 to your full 99 instead of EDHREC popularity`
+        : "AI sleeper pick: unranked on EDHREC (outside top 3,500 staples) — matched by Synergy-192 to your full 99 instead of EDHREC popularity"
+    );
+  }
+  if (card.is_new_release && card.released_at) {
+    scoreBits.push(
+      `New in ${card.released_at.slice(0, 4)}: matched by Synergy-192 from rules text before EDHREC decklists catch up`
     );
   }
   const edhMeta = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
@@ -157,8 +174,11 @@ export function CardDetailModal({
     scoreBits.push(`${edhMeta}${decksBit}`);
   }
 
-  const baseImg = backFace && card.back_image_url ? card.back_image_url : card.image_url || "";
-  const imgSrc = !largeFailed && baseImg ? largeImageUrl(baseImg) || baseImg : baseImg;
+  const frontBaseImg = card.image_url || "";
+  const backBaseImg = card.back_image_url || "";
+  const frontImgSrc = !frontLargeFailed && frontBaseImg ? largeImageUrl(frontBaseImg) || frontBaseImg : frontBaseImg;
+  const backImgSrc = !backLargeFailed && backBaseImg ? largeImageUrl(backBaseImg) || backBaseImg : backBaseImg;
+  const hasBackFace = Boolean(backImgSrc);
 
   const isInsideSonner = (target: EventTarget | null) =>
     target instanceof Element && Boolean(target.closest("[data-sonner-toaster]"));
@@ -184,58 +204,61 @@ export function CardDetailModal({
         >
           {/* Main two-column body (bounded height so short screens never clip Zoom/Flip buttons!) */}
           <div className="grid min-h-0 grid-cols-1 overflow-y-auto md:grid-cols-[minmax(300px,420px)_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:overflow-hidden">
-            {/* Left column: responsive crisp high-res card art + Zoom / Flip controls */}
+            {/* Left column: responsive crisp high-res card art with animated 3D flip + minimalist hover controls */}
             <div className="flex min-h-0 flex-col items-center justify-center gap-2.5 border-b bg-muted/20 p-4 md:border-r md:border-b-0 md:p-5">
-              {imgSrc && (
-                <button
-                  type="button"
-                  onClick={() => setZoomOpen(true)}
-                  title="Click to zoom full-size card (Z)"
-                  className="group relative flex min-h-0 max-h-full w-full max-w-[340px] flex-1 items-center justify-center md:max-w-[385px]"
-                >
-                  <img
-                    src={imgSrc}
-                    alt={card.name}
-                    onError={() => {
-                      if (!largeFailed) setLargeFailed(true);
-                    }}
-                    className="max-h-full max-w-full rounded-xl border border-border/80 bg-muted object-contain shadow-lg transition-transform group-hover:scale-[1.01]"
-                  />
-                  <span className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md bg-black/75 px-2 py-1 text-[11px] font-medium text-white opacity-0 transition-opacity group-hover:opacity-100">
-                    <ZoomIn className="size-3.5" />
-                    Zoom
-                  </span>
-                </button>
-              )}
-              <div className="flex w-full max-w-[340px] shrink-0 items-center justify-center gap-2 md:max-w-[385px]">
-                {imgSrc && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
+              {frontImgSrc && (
+                <div className="flex min-h-0 max-h-full w-full max-w-[340px] flex-1 items-center justify-center md:max-w-[385px]">
+                  <FlipCardArt
+                    name={card.name}
+                    frontUrl={frontImgSrc}
+                    backUrl={hasBackFace ? backImgSrc : null}
+                    flipped={backFace}
+                    sizing="intrinsic"
+                    imgLoading="eager"
+                    ringClass="border border-border/80 shadow-lg"
+                    buttonClassName="cursor-zoom-in"
+                    clickTitle="Click to zoom full-size card (Z)"
                     onClick={() => setZoomOpen(true)}
-                    className="h-8 flex-1 gap-1.5 text-xs"
-                  >
-                    <ZoomIn className="size-3.5" />
-                    Zoom Full Size
-                  </Button>
-                )}
-                {card.back_image_url && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      setLargeFailed(false);
-                      setBackFace((b) => !b);
+                    onFrontError={() => {
+                      if (!frontLargeFailed) setFrontLargeFailed(true);
                     }}
-                    className="h-8 flex-1 gap-1.5 text-xs"
+                    onBackError={() => {
+                      if (!backLargeFailed) setBackLargeFailed(true);
+                    }}
                   >
-                    <RotateCw className="size-3.5" />
-                    Flip Face
-                  </Button>
-                )}
-              </div>
+                    <div
+                      className={cn(
+                        CARD_OVERLAY_BAR_BASE_CLS,
+                        "flex-row items-center justify-center rounded-b-xl px-3 [@media(hover:none)]:translate-y-0 [@media(hover:none)]:opacity-100"
+                      )}
+                    >
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setZoomOpen(true);
+                        }}
+                        className={cn("pointer-events-auto h-7 gap-1.5 px-2.5 text-[11px] font-medium", CARD_GLASS_BTN_CLS)}
+                      >
+                        <ZoomIn className="size-3.5" />
+                        Zoom
+                      </Button>
+                      {hasBackFace && (
+                        <CardFlipButton
+                          cardName={card.name}
+                          flipped={backFace}
+                          onToggleFlip={() => setBackFace((b) => !b)}
+                          layout="label"
+                          title="Flip double-faced card (F)"
+                          className="pointer-events-auto"
+                        />
+                      )}
+                    </div>
+                  </FlipCardArt>
+                </div>
+              )}
             </div>
 
             {/* Right column: independently scrollable details (resets scrollTop on card change) */}
@@ -398,7 +421,9 @@ export function CardDetailModal({
               </div>
               <span className="whitespace-nowrap px-2 text-center text-xs font-medium text-muted-foreground tabular-nums">
                 {index + 1} / {cards.length}
-                <span className="hidden sm:inline"> · ← / → · S Save · Z Zoom</span>
+                <span className="hidden sm:inline">
+                  {" "}· ← / → · S Save · Z Zoom{hasBackFace ? " · F Flip" : ""}
+                </span>
               </span>
               <div className="flex justify-end">
                 <Button
@@ -419,7 +444,7 @@ export function CardDetailModal({
       </Dialog>
 
       {/* Portaled full-viewport high-resolution zoom dialog (never clipped by parent dialog; Escape closes ONLY zoom!) */}
-      {imgSrc && (
+      {frontImgSrc && (
         <Dialog open={open && zoomOpen} onOpenChange={setZoomOpen}>
           <DialogContent
             showCloseButton={false}
@@ -429,39 +454,58 @@ export function CardDetailModal({
               <DialogTitle>{card.name} full-size zoom</DialogTitle>
               <DialogDescription>High-resolution card artwork view</DialogDescription>
             </DialogHeader>
-            <img
-              src={imgSrc}
-              alt={card.name}
+            <FlipCardArt
+              name={card.name}
+              frontUrl={frontImgSrc}
+              backUrl={hasBackFace ? backImgSrc : null}
+              flipped={backFace}
+              sizing="intrinsic"
+              imgLoading="eager"
+              roundedClass="rounded-2xl"
+              ringClass="border border-white/15 shadow-2xl"
+              sizerClassName="max-h-[85dvh] w-auto max-w-[92vw]"
+              buttonClassName="cursor-zoom-out"
+              clickTitle="Close zoom"
               onClick={() => setZoomOpen(false)}
-              className="max-h-[85dvh] w-auto max-w-[92vw] cursor-zoom-out rounded-2xl border border-white/15 object-contain shadow-2xl"
-            />
-            <div className="flex items-center gap-2">
-              {card.back_image_url && (
+              onFrontError={() => {
+                if (!frontLargeFailed) setFrontLargeFailed(true);
+              }}
+              onBackError={() => {
+                if (!backLargeFailed) setBackLargeFailed(true);
+              }}
+            >
+              <div
+                className={cn(
+                  CARD_OVERLAY_BAR_BASE_CLS,
+                  "flex-row items-center justify-center gap-2 rounded-b-2xl px-4 pb-3 [@media(hover:none)]:translate-y-0 [@media(hover:none)]:opacity-100"
+                )}
+              >
+                {hasBackFace && (
+                  <CardFlipButton
+                    cardName={card.name}
+                    flipped={backFace}
+                    onToggleFlip={() => setBackFace((b) => !b)}
+                    layout="label"
+                    label="Flip Face (F)"
+                    title="Flip double-faced card (F)"
+                    className="pointer-events-auto h-8 px-3 text-xs"
+                  />
+                )}
                 <Button
                   type="button"
-                  variant="secondary"
+                  variant="ghost"
                   size="sm"
-                  onClick={() => {
-                    setLargeFailed(false);
-                    setBackFace((b) => !b);
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setZoomOpen(false);
                   }}
-                  className="gap-1.5"
+                  className={cn("pointer-events-auto h-8 gap-1.5 px-3 text-xs", CARD_GLASS_BTN_CLS)}
                 >
-                  <RotateCw className="size-3.5" />
-                  Flip Face
+                  <X className="size-3.5" />
+                  Close Zoom (Esc)
                 </Button>
-              )}
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setZoomOpen(false)}
-                className="gap-1.5 bg-background/95"
-              >
-                <X className="size-3.5" />
-                Close Zoom (Esc)
-              </Button>
-            </div>
+              </div>
+            </FlipCardArt>
           </DialogContent>
         </Dialog>
       )}

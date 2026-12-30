@@ -1,0 +1,548 @@
+import { type MouseEvent, type ReactNode, useEffect, useState } from "react";
+import { Bookmark, BookmarkCheck, RotateCw } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { formatEdhrecBadge } from "@/lib/edhrec";
+import type { CardHit } from "@/lib/types";
+import { cn } from "@/lib/utils";
+
+/** Shared translucent frosted-glass styling layered onto shadcn `<Button>` over card artwork. */
+export const CARD_GLASS_BTN_CLS =
+  "border border-white/20 bg-zinc-950/75 text-white shadow-sm backdrop-blur-md hover:border-white/35 hover:bg-white/20 hover:text-white dark:hover:bg-white/20 focus-visible:ring-white/75";
+
+export const CARD_GLASS_BTN_SAVED_CLS =
+  "border border-emerald-400/70 bg-emerald-600/85 text-white shadow-sm backdrop-blur-md hover:bg-emerald-500/90 hover:text-white dark:hover:bg-emerald-500/90 focus-visible:ring-white/75";
+
+export const CARD_OVERLAY_BAR_BASE_CLS =
+  "pointer-events-none absolute inset-x-0 bottom-0 z-20 flex translate-y-1 flex-col gap-1.5 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-2.5 pb-2.5 pt-10 opacity-0 transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:translate-y-0 group-focus-within:opacity-100";
+
+export const CARD_RESTING_STRIP_CLS =
+  "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end gap-1 rounded-b-xl bg-gradient-to-t from-black/80 via-black/35 to-transparent px-2 pb-1.5 pt-6 transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0";
+
+export type CardSignalTone =
+  | "saved"
+  | "inDeck"
+  | "sim"
+  | "edhrec"
+  | "gameChanger"
+  | "newRelease"
+  | "sleeper"
+  | "combo"
+  | "neutral";
+
+const BADGE_TONE_GLASS: Record<CardSignalTone, string> = {
+  saved: "border-emerald-400/55 bg-emerald-950/85 text-emerald-200",
+  inDeck: "border-emerald-400/45 bg-emerald-950/80 text-emerald-200",
+  sim: "border-white/25 bg-zinc-950/85 text-zinc-100",
+  edhrec: "border-violet-400/50 bg-violet-950/85 text-violet-200",
+  gameChanger: "border-rose-400/60 bg-rose-950/90 text-rose-100",
+  newRelease: "border-emerald-400/50 bg-emerald-950/85 text-emerald-200",
+  sleeper: "border-sky-400/50 bg-sky-950/85 text-sky-200",
+  combo: "border-amber-400/55 bg-amber-950/85 text-amber-200",
+  neutral: "border-white/20 bg-zinc-950/85 text-white",
+};
+
+const BADGE_TONE_SURFACE: Record<CardSignalTone, string> = {
+  saved: "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+  inDeck: "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+  sim: "border-border bg-secondary text-secondary-foreground",
+  edhrec: "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+  gameChanger: "border-destructive/60 bg-destructive text-white dark:bg-destructive/80",
+  newRelease: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+  sleeper: "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-400",
+  combo: "border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300",
+  neutral: "border-border bg-secondary text-secondary-foreground",
+};
+
+export function edhrecTooltip(card: CardHit): string {
+  const parts: string[] = [];
+  if (card.edhrec_synergy != null && Number.isFinite(card.edhrec_synergy) && Math.round(card.edhrec_synergy) !== 0) {
+    const r = Math.round(card.edhrec_synergy);
+    parts.push(
+      r > 0
+        ? `Played ${r}% more often on this EDHREC page than in average decks of the same colors`
+        : `Played ${Math.abs(r)}% less often on this EDHREC page than average`
+    );
+  }
+  if (card.edhrec_num_decks && card.edhrec_num_decks > 0) {
+    parts.push(`Seen in ${card.edhrec_num_decks.toLocaleString()} EDHREC decks`);
+  }
+  return parts.join(" · ") || "Live EDHREC.com community synergy";
+}
+
+export function formatSleeperBadge(card: CardHit): string {
+  return card.edhrec_rank
+    ? `Rare · EDHREC #${card.edhrec_rank.toLocaleString()}`
+    : "Rare · Unranked";
+}
+
+export function sleeperTooltip(card: CardHit): string {
+  return card.edhrec_rank
+    ? `AI sleeper find — EDHREC popularity rank #${card.edhrec_rank.toLocaleString()} (outside top 3,500 staples). Synergy-192 matched this card to your whole 99 even though EDHREC staple lists bury it.`
+    : "AI sleeper find — unranked on EDHREC (outside top 3,500 staples). Synergy-192 matched this card to your whole 99 even though EDHREC rarely shows it.";
+}
+
+export function newReleaseTooltip(card: CardHit): string {
+  const year = card.released_at.slice(0, 4);
+  return `First-ever Magic printing in ${year} — matched by Synergy-192 from its rules text before EDHREC decklists catch up.`;
+}
+
+export function hasCardSignalBadges(card: CardHit, inDeck: boolean): boolean {
+  const edhBadge = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
+  return Boolean(
+    inDeck ||
+      card.sim != null ||
+      edhBadge ||
+      card.game_changer ||
+      card.is_new_release ||
+      card.is_sleeper ||
+      (card.two_card_combo_with && card.two_card_combo_with.length > 0)
+  );
+}
+
+/** Centralized signal badge built on shadcn `<Badge>` for both glass overlays and list rows. */
+export function CardSignalBadge({
+  tone,
+  appearance = "glass",
+  title,
+  className,
+  children,
+}: {
+  tone: CardSignalTone;
+  appearance?: "glass" | "surface";
+  title?: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <Badge
+      variant="outline"
+      title={title}
+      className={cn(
+        "rounded-md px-1.5 py-0.5 text-[10px] leading-none font-medium",
+        appearance === "glass"
+          ? cn("shadow-sm backdrop-blur-md", BADGE_TONE_GLASS[tone])
+          : BADGE_TONE_SURFACE[tone],
+        className
+      )}
+    >
+      {children}
+    </Badge>
+  );
+}
+
+/** Renders all non-redundant card signals (sleeper rank, new release, Game Changer, combo, EDHREC, etc.). */
+export function CardSignalBadges({
+  card,
+  inDeck = false,
+  isSaved = false,
+  includeSaved = false,
+  appearance = "glass",
+}: {
+  card: CardHit;
+  inDeck?: boolean;
+  isSaved?: boolean;
+  includeSaved?: boolean;
+  appearance?: "glass" | "surface";
+}) {
+  const edhBadge = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
+  const comboPartner = card.two_card_combo_with?.[0]?.split(",")[0].split(" // ")[0];
+
+  return (
+    <>
+      {includeSaved && isSaved && (
+        <CardSignalBadge tone="saved" appearance={appearance} title="Saved to your shortlist">
+          <BookmarkCheck className="!size-2.5" />
+          Saved
+        </CardSignalBadge>
+      )}
+      {inDeck && (
+        <CardSignalBadge tone="inDeck" appearance={appearance} title="Already in your loaded Commander deck">
+          In Deck
+        </CardSignalBadge>
+      )}
+      {card.sim != null && (
+        <CardSignalBadge tone="sim" appearance={appearance}>
+          {Math.round(card.sim * 100)}% similar
+        </CardSignalBadge>
+      )}
+      {edhBadge && (
+        <CardSignalBadge tone="edhrec" appearance={appearance} title={edhrecTooltip(card)}>
+          {edhBadge}
+        </CardSignalBadge>
+      )}
+      {card.game_changer && (
+        <CardSignalBadge
+          tone="gameChanger"
+          appearance={appearance}
+          title="Official Commander Game Changer (Bracket 3 allows up to 3; Bracket 4 allows up to 6)"
+        >
+          Game Changer
+        </CardSignalBadge>
+      )}
+      {card.is_new_release && (
+        <CardSignalBadge tone="newRelease" appearance={appearance} title={newReleaseTooltip(card)}>
+          New card ({card.released_at.slice(0, 4)})
+        </CardSignalBadge>
+      )}
+      {card.is_sleeper && (
+        <CardSignalBadge tone="sleeper" appearance={appearance} title={sleeperTooltip(card)}>
+          {formatSleeperBadge(card)}
+        </CardSignalBadge>
+      )}
+      {comboPartner && card.two_card_combo_with && (
+        <CardSignalBadge
+          tone="combo"
+          appearance={appearance}
+          title={`Completes a known 2-card Commander Spellbook combo with: ${card.two_card_combo_with.join(", ")}`}
+        >
+          2-card combo w/ {comboPartner}
+        </CardSignalBadge>
+      )}
+    </>
+  );
+}
+
+/** Centralized Save / Saved action built on shadcn `<Button>`. */
+export function SaveCardButton({
+  card,
+  isSaved,
+  onToggleSave,
+  appearance = "outline",
+  className,
+}: {
+  card: CardHit;
+  isSaved: boolean;
+  onToggleSave: (card: CardHit) => void;
+  appearance?: "outline" | "glass" | "touch-circle";
+  className?: string;
+}) {
+  const label = isSaved ? `Remove ${card.name} from Saved` : `Save ${card.name}`;
+  const title = isSaved ? label : `Save ${card.name} to your Saved list`;
+
+  if (appearance === "touch-circle") {
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        title={title}
+        aria-label={label}
+        aria-pressed={isSaved}
+        data-dec="keep"
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleSave(card);
+        }}
+        className={cn(
+          "size-7 rounded-full active:scale-95",
+          isSaved ? CARD_GLASS_BTN_SAVED_CLS : CARD_GLASS_BTN_CLS,
+          className
+        )}
+      >
+        {isSaved ? <BookmarkCheck className="size-3.5" /> : <Bookmark className="size-3.5" />}
+      </Button>
+    );
+  }
+
+  if (appearance === "glass") {
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        size="xs"
+        title={title}
+        aria-label={label}
+        aria-pressed={isSaved}
+        data-dec="keep"
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleSave(card);
+        }}
+        className={cn(
+          "h-7 flex-1 gap-1 px-2 text-[11px] font-medium",
+          isSaved ? CARD_GLASS_BTN_SAVED_CLS : CARD_GLASS_BTN_CLS,
+          className
+        )}
+      >
+        {isSaved ? <BookmarkCheck className="size-3.5" /> : <Bookmark className="size-3.5" />}
+        <span>{isSaved ? "Saved" : "Save"}</span>
+      </Button>
+    );
+  }
+
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      title={title}
+      aria-label={label}
+      aria-pressed={isSaved}
+      data-dec="keep"
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggleSave(card);
+      }}
+      className={cn(
+        "h-7 gap-1 px-2 text-xs font-medium",
+        isSaved
+          ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 hover:text-emerald-800 dark:text-emerald-400 dark:hover:text-emerald-300"
+          : "text-muted-foreground hover:text-foreground",
+        className
+      )}
+    >
+      {isSaved ? <BookmarkCheck className="size-3.5" /> : <Bookmark className="size-3.5" />}
+      <span>{isSaved ? "Saved" : "Save"}</span>
+    </Button>
+  );
+}
+
+/** Centralized animated Flip button built on shadcn `<Button>`. */
+export function CardFlipButton({
+  cardName,
+  flipped,
+  onToggleFlip,
+  layout = "icon",
+  label,
+  title,
+  className,
+}: {
+  cardName: string;
+  flipped: boolean;
+  onToggleFlip: () => void;
+  layout?: "icon" | "label" | "touch-circle";
+  label?: string;
+  title?: string;
+  className?: string;
+}) {
+  const defaultTitle = flipped
+    ? `Flip ${cardName} to front face`
+    : `Flip ${cardName} to back face`;
+
+  if (layout === "touch-circle") {
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        title={title || defaultTitle}
+        aria-label={defaultTitle}
+        aria-pressed={flipped}
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleFlip();
+        }}
+        className={cn("size-7 rounded-full active:scale-95", CARD_GLASS_BTN_CLS, className)}
+      >
+        <RotateCw className={cn("size-3.5 transition-transform duration-300", flipped && "rotate-180")} />
+      </Button>
+    );
+  }
+
+  if (layout === "label") {
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        size="xs"
+        title={title || defaultTitle}
+        aria-label={defaultTitle}
+        aria-pressed={flipped}
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleFlip();
+        }}
+        className={cn("h-7 gap-1.5 px-2.5 text-[11px] font-medium", CARD_GLASS_BTN_CLS, className)}
+      >
+        <RotateCw className={cn("size-3.5 transition-transform duration-300", flipped && "rotate-180")} />
+        <span>{label || "Flip"}</span>
+      </Button>
+    );
+  }
+
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon-xs"
+      title={title || defaultTitle}
+      aria-label={defaultTitle}
+      aria-pressed={flipped}
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggleFlip();
+      }}
+      className={cn("size-7 shrink-0", CARD_GLASS_BTN_CLS, className)}
+    >
+      <RotateCw className={cn("size-3.5 transition-transform duration-300", flipped && "rotate-180")} />
+    </Button>
+  );
+}
+
+/**
+ * Centralized 3D animated card artwork renderer supporting both single- and double-faced MTG cards.
+ * - `sizing="aspect"` fills an `aspect-[488/680]` grid tile.
+ * - `sizing="intrinsic"` wraps an invisible sizer `<img>` so modal/lightbox bounds match the exact aspect ratio at any viewport height.
+ */
+export function FlipCardArt({
+  name,
+  frontUrl,
+  backUrl,
+  flipped,
+  sizing = "aspect",
+  roundedClass = "rounded-xl",
+  ringClass = "ring-1 ring-border/75 shadow-sm group-hover:ring-ring/75 group-hover:shadow-xl",
+  imgLoading = "lazy",
+  sizerClassName = "max-h-full max-w-full",
+  className,
+  buttonClassName,
+  clickTitle,
+  onClick,
+  onFrontError,
+  onBackError,
+  dataCardKey,
+  children,
+}: {
+  name: string;
+  frontUrl: string | null | undefined;
+  backUrl?: string | null;
+  flipped: boolean;
+  sizing?: "aspect" | "intrinsic";
+  roundedClass?: string;
+  ringClass?: string;
+  imgLoading?: "eager" | "lazy";
+  sizerClassName?: string;
+  className?: string;
+  buttonClassName?: string;
+  clickTitle?: string;
+  onClick?: (e: MouseEvent<HTMLButtonElement>) => void;
+  onFrontError?: () => void;
+  onBackError?: () => void;
+  dataCardKey?: string;
+  children?: ReactNode;
+}) {
+  const [frontFailed, setFrontFailed] = useState(false);
+  const [backFailed, setBackFailed] = useState(false);
+  const hasBackFace = Boolean(backUrl);
+
+  useEffect(() => {
+    setFrontFailed(false);
+  }, [frontUrl]);
+
+  useEffect(() => {
+    setBackFailed(false);
+  }, [backUrl]);
+
+  const faceButtonCls = cn(
+    "block h-full w-full overflow-hidden bg-muted transition-shadow duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+    roundedClass,
+    ringClass,
+    buttonClassName
+  );
+
+  const scene = (
+    <div className="card-flip-inner" data-flipped={flipped && hasBackFace ? "true" : "false"}>
+      {/* Front face */}
+      <div className="card-flip-face card-flip-front">
+        <button
+          type="button"
+          tabIndex={flipped && hasBackFace ? -1 : 0}
+          title={clickTitle}
+          aria-label={clickTitle ? `${clickTitle}: ${name}` : `Inspect ${name}`}
+          onClick={onClick}
+          className={faceButtonCls}
+        >
+          {frontUrl && !frontFailed ? (
+            <img
+              src={frontUrl}
+              alt={name}
+              loading={imgLoading}
+              decoding="async"
+              onError={() => {
+                if (onFrontError) {
+                  onFrontError();
+                } else {
+                  setFrontFailed(true);
+                }
+              }}
+              className="h-full w-full object-cover"
+            />
+          ) : (
+            <span className="flex h-full w-full items-center justify-center p-4 text-center text-sm font-semibold text-muted-foreground">
+              {name}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {/* Back face */}
+      {hasBackFace && backUrl && (
+        <div className="card-flip-face card-flip-back">
+          <button
+            type="button"
+            tabIndex={flipped ? 0 : -1}
+            title={clickTitle}
+            aria-label={clickTitle ? `${clickTitle}: ${name} (back face)` : `Inspect ${name} (back face)`}
+            onClick={onClick}
+            className={faceButtonCls}
+          >
+            {!backFailed ? (
+              <img
+                src={backUrl}
+                alt={`${name} (back face)`}
+                loading="lazy"
+                decoding="async"
+                onError={() => {
+                  if (onBackError) {
+                    onBackError();
+                  } else {
+                    setBackFailed(true);
+                  }
+                }}
+                className="h-full w-full object-cover"
+              />
+            ) : (
+              <span className="flex h-full w-full items-center justify-center p-4 text-center text-sm font-semibold text-muted-foreground">
+                {name}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
+  if (sizing === "intrinsic") {
+    return (
+      <div
+        data-card-key={dataCardKey}
+        className={cn("group relative inline-flex max-h-full max-w-full items-center justify-center", className)}
+      >
+        {frontUrl && (
+          <img
+            src={frontUrl}
+            alt=""
+            aria-hidden="true"
+            className={cn("pointer-events-none block select-none opacity-0", roundedClass, sizerClassName)}
+          />
+        )}
+        <div className="card-flip-scene absolute inset-0">{scene}</div>
+        {children}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-card-key={dataCardKey}
+      className={cn(
+        "card-flip-scene group relative aspect-[488/680] w-full transition-transform duration-200 hover:-translate-y-1 motion-reduce:hover:translate-y-0",
+        className
+      )}
+    >
+      {scene}
+      {children}
+    </div>
+  );
+}

@@ -41,6 +41,13 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import type { EffectiveBracketInfo } from "@/components/AskAiDialog";
 import { UNIFIED_CARD_GRID_CLS } from "@/components/CardGrid";
+import {
+  CARD_OVERLAY_BAR_BASE_CLS,
+  CARD_RESTING_STRIP_CLS,
+  CardFlipButton,
+  CardSignalBadge,
+  FlipCardArt,
+} from "@/components/CardVisuals";
 import { CardName, useCardPreview } from "@/components/CardHoverPreview";
 import { ManaSymbols } from "@/components/ManaText";
 import {
@@ -306,6 +313,72 @@ export function computeEffectiveBracket(
     reasons: baseReasons,
     combosChecked: true,
   };
+}
+
+function VisualDeckCardTile({
+  card,
+  qty,
+  onInspect,
+}: {
+  card: CardHit;
+  qty: number;
+  onInspect: (trigger: HTMLElement | null) => void;
+}) {
+  const [back, setBack] = useState(false);
+  const hasBackFace = Boolean(card.back_image_url);
+
+  return (
+    <FlipCardArt
+      name={card.name}
+      frontUrl={card.image_url}
+      backUrl={card.back_image_url}
+      flipped={back}
+      sizing="aspect"
+      onClick={(e) => onInspect(e.currentTarget)}
+    >
+      {(qty > 1 || card.game_changer) && (
+        <div className={CARD_RESTING_STRIP_CLS}>
+          {qty > 1 && (
+            <CardSignalBadge tone="neutral" appearance="glass" className="font-mono">
+              {qty}×
+            </CardSignalBadge>
+          )}
+          {card.game_changer && (
+            <CardSignalBadge tone="gameChanger" appearance="glass">
+              Game Changer
+            </CardSignalBadge>
+          )}
+        </div>
+      )}
+
+      {hasBackFace && (
+        <>
+          <div
+            className={cn(
+              CARD_OVERLAY_BAR_BASE_CLS,
+              "flex-row justify-center rounded-b-xl [@media(hover:none)]:hidden"
+            )}
+          >
+            <CardFlipButton
+              cardName={card.name}
+              flipped={back}
+              onToggleFlip={() => setBack((b) => !b)}
+              layout="label"
+              className="pointer-events-auto"
+            />
+          </div>
+          <div className="hidden [@media(hover:none)]:absolute [@media(hover:none)]:right-1.5 [@media(hover:none)]:bottom-1.5 [@media(hover:none)]:z-20 [@media(hover:none)]:flex">
+            <CardFlipButton
+              cardName={card.name}
+              flipped={back}
+              onToggleFlip={() => setBack((b) => !b)}
+              layout="touch-circle"
+            />
+          </div>
+        </>
+      )}
+    </FlipCardArt>
+  );
 }
 
 export function DeckGapsView({
@@ -1817,41 +1890,15 @@ export function DeckGapsView({
                     {sec.entries.map((entry) => {
                       const flatIdx = groupedDeckSections.flatCards.findIndex((c) => c.name === entry.card.name);
                       return (
-                        <button
+                        <VisualDeckCardTile
                           key={entry.card.name}
-                          type="button"
-                          onClick={(e) => {
+                          card={entry.card}
+                          qty={entry.qty}
+                          onInspect={(trigger) => {
                             preview?.hidePreview();
-                            onInspectCardHits(groupedDeckSections.flatCards, Math.max(0, flatIdx), e.currentTarget);
+                            onInspectCardHits(groupedDeckSections.flatCards, Math.max(0, flatIdx), trigger);
                           }}
-                          className="group relative flex flex-col overflow-hidden rounded-lg border border-border/75 bg-card text-left transition-all duration-150 hover:-translate-y-0.5 hover:border-ring hover:shadow-lg"
-                        >
-                          <div className="relative aspect-[488/680] w-full bg-muted">
-                            {entry.card.image_url ? (
-                              <img
-                                src={entry.card.image_url}
-                                alt={entry.card.name}
-                                loading="lazy"
-                                decoding="async"
-                                className="h-full w-full object-cover"
-                              />
-                            ) : (
-                              <span className="flex h-full items-center justify-center p-2 text-center text-xs font-medium text-muted-foreground">
-                                {entry.card.name}
-                              </span>
-                            )}
-                            {entry.qty > 1 && (
-                              <Badge className="absolute right-1.5 top-1.5 font-mono text-[10px]">
-                                {entry.qty}×
-                              </Badge>
-                            )}
-                            {entry.card.game_changer && (
-                              <Badge variant="destructive" className="absolute left-1.5 top-1.5 px-1.5 py-0 text-[9px]">
-                                GC
-                              </Badge>
-                            )}
-                          </div>
-                        </button>
+                        />
                       );
                     })}
                   </div>
