@@ -397,6 +397,7 @@ export function App() {
   const [modalCards, setModalCards] = useState<CardHit[]>([]);
   const [modalIndex, setModalIndex] = useState(0);
   const modalTriggerRef = useRef<HTMLElement | null>(null);
+  const suppressModalFocusRestoreRef = useRef(false);
 
   // Refs for keyboard focus, initial boot, queued searches during restart, and stale-response cancellation
   const conceptInputRef = useRef<HTMLInputElement | null>(null);
@@ -706,6 +707,7 @@ export function App() {
         tab?: TabId;
         rawQuery?: string;
         includePanelDrafts?: boolean;
+        scrollToTop?: boolean;
       } = {}
     ) => {
       const {
@@ -715,6 +717,7 @@ export function App() {
         tab,
         rawQuery,
         includePanelDrafts = false,
+        scrollToTop = false,
       } = opts;
       const base = reset
         ? SEARCH_DEFAULTS
@@ -726,6 +729,11 @@ export function App() {
       syncDraftsFromState(next);
       setDiscoverLimit(DISCOVER_PAGE_SIZE);
       writeStateToUrl(next, targetTab, viewMode, [], push);
+      if (scrollToTop) {
+        suppressModalFocusRestoreRef.current = true;
+        const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        window.scrollTo({ top: 0, behavior: reduced ? "auto" : "smooth" });
+      }
       if (run) {
         if (engine.isReady) {
           pendingRunRef.current = null;
@@ -1305,7 +1313,7 @@ export function App() {
           noLands: true,
           sort: "rrf",
         },
-        { push: true, tab: "upgrades" }
+        { push: true, tab: "upgrades", scrollToTop: true }
       );
     },
     [updateSearch]
@@ -1316,7 +1324,7 @@ export function App() {
       const cur = searchRef.current;
       const nextTags = cur.tags.includes(slug) ? cur.tags : [...cur.tags, slug];
       setTagsDialogOpen(false);
-      updateSearch({ tags: nextTags }, { push: true, tab: "upgrades" });
+      updateSearch({ tags: nextTags }, { push: true, tab: "upgrades", scrollToTop: true });
     },
     [updateSearch]
   );
@@ -1324,7 +1332,7 @@ export function App() {
   const searchOnlyTag = useCallback(
     (slug: string) => {
       setTagsDialogOpen(false);
-      updateSearch({ tags: [slug] }, { reset: true, push: true, tab: "upgrades" });
+      updateSearch({ tags: [slug] }, { reset: true, push: true, tab: "upgrades", scrollToTop: true });
     },
     [updateSearch]
   );
@@ -1338,6 +1346,7 @@ export function App() {
 
   const handleOpenDiscoverCard = useCallback(
     (idx: number, el: HTMLElement | null) => {
+      suppressModalFocusRestoreRef.current = false;
       modalTriggerRef.current = el;
       setModalCards(discoverItems.slice());
       setModalIndex(idx);
@@ -1486,7 +1495,7 @@ export function App() {
         boost: false,
         sort: "rrf",
       },
-      { reset: true, push: true, tab: "upgrades" }
+      { reset: true, push: true, tab: "upgrades", scrollToTop: true }
     );
   };
 
@@ -1510,7 +1519,7 @@ export function App() {
         useDeck: true,
         sort: sortMode,
       },
-      { reset: true, push: true, tab: "upgrades" }
+      { reset: true, push: true, tab: "upgrades", scrollToTop: true }
     );
   };
 
@@ -1539,7 +1548,7 @@ export function App() {
         noLands: true,
         sort: "rrf",
       },
-      { reset: true, push: true, tab: "upgrades" }
+      { reset: true, push: true, tab: "upgrades", scrollToTop: true }
     );
   };
 
@@ -1555,6 +1564,7 @@ export function App() {
   };
 
   const openModalFrom = (source: "discover" | "custom", idx: number, trigger: HTMLElement | null, customList?: CardHit[]) => {
+    suppressModalFocusRestoreRef.current = false;
     modalTriggerRef.current = trigger;
     // Snapshot the list on open so background searches can NEVER swap cards under the user (U5 / Opus 2)
     setModalCards(source === "discover" ? discoverItems.slice() : (customList || []).slice());
@@ -1568,6 +1578,10 @@ export function App() {
     const cur = activeModalCards[modalIndex];
     setModalOpen(false);
     setTimeout(() => {
+      if (suppressModalFocusRestoreRef.current) {
+        suppressModalFocusRestoreRef.current = false;
+        return;
+      }
       if (cur) {
         const el = document.querySelector<HTMLElement>(
           `[data-card-key="${CSS.escape(cardKey(cur.name))}"] .card-name-btn`
