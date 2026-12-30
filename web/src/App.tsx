@@ -95,8 +95,13 @@ import {
 import { detectDeckUrl, normalizeImportedDeckText } from "@/lib/deckImport";
 import {
   addCardToDeckText,
+  autoFixLegalityInDeckText,
   computeDeckDiff,
+  deduplicateDeckText,
+  type LegalitySummary,
+  parseLegalitySummary,
   removeCardFromDeckText,
+  removeCardsFromDeckText,
   setCardTagInDeckText,
   setCommandersInDeckText,
 } from "@/lib/deckEdit";
@@ -1468,14 +1473,136 @@ export function App() {
     });
   }, [analyzeDeckText]);
 
-  const handleUpdateCommanders = useCallback(
-    (nextCommanders: string[], opts: { moveOldToMainboard?: boolean } = {}) => {
+  const handleBulkRemoveCards = useCallback(
+    (cardNames: string[], label: string) => {
       const cur = committedDeckRef.current;
-      if (!cur || nextCommanders.length === 0) return;
-      const nextText = setCommandersInDeckText(cur.text, nextCommanders, opts);
-      applyLiveDeckEdit(nextText, `Updated commander to ${nextCommanders.join(" + ")}`);
+      if (!cur || cardNames.length === 0) return;
+      const { text: nextText, removedCopies } = removeCardsFromDeckText(
+        cur.text,
+        cardNames,
+        cur.report.commanders
+      );
+      if (removedCopies === 0) return;
+      applyLiveDeckEdit(nextText, label);
     },
     [applyLiveDeckEdit]
+  );
+
+  const handleDeduplicateCards = useCallback(
+    (cardNames: string[]) => {
+      const cur = committedDeckRef.current;
+      if (!cur || cardNames.length === 0) return;
+      const { text: nextText, trimmedCopies } = deduplicateDeckText(
+        cur.text,
+        cardNames,
+        cur.report.commanders
+      );
+      if (trimmedCopies === 0) return;
+      applyLiveDeckEdit(
+        nextText,
+        `Deduplicated ${trimmedCopies} extra cop${trimmedCopies === 1 ? "y" : "ies"} to 1× each.`
+      );
+    },
+    [applyLiveDeckEdit]
+  );
+
+  const handleFastFixLegality = useCallback(
+    (summary: LegalitySummary) => {
+      const cur = committedDeckRef.current;
+      if (!cur) return;
+      const { text: nextText, summaryMessage, changed } = autoFixLegalityInDeckText(
+        cur.text,
+        summary,
+        cur.report.commanders
+      );
+      if (!changed) return;
+      applyLiveDeckEdit(nextText, summaryMessage);
+    },
+    [applyLiveDeckEdit]
+  );
+
+  const handleUpdateCommanders = useCallback(
+    async (
+      nextCommanders: string[],
+      opts: { moveOldToMainboard?: boolean; cutOffColor?: boolean } = {}
+    ) => {
+      const cur = committedDeckRef.current;
+      if (!cur || nextCommanders.length === 0) return;
+      const prevText = cur.text;
+      let nextText = setCommandersInDeckText(cur.text, nextCommanders, {
+        moveOldToMainboard: opts.moveOldToMainboard,
+      });
+
+      if (opts.cutOffColor && engine.isReady) {
+        try {
+          const probe = await engine.call<GapReport>("gaps", { deck: nextText });
+          const summary = parseLegalitySummary(
+            probe.legality_issues,
+            probe.missing_from_oracle,
+            probe.color_identity
+          );
+          if (summary.offColorCards.length > 0) {
+            const cutRes = removeCardsFromDeckText(nextText, summary.offColorCards, nextCommanders);
+            nextText = cutRes.text;
+            await applyLiveDeckEdit(
+              nextText,
+              `Updated commander to ${nextCommanders.join(" + ")} · Cut ${cutRes.removedCopies} off-color card${cutRes.removedCopies === 1 ? "" : "s"}`
+            );
+            return;
+          }
+        } catch {
+          // fallback to standard commander update
+        }
+      }
+
+      setDeckUndoStack((st) => [...st.slice(-24), prevText]);
+      setDeckText(nextText);
+      const res = await analyzeDeckText(nextText, { silentEdit: true });
+      if (!res.ok || !res.deck) return;
+
+      const summary = parseLegalitySummary(
+        res.deck.report.legality_issues,
+        res.deck.report.missing_from_oracle,
+        res.deck.report.color_identity
+      );
+
+      if (summary.offColorCards.length > 0) {
+        const offCount = summary.offColorCards.length;
+        const offList = summary.offColorCards;
+        const newCmdrs = res.deck.report.commanders;
+        const currentSwitchedText = res.deck.text;
+        toast.warning(
+          `Commander changed to ${nextCommanders.join(" + ")} (${res.deck.report.color_identity || "Colorless"}) — ${offCount} card${offCount === 1 ? "" : "s"} outside new colors.`,
+          {
+            duration: 9000,
+            action: {
+              label: `Cut ${offCount} Off-Color`,
+              onClick: () => {
+                const cutRes = removeCardsFromDeckText(currentSwitchedText, offList, newCmdrs);
+                if (cutRes.removedCopies > 0) {
+                  applyLiveDeckEdit(
+                    cutRes.text,
+                    `Cut ${cutRes.removedCopies} off-color card${cutRes.removedCopies === 1 ? "" : "s"}`
+                  );
+                }
+              },
+            },
+          }
+        );
+      } else {
+        toast.success(`Updated commander to ${nextCommanders.join(" + ")}`, {
+          action: {
+            label: "Undo",
+            onClick: () => {
+              setDeckUndoStack((st) => (st.length > 0 && st[st.length - 1] === prevText ? st.slice(0, -1) : st));
+              setDeckText(prevText);
+              analyzeDeckText(prevText, { silentEdit: true });
+            },
+          },
+        });
+      }
+    },
+    [analyzeDeckText, applyLiveDeckEdit, engine]
   );
 
   const handleSetAsCommander = useCallback(
@@ -2388,6 +2515,9 @@ export function App() {
               deckDiff={deckDiff}
               onResetDeckToBaseline={handleResetDeckToBaseline}
               onUpdateCommanders={handleUpdateCommanders}
+              onFastFixLegality={handleFastFixLegality}
+              onBulkRemoveCards={handleBulkRemoveCards}
+              onDeduplicateCards={handleDeduplicateCards}
               onApplyGapQuery={handleApplyGapQuery}
               onDeckDiscoveryShortcut={handleDeckDiscoveryShortcut}
               onDeckEdhrecShortcut={handleDeckEdhrecShortcut}

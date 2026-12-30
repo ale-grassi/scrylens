@@ -426,6 +426,204 @@ export function buildTcgplayerMassEntryUrl(cards: Array<{ name: string; qty?: nu
   return `https://www.tcgplayer.com/massentry?productline=Magic&c=${encodeURIComponent(encoded)}`;
 }
 
+export interface LegalitySummary {
+  totalIssues: number;
+  colorIdentity: string;
+  offColorCards: string[];
+  nonLegalCards: string[];
+  duplicates: Array<{ name: string; qty: number }>;
+  deckSize: { total: number; diff: number } | null;
+  commanderIssues: string[];
+  missingCards: string[];
+  otherIssues: string[];
+  fixableCount: number;
+}
+
+/**
+ * Parses WASM `legality_issues` + `missing_from_oracle` into structured human-readable buckets
+ * so 65 off-color violations collapse into one clear, actionable group instead of a wall of bullets.
+ */
+export function parseLegalitySummary(
+  legalityIssues: string[],
+  missingFromOracle: string[],
+  colorIdentity: string
+): LegalitySummary {
+  const offColorCards: string[] = [];
+  const nonLegalCards: string[] = [];
+  const duplicates: Array<{ name: string; qty: number }> = [];
+  let deckSize: { total: number; diff: number } | null = null;
+  const commanderIssues: string[] = [];
+  const otherIssues: string[] = [];
+
+  for (const raw of legalityIssues) {
+    const s = raw.trim();
+    if (!s) continue;
+
+    const offM = s.match(/^outside commander color identity \(([^)]+)\):\s*(.+)$/i);
+    if (offM) {
+      offColorCards.push(offM[2].trim());
+      continue;
+    }
+    const nlM = s.match(/^not Commander-legal:\s*(.+)$/i);
+    if (nlM) {
+      nonLegalCards.push(nlM[1].trim());
+      continue;
+    }
+    const dupM = s.match(/^duplicate non-basic card \((\d+)x\):\s*(.+)$/i);
+    if (dupM) {
+      duplicates.push({ qty: parseInt(dupM[1], 10) || 2, name: dupM[2].trim() });
+      continue;
+    }
+    const szM = s.match(/^deck has (\d+) cards\b/i);
+    if (szM) {
+      const total = parseInt(szM[1], 10) || 0;
+      deckSize = { total, diff: total - 100 };
+      continue;
+    }
+    if (/^(no commander found|too many commanders|ineligible commander|duplicate commander|invalid commander pairing)/i.test(s)) {
+      commanderIssues.push(s);
+      continue;
+    }
+    otherIssues.push(s);
+  }
+
+  const missingCards = missingFromOracle.map((m) => m.trim()).filter(Boolean);
+  const fixableCount =
+    offColorCards.length + nonLegalCards.length + duplicates.length + missingCards.length;
+
+  return {
+    totalIssues: legalityIssues.length + missingCards.length,
+    colorIdentity,
+    offColorCards,
+    nonLegalCards,
+    duplicates,
+    deckSize,
+    commanderIssues,
+    missingCards,
+    otherIssues,
+    fixableCount,
+  };
+}
+
+/** Removes all mainboard copies of every listed card name in one pass (never removes commanders). */
+export function removeCardsFromDeckText(
+  deckText: string,
+  cardNames: string[],
+  commanderNames: string[] = []
+): { text: string; removedCopies: number; removedDistinct: number } {
+  const targetKeys = new Set(cardNames.map((n) => cardKey(n)));
+  const cmdKeys = new Set(commanderNames.map((c) => cardKey(c)));
+  const parsed = parseAllDeckLines(deckText);
+  const outLines: string[] = [];
+  let removedCopies = 0;
+  const removedNames = new Set<string>();
+
+  for (const p of parsed) {
+    if (p.isCard && p.section === "mainboard") {
+      const k = cardKey(p.name);
+      if (targetKeys.has(k) && !cmdKeys.has(k)) {
+        removedCopies += p.qty;
+        removedNames.add(k);
+        continue;
+      }
+    }
+    outLines.push(p.raw);
+  }
+
+  return {
+    text: outLines.join("\n").replace(/\n{3,}/g, "\n\n").trim() + "\n",
+    removedCopies,
+    removedDistinct: removedNames.size,
+  };
+}
+
+/** Trims duplicate copies of non-basic singleton cards in mainboard down to 1× each. */
+export function deduplicateDeckText(
+  deckText: string,
+  cardNames: string[],
+  commanderNames: string[] = []
+): { text: string; trimmedCopies: number } {
+  const targetKeys = new Set(cardNames.map((n) => cardKey(n)));
+  const cmdKeys = new Set(commanderNames.map((c) => cardKey(c)));
+  const parsed = parseAllDeckLines(deckText);
+  const seen = new Set<string>();
+  const outLines: string[] = [];
+  let trimmedCopies = 0;
+
+  for (const p of parsed) {
+    if (p.isCard && p.section === "mainboard") {
+      const k = cardKey(p.name);
+      if (targetKeys.has(k)) {
+        if (cmdKeys.has(k) || seen.has(k)) {
+          trimmedCopies += p.qty;
+          continue;
+        }
+        seen.add(k);
+        if (p.qty > 1) {
+          trimmedCopies += p.qty - 1;
+          outLines.push(formatEditedCardLine(1, p.name, p.setPart, p.tags));
+          continue;
+        }
+      }
+    }
+    outLines.push(p.raw);
+  }
+
+  return {
+    text: outLines.join("\n").replace(/\n{3,}/g, "\n\n").trim() + "\n",
+    trimmedCopies,
+  };
+}
+
+/** One-click atomic cleanup for all removable legality violations (off-color, banned, duplicates, unrecognized). */
+export function autoFixLegalityInDeckText(
+  deckText: string,
+  summary: LegalitySummary,
+  commanderNames: string[] = []
+): { text: string; summaryMessage: string; changed: boolean } {
+  let nextText = deckText;
+  const parts: string[] = [];
+
+  if (summary.offColorCards.length > 0) {
+    const r = removeCardsFromDeckText(nextText, summary.offColorCards, commanderNames);
+    if (r.removedCopies > 0) {
+      nextText = r.text;
+      parts.push(`cut ${r.removedCopies} off-color card${r.removedCopies === 1 ? "" : "s"}`);
+    }
+  }
+  if (summary.nonLegalCards.length > 0) {
+    const r = removeCardsFromDeckText(nextText, summary.nonLegalCards, commanderNames);
+    if (r.removedCopies > 0) {
+      nextText = r.text;
+      parts.push(`removed ${r.removedCopies} illegal card${r.removedCopies === 1 ? "" : "s"}`);
+    }
+  }
+  if (summary.missingCards.length > 0) {
+    const r = removeCardsFromDeckText(nextText, summary.missingCards, commanderNames);
+    if (r.removedCopies > 0) {
+      nextText = r.text;
+      parts.push(`removed ${r.removedCopies} unrecognized`);
+    }
+  }
+  if (summary.duplicates.length > 0) {
+    const r = deduplicateDeckText(
+      nextText,
+      summary.duplicates.map((d) => d.name),
+      commanderNames
+    );
+    if (r.trimmedCopies > 0) {
+      nextText = r.text;
+      parts.push(`deduplicated ${r.trimmedCopies} copy${r.trimmedCopies === 1 ? "" : "ies"}`);
+    }
+  }
+
+  const changed = nextText !== deckText;
+  const summaryMessage = parts.length
+    ? `Fast fix applied: ${parts.join(", ")}.`
+    : "No removable legality issues found.";
+  return { text: nextText, summaryMessage, changed };
+}
+
 /** Resolves a Moxfield/Archidekt display tag for a card using custom user tags first, then smart functional role. */
 export function resolveDeckCardTag(
   card: CardHit,

@@ -27,6 +27,7 @@ import {
   Trash2,
   Undo2,
   Upload,
+  Wand2,
   X,
   Zap,
 } from "lucide-react";
@@ -34,6 +35,7 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
@@ -64,6 +66,7 @@ import { TokenCombobox, type ComboOption } from "@/components/TokenCombobox";
 import {
   cardKey,
   cardPriceValue,
+  colorIdentityWithin,
   copyToClipboard,
   decodeDeckFragment,
   formatCardPrice,
@@ -79,6 +82,8 @@ import {
   extractDeckCustomTags,
   formatCardmarketWants,
   formatChangelogText,
+  type LegalitySummary,
+  parseLegalitySummary,
   QUICK_DECK_TAGS,
   resolveDeckCardTag,
 } from "@/lib/deckEdit";
@@ -127,7 +132,13 @@ interface DeckGapsViewProps {
   onToggleCurrency: () => void;
   deckDiff: DeckDiffSummary | null;
   onResetDeckToBaseline: () => void;
-  onUpdateCommanders: (nextCommanders: string[], opts?: { moveOldToMainboard?: boolean }) => void;
+  onUpdateCommanders: (
+    nextCommanders: string[],
+    opts?: { moveOldToMainboard?: boolean; cutOffColor?: boolean }
+  ) => void;
+  onFastFixLegality: (summary: LegalitySummary) => void;
+  onBulkRemoveCards: (cardNames: string[], label: string) => void;
+  onDeduplicateCards: (cardNames: string[]) => void;
   onApplyGapQuery: (q: GapQuerySpec) => void;
   onDeckDiscoveryShortcut: (sortMode: string, newOnly: boolean) => void;
   onDeckEdhrecShortcut: () => void;
@@ -535,10 +546,14 @@ function CommanderPickerPopover({
   commanders: CardHit[];
   mainboard: DeckCardEntry[];
   searchCommanders: (token: string) => Promise<ComboOption[]>;
-  onUpdateCommanders: (nextCommanders: string[], opts?: { moveOldToMainboard?: boolean }) => void;
+  onUpdateCommanders: (
+    nextCommanders: string[],
+    opts?: { moveOldToMainboard?: boolean; cutOffColor?: boolean }
+  ) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [cutOffColor, setCutOffColor] = useState(false);
   const canAddPartner =
     commanders.length === 1 && Boolean(commanders[0]?.is_partner_capable);
   const [mode, setMode] = useState<"replace" | "partner">("replace");
@@ -564,9 +579,9 @@ function CommanderPickerPopover({
     const clean = name.trim();
     if (!clean) return;
     if (mode === "partner" && commanders.length === 1) {
-      onUpdateCommanders([commanders[0].name, clean], { moveOldToMainboard: false });
+      onUpdateCommanders([commanders[0].name, clean], { moveOldToMainboard: false, cutOffColor });
     } else {
-      onUpdateCommanders([clean], { moveOldToMainboard: true });
+      onUpdateCommanders([clean], { moveOldToMainboard: !cutOffColor, cutOffColor });
     }
     setOpen(false);
   };
@@ -616,7 +631,7 @@ function CommanderPickerPopover({
                       size="xs"
                       onClick={() => {
                         const rest = commanders.filter((x) => x.name !== c.name).map((x) => x.name);
-                        onUpdateCommanders(rest, { moveOldToMainboard: true });
+                        onUpdateCommanders(rest, { moveOldToMainboard: true, cutOffColor });
                         setOpen(false);
                       }}
                       className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
@@ -629,7 +644,7 @@ function CommanderPickerPopover({
                       size="xs"
                       onClick={() => {
                         const rest = commanders.filter((x) => x.name !== c.name).map((x) => x.name);
-                        onUpdateCommanders(rest, { moveOldToMainboard: false });
+                        onUpdateCommanders(rest, { moveOldToMainboard: false, cutOffColor });
                         setOpen(false);
                       }}
                       className="h-6 px-1.5 text-[11px] text-rose-600 hover:bg-rose-500/10 hover:text-rose-700 dark:text-rose-400"
@@ -684,6 +699,14 @@ function CommanderPickerPopover({
           ariaLabel="Search legal commanders"
           inputClassName="h-8 text-xs"
         />
+
+        <label className="flex cursor-pointer items-center gap-2 text-[11px] text-muted-foreground hover:text-foreground">
+          <Checkbox
+            checked={cutOffColor}
+            onCheckedChange={(v) => setCutOffColor(v === true)}
+          />
+          <span>Auto-cut cards outside new commander&apos;s colors</span>
+        </label>
 
         {/* Quick-promote eligible legendaries from the 99 */}
         {eligibleFrom99.length > 0 && (
@@ -863,6 +886,9 @@ export function DeckGapsView({
   deckDiff,
   onResetDeckToBaseline,
   onUpdateCommanders,
+  onFastFixLegality,
+  onBulkRemoveCards,
+  onDeduplicateCards,
   onApplyGapQuery,
   onDeckDiscoveryShortcut,
   onDeckEdhrecShortcut,
@@ -885,6 +911,7 @@ export function DeckGapsView({
   const preview = useCardPreview();
 
   const [expandedRole, setExpandedRole] = useState<string | null>(null);
+  const [showAllOffColor, setShowAllOffColor] = useState(false);
   const [showExtraRoles, setShowExtraRoles] = useState(false);
   const [comboTab, setComboTab] = useState<"present" | "conditional" | "one_card_away">("present");
   const [comboSort, setComboSort] = useState<ComboSortMode>("popularity");
@@ -909,6 +936,7 @@ export function DeckGapsView({
     if (committedDeck) {
       setEditorOpen(false);
       setExpandedRole(null);
+      setShowAllOffColor(false);
     }
   }, [committedDeck]);
 
@@ -1584,7 +1612,11 @@ export function DeckGapsView({
   }
 
   const totalManaSources = rep.composition.lands + rep.composition.mdfc_lands;
-  const hasLegalityIssues = rep.legality_issues.length > 0 || rep.missing_from_oracle.length > 0;
+  const legalitySummary = useMemo(
+    () => parseLegalitySummary(rep.legality_issues, rep.missing_from_oracle, rep.color_identity),
+    [rep.legality_issues, rep.missing_from_oracle, rep.color_identity]
+  );
+  const hasLegalityIssues = legalitySummary.totalIssues > 0;
   const commanderShortNames = rep.commanders.map((c) => c.split(",")[0].split(" // ")[0]).join(" / ");
 
   return (
@@ -1768,10 +1800,21 @@ export function DeckGapsView({
                 {/* Concise status pills (full Bracket & Game Changer details live once in Overview Bracket card! Opus 3.4) */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   {hasLegalityIssues ? (
-                    <ToneBadge tone="rose" className="gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium">
-                      <AlertTriangle className="size-3" />
-                      {rep.legality_issues.length + rep.missing_from_oracle.length} Legality Issue(s)
-                    </ToneBadge>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        document.getElementById("legality-issues-card")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                      }}
+                      title="Jump to legality breakdown and fast-fix actions"
+                      className="cursor-pointer focus-visible:outline-none"
+                    >
+                      <ToneBadge tone="rose" className="gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium hover:bg-rose-500/25">
+                        <AlertTriangle className="size-3" />
+                        {legalitySummary.offColorCards.length > 0 && legalitySummary.totalIssues > 1
+                          ? `${legalitySummary.offColorCards.length} Off-Color · ${legalitySummary.totalIssues} Issues`
+                          : `${legalitySummary.totalIssues} Legality ${legalitySummary.totalIssues === 1 ? "Issue" : "Issues"}`}
+                      </ToneBadge>
+                    </button>
                   ) : (
                     <ToneBadge tone="emerald" className="gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium">
                       <CheckCircle2 className="size-3" />
@@ -1912,17 +1955,289 @@ export function DeckGapsView({
         </CardContent>
       </Card>
 
-      {/* Legality Issues Alert (only rendered when there are actual problems) */}
+      {/* Grouped, Human-Readable Legality Panel with 1-Click Fast Fixes */}
       {hasLegalityIssues && (
-        <div className="space-y-1 rounded-lg border border-destructive/40 bg-destructive/10 p-3.5 text-sm text-destructive dark:text-rose-300">
-          <p className="font-semibold">Legality Issues</p>
-          {rep.legality_issues.map((iss, i) => (
-            <p key={i} className="text-xs">• {iss}</p>
-          ))}
-          {rep.missing_from_oracle.length > 0 && (
-            <p className="text-xs">• Unrecognized cards: {rep.missing_from_oracle.join(", ")}</p>
-          )}
-        </div>
+        <Card id="legality-issues-card" className="border-rose-500/40 bg-rose-500/[0.06]">
+          <CardContent className="space-y-3 p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <AlertTriangle className="size-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                  <h2 className="text-sm font-semibold text-foreground">
+                    Deck Legality ({legalitySummary.totalIssues} {legalitySummary.totalIssues === 1 ? "issue" : "issues"})
+                  </h2>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {legalitySummary.offColorCards.length > 0
+                    ? `Commander rules restrict all 99 cards to your commander's color identity (${rep.color_identity || "Colorless"}). Changing commanders changed allowed colors — cut the off-color cards below, then fill open slots with upgrades.`
+                    : legalitySummary.deckSize && legalitySummary.deckSize.diff < 0
+                    ? `Your deck is ${Math.abs(legalitySummary.deckSize.diff)} card${Math.abs(legalitySummary.deckSize.diff) === 1 ? "" : "s"} short of 100 — use Find Upgrades to fill open slots in your commander's colors.`
+                    : "Review the Commander format violations below or apply a 1-click fast fix (with Undo)."}
+                </p>
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                {legalitySummary.fixableCount > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => onFastFixLegality(legalitySummary)}
+                    className="h-8 gap-1.5 text-xs"
+                  >
+                    <Wand2 className="size-3.5" />
+                    {legalitySummary.offColorCards.length === legalitySummary.fixableCount
+                      ? `Fast Fix: Cut ${legalitySummary.offColorCards.length} Off-Color`
+                      : `Fast Fix (${legalitySummary.fixableCount})`}
+                  </Button>
+                )}
+                {legalitySummary.deckSize && legalitySummary.deckSize.diff < 0 && legalitySummary.offColorCards.length === 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => onDeckDiscoveryShortcut("rrf", false)}
+                    className="h-8 gap-1.5 text-xs"
+                  >
+                    <Sparkles className="size-3.5" />
+                    Fill {Math.abs(legalitySummary.deckSize.diff)} Open Slots
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            <div className="divide-y divide-border/70 rounded-lg border border-border/70 bg-background/60">
+              {/* 1. Off-Color Cards Bucket */}
+              {legalitySummary.offColorCards.length > 0 && (
+                <div className="space-y-2 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <ToneBadge tone="rose" className="px-1.5 py-0.5 text-[10px] font-semibold">
+                        {legalitySummary.offColorCards.length} Off-Color
+                      </ToneBadge>
+                      <span className="font-medium text-foreground">
+                        Cards outside commander color identity
+                      </span>
+                      <ManaSymbols
+                        text={(rep.color_identity || "C").split("").map((c) => `{${c}}`).join("")}
+                        className="text-xs"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {legalitySummary.offColorCards.length > 6 && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => setShowAllOffColor((v) => !v)}
+                          className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                        >
+                          {showAllOffColor ? "Hide list" : `Show all ${legalitySummary.offColorCards.length}`}
+                          {showAllOffColor ? <ChevronUp className="size-3" /> : <ChevronDown className="size-3" />}
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() =>
+                          onBulkRemoveCards(
+                            legalitySummary.offColorCards,
+                            `Cut ${legalitySummary.offColorCards.length} off-color card${legalitySummary.offColorCards.length === 1 ? "" : "s"}`
+                          )
+                        }
+                        className="h-7 gap-1 border-rose-500/45 px-2.5 text-xs text-rose-700 hover:bg-rose-500/15 hover:text-rose-800 dark:text-rose-300"
+                      >
+                        <Trash2 className="size-3" />
+                        Cut {legalitySummary.offColorCards.length} Off-Color
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 text-xs">
+                    {(showAllOffColor
+                      ? legalitySummary.offColorCards
+                      : legalitySummary.offColorCards.slice(0, 6)
+                    ).map((nm, idx) => (
+                      <Badge key={nm} variant="outline" className="h-5 rounded-md px-2 text-[11px] font-normal">
+                        <CardName
+                          name={nm}
+                          onInspect={() => onInspectRoleCards(legalitySummary.offColorCards, idx, null)}
+                        />
+                      </Badge>
+                    ))}
+                    {!showAllOffColor && legalitySummary.offColorCards.length > 6 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllOffColor(true)}
+                        className="rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                      >
+                        +{legalitySummary.offColorCards.length - 6} more…
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* 2. Banned / Non-Commander-Legal Bucket */}
+              {legalitySummary.nonLegalCards.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 text-xs">
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                    <ToneBadge tone="rose" className="px-1.5 py-0.5 text-[10px] font-semibold">
+                      {legalitySummary.nonLegalCards.length} Not Legal
+                    </ToneBadge>
+                    <span className="font-medium text-foreground">Banned or non-Commander-legal:</span>
+                    {legalitySummary.nonLegalCards.map((nm) => (
+                      <Badge key={nm} variant="outline" className="h-5 px-2 text-[11px] font-normal">
+                        {nm}
+                      </Badge>
+                    ))}
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() =>
+                      onBulkRemoveCards(
+                        legalitySummary.nonLegalCards,
+                        `Removed ${legalitySummary.nonLegalCards.length} non-legal card${legalitySummary.nonLegalCards.length === 1 ? "" : "s"}`
+                      )
+                    }
+                    className="h-7 shrink-0 gap-1 px-2.5 text-xs"
+                  >
+                    <Trash2 className="size-3" />
+                    Remove Illegal
+                  </Button>
+                </div>
+              )}
+
+              {/* 3. Duplicate Non-Basic Bucket */}
+              {legalitySummary.duplicates.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 text-xs">
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                    <ToneBadge tone="amber" className="px-1.5 py-0.5 text-[10px] font-semibold">
+                      {legalitySummary.duplicates.length} Duplicate{legalitySummary.duplicates.length === 1 ? "" : "s"}
+                    </ToneBadge>
+                    <span className="font-medium text-foreground">Singleton violation (max 1 copy):</span>
+                    {legalitySummary.duplicates.map((d) => (
+                      <Badge key={d.name} variant="outline" className="h-5 px-2 font-mono text-[11px] font-normal">
+                        {d.qty}× {d.name}
+                      </Badge>
+                    ))}
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => onDeduplicateCards(legalitySummary.duplicates.map((d) => d.name))}
+                    className="h-7 shrink-0 gap-1 px-2.5 text-xs"
+                  >
+                    Keep 1× Each
+                  </Button>
+                </div>
+              )}
+
+              {/* 4. Unrecognized Cards Bucket */}
+              {legalitySummary.missingCards.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 text-xs">
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                    <ToneBadge tone="amber" className="px-1.5 py-0.5 text-[10px] font-semibold">
+                      {legalitySummary.missingCards.length} Unrecognized
+                    </ToneBadge>
+                    <span className="text-muted-foreground">
+                      {legalitySummary.missingCards.join(", ")}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => setEditorOpen(true)}
+                      className="h-7 px-2 text-xs"
+                    >
+                      Edit Text
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() =>
+                        onBulkRemoveCards(
+                          legalitySummary.missingCards,
+                          `Removed ${legalitySummary.missingCards.length} unrecognized card${legalitySummary.missingCards.length === 1 ? "" : "s"}`
+                        )
+                      }
+                      className="h-7 gap-1 px-2.5 text-xs"
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {/* 5. Commander Pairing / Eligibility Bucket */}
+              {legalitySummary.commanderIssues.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 text-xs">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-1.5 font-medium text-foreground">
+                      <ToneBadge tone="rose" className="px-1.5 py-0.5 text-[10px] font-semibold">
+                        Commander
+                      </ToneBadge>
+                      <span>{legalitySummary.commanderIssues.join(" · ")}</span>
+                    </div>
+                  </div>
+                  <span className="text-[11px] text-muted-foreground">
+                    Use <strong>Change Commander</strong> above to fix.
+                  </span>
+                </div>
+              )}
+
+              {/* 6. Deck Size (Over / Under 100) */}
+              {legalitySummary.deckSize && (
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ToneBadge tone="amber" className="px-1.5 py-0.5 font-mono text-[10px] font-semibold">
+                      {legalitySummary.deckSize.total} / 100
+                    </ToneBadge>
+                    <span className="text-foreground">
+                      {legalitySummary.deckSize.diff > 0
+                        ? `${legalitySummary.deckSize.diff} card${legalitySummary.deckSize.diff === 1 ? "" : "s"} over the 100-card Commander limit.`
+                        : `${Math.abs(legalitySummary.deckSize.diff)} open slot${Math.abs(legalitySummary.deckSize.diff) === 1 ? "" : "s"} remaining to reach 100 cards.`}
+                    </span>
+                  </div>
+                  {legalitySummary.deckSize.diff < 0 ? (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => onDeckDiscoveryShortcut("rrf", false)}
+                      className="h-7 shrink-0 gap-1 px-2.5 text-xs"
+                    >
+                      <Sparkles className="size-3" />
+                      Find Upgrades to Fill
+                    </Button>
+                  ) : activeSection !== "cards" ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => onSectionChange("cards")}
+                      className="h-7 shrink-0 px-2.5 text-xs"
+                    >
+                      Open Decklist to Cut
+                    </Button>
+                  ) : null}
+                </div>
+              )}
+
+              {/* Fallback any uncategorized issues */}
+              {legalitySummary.otherIssues.map((iss, i) => (
+                <div key={i} className="p-3 text-xs text-rose-700 dark:text-rose-300">
+                  • {iss}
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
       )}
 
       {/* SECTION 1: OVERVIEW */}
@@ -2507,6 +2822,10 @@ export function DeckGapsView({
                       const flatIdx = groupedDeckSections.flatCards.findIndex((c) => c.name === entry.card.name);
                       const mdfc = isMdfcLand(entry.card);
                       const isCmdr = commanderKeySet.has(cardKey(entry.card.name));
+                      const isOffColor =
+                        !isCmdr &&
+                        Boolean(rep.color_identity) &&
+                        !colorIdentityWithin(entry.card.color_identity, rep.color_identity);
                       const rec = getRecord(entry.card.name);
                       const isSaved = Boolean(rec && (rec.decision === "keep" || rec.decision === "spare"));
                       const customTag = customTagsByCard.get(cardKey(entry.card.name))?.[0] || "";
@@ -2541,6 +2860,16 @@ export function DeckGapsView({
                                 <span className="font-mono font-semibold text-muted-foreground">{entry.qty}×</span>
                               )}
                               <span className="truncate font-medium text-foreground">{entry.card.name}</span>
+                              {isOffColor && (
+                                <CardSignalBadge
+                                  tone="gameChanger"
+                                  appearance="surface"
+                                  title={`Color identity ${entry.card.color_identity || "C"} is outside your commander's ${rep.color_identity} identity`}
+                                  className="px-1 py-0.5 text-[9px]"
+                                >
+                                  Off-color
+                                </CardSignalBadge>
+                              )}
                               {isSaved && (
                                 <CardSignalBadge tone="saved" appearance="surface" className="px-1 py-0.5 text-[9px]">
                                   Saved
