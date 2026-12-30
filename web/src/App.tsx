@@ -42,6 +42,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Toaster } from "@/components/ui/sonner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -385,6 +386,15 @@ export function App() {
   // Deck state + local multi-deck library
   const [deckText, setDeckText] = useState("");
   const [committedDeck, setCommittedDeck] = useState<CommittedDeck | null>(null);
+  const [restoringDeck, setRestoringDeck] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    if (window.location.hash.startsWith("#deck=")) return true;
+    try {
+      return Boolean((localStorage.getItem(LAST_DECK_KEY) || "").trim());
+    } catch {
+      return false;
+    }
+  });
   const [savedDecks, setSavedDecks] = useState<SavedDeckEntry[]>(loadDeckLibrary);
   const [activeDeckId, setActiveDeckId] = useState<string | null>(null);
   const [deckCombos, setDeckCombos] = useState<DeckCombosReport | null>(null);
@@ -905,57 +915,67 @@ export function App() {
     [analyzeDeckText, engine]
   );
 
+  // If the card pack fails to load before boot completes, release the restoring skeleton so errors are visible
+  useEffect(() => {
+    if (engine.status === "error") setRestoringDeck(false);
+  }, [engine.status]);
+
   // Initial boot once WASM is ready (runs ONCE per page load; restores URL hash OR last saved local deck!)
   useEffect(() => {
     if (engine.readyCount === 0 || initialBootDoneRef.current) return;
     initialBootDoneRef.current = true;
 
     (async () => {
-      const { next, explicitTab, legacyTagsOpen, simParam, viewParam } = readStateFromUrl();
-      if (draftQ.trim() && !next.q) next.q = draftQ.trim();
-      if (draftName.trim() && !next.name) next.name = draftName.trim();
+      try {
+        const { next, explicitTab, legacyTagsOpen, simParam, viewParam } = readStateFromUrl();
+        if (draftQ.trim() && !next.q) next.q = draftQ.trim();
+        if (draftName.trim() && !next.name) next.name = draftName.trim();
 
-      if (viewParam) setViewMode(viewParam);
-      if (simParam && next.like.length === 0) {
-        next.like = splitList(simParam, ";");
-      }
-      if (legacyTagsOpen) {
-        setTagsDialogOpen(true);
-      }
-      setSearchState(next);
-      syncDraftsFromState(next);
-
-      const hashRes = await loadDeckFromHash({ switchTab: !explicitTab, force: true });
-      let restoredDeck = hashRes.deck;
-      if (!hashRes.attempted) {
-        try {
-          const savedDeck = localStorage.getItem(LAST_DECK_KEY) || "";
-          if (savedDeck.trim()) {
-            setDeckText(savedDeck);
-            const r = await analyzeDeckText(savedDeck, { fromHash: true });
-            if (r.ok) restoredDeck = r.deck;
-          }
-        } catch {
-          // ignore storage errors
+        if (viewParam) setViewMode(viewParam);
+        if (simParam && next.like.length === 0) {
+          next.like = splitList(simParam, ";");
         }
-      }
-      const targetTab: TabId = explicitTab ?? "overview";
-      setActiveTab(targetTab);
+        if (legacyTagsOpen) {
+          setTagsDialogOpen(true);
+        }
+        setSearchState(next);
+        syncDraftsFromState(next);
 
-      if (restoredDeck) {
-        const bracketLevel = restoredDeck.report.bracket?.level ?? 2;
-        const bootSearch: SearchState =
-          !window.location.search && !next.q && next.tags.length === 0
-            ? { ...next, noGc: bracketLevel < 4, noLands: true, useDeck: true }
-            : { ...next, useDeck: true };
-        setSearchState(bootSearch);
-        syncDraftsFromState(bootSearch);
-        await executeDiscover(bootSearch, DISCOVER_PAGE_SIZE, {
-          clearError: !(hashRes.attempted && !hashRes.ok),
-          deckOverride: restoredDeck,
-        });
-        // Silently load our custom built-in Synergy-192 v3 model in the background
-        engine.loadSynergyBackground();
+        const hashRes = await loadDeckFromHash({ switchTab: !explicitTab, force: true });
+        let restoredDeck = hashRes.deck;
+        if (!hashRes.attempted) {
+          try {
+            const savedDeck = localStorage.getItem(LAST_DECK_KEY) || "";
+            if (savedDeck.trim()) {
+              setDeckText(savedDeck);
+              const r = await analyzeDeckText(savedDeck, { fromHash: true });
+              if (r.ok) restoredDeck = r.deck;
+            }
+          } catch {
+            // ignore storage errors
+          }
+        }
+        const targetTab: TabId = explicitTab ?? "overview";
+        setActiveTab(targetTab);
+        setRestoringDeck(false);
+
+        if (restoredDeck) {
+          const bracketLevel = restoredDeck.report.bracket?.level ?? 2;
+          const bootSearch: SearchState =
+            !window.location.search && !next.q && next.tags.length === 0
+              ? { ...next, noGc: bracketLevel < 4, noLands: true, useDeck: true }
+              : { ...next, useDeck: true };
+          setSearchState(bootSearch);
+          syncDraftsFromState(bootSearch);
+          await executeDiscover(bootSearch, DISCOVER_PAGE_SIZE, {
+            clearError: !(hashRes.attempted && !hashRes.ok),
+            deckOverride: restoredDeck,
+          });
+          // Silently load our custom built-in Synergy-192 v3 model in the background
+          engine.loadSynergyBackground();
+        }
+      } finally {
+        setRestoringDeck(false);
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1860,8 +1880,8 @@ export function App() {
               </span>
             </div>
 
-            {/* Single-Row 4-Tab Deck Studio Navigation (appears cleanly once a Commander deck is loaded!) */}
-            {committedDeck && (
+            {/* Single-Row 4-Tab Deck Studio Navigation (skeleton while restoring a saved deck so header never jumps!) */}
+            {committedDeck ? (
               <TabsList className="order-3 grid w-full grid-cols-4 sm:order-2 sm:w-auto">
                 <TabsTrigger value="overview" data-tab="overview" className="px-2.5 text-xs sm:px-3.5 sm:text-sm">
                   Overview
@@ -1890,7 +1910,9 @@ export function App() {
                   <span className="sm:hidden">Upgrades</span>
                 </TabsTrigger>
               </TabsList>
-            )}
+            ) : restoringDeck ? (
+              <Skeleton className="order-3 h-9 w-full rounded-lg sm:order-2 sm:w-[340px]" />
+            ) : null}
 
             {/* Right actions */}
             <div className="order-2 flex items-center gap-1.5 sm:order-3">
@@ -1904,7 +1926,7 @@ export function App() {
                 className="h-8 gap-1.5 px-2.5"
               >
                 <Bot className="size-3.5 text-primary" />
-                <span className="hidden sm:inline">{committedDeck ? "Ask AI" : "AI / MCP"}</span>
+                <span className="hidden sm:inline">{committedDeck || restoringDeck ? "Ask AI" : "AI / MCP"}</span>
                 <span className="sm:hidden">AI</span>
               </Button>
               <Button
@@ -2030,9 +2052,42 @@ export function App() {
 
         {/* Main Full-Width Content */}
         <main className="w-full flex-1 px-3 py-4 sm:px-6 sm:py-5 lg:px-8">
-          {/* LANDING GATE (when no deck loaded) OR DECK OVERVIEW / DECKLIST / COMBOS */}
-          {(!committedDeck || activeTab !== "upgrades") && (
-            <DeckGapsView
+          {/* SMOOTH RESTORE SKELETON (when a saved deck or #deck= share link is booting — never flashes "Load Your Decklist"!) */}
+          {!committedDeck && restoringDeck ? (
+            <div className="space-y-4" aria-busy="true" aria-live="polite">
+              <Card className="p-4 sm:p-5">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-3.5">
+                    <Skeleton className="mtg-card-radius aspect-[488/680] w-16 sm:w-[74px]" />
+                    <div className="space-y-2">
+                      <Skeleton className="h-6 w-56 sm:w-80" />
+                      <div className="flex items-center gap-2">
+                        <Skeleton className="h-5 w-28 rounded-full" />
+                        <Skeleton className="h-5 w-32 rounded-full" />
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <Loader2 className="size-3.5 animate-spin text-primary" />
+                    <span>{engine.isReady ? "Analyzing your deck…" : engine.statusText || "Loading card database…"}</span>
+                  </div>
+                </div>
+                <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                  {Array.from({ length: 4 }).map((_, i) => (
+                    <Skeleton key={i} className="h-20 rounded-lg" />
+                  ))}
+                </div>
+              </Card>
+              <Card className="space-y-3 p-4 sm:p-5">
+                <Skeleton className="h-5 w-48" />
+                <Skeleton className="h-4 w-full max-w-2xl" />
+                <Skeleton className="h-4 w-3/4 max-w-xl" />
+              </Card>
+            </div>
+          ) : (
+            /* LANDING GATE (when no deck loaded) OR DECK OVERVIEW / DECKLIST / COMBOS */
+            (!committedDeck || activeTab !== "upgrades") && (
+              <DeckGapsView
               activeSection={activeTab === "cards" || activeTab === "combos" ? activeTab : "overview"}
               onSectionChange={(sec) => handleTabChange(sec)}
               editorOpen={deckEditorOpen}
@@ -2077,6 +2132,7 @@ export function App() {
               canUndoDeckEdit={deckUndoStack.length > 0}
               searchCardNames={searchCardNamesCombo}
             />
+            )
           )}
 
           {/* FIND UPGRADES TAB (Always deck-matched with Synergy-192, commander colors locked, current cards hidden!) */}
