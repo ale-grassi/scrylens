@@ -229,7 +229,7 @@ export function CardDetailModal({
                     <div
                       className={cn(
                         CARD_OVERLAY_BAR_BASE_CLS,
-                        "flex-row items-center justify-center rounded-b-xl px-3 [@media(hover:none)]:translate-y-0 [@media(hover:none)]:opacity-100"
+                        "flex-row items-center justify-center rounded-b-xl px-3 [@media(pointer:coarse)]:translate-y-0 [@media(pointer:coarse)]:opacity-100"
                       )}
                     >
                       <Button
@@ -477,7 +477,7 @@ export function CardDetailModal({
               <div
                 className={cn(
                   CARD_OVERLAY_BAR_BASE_CLS,
-                  "flex-row items-center justify-center gap-2 rounded-b-2xl px-4 pb-3 [@media(hover:none)]:translate-y-0 [@media(hover:none)]:opacity-100"
+                  "flex-row items-center justify-center gap-2 rounded-b-2xl px-4 pb-3 [@media(pointer:coarse)]:translate-y-0 [@media(pointer:coarse)]:opacity-100"
                 )}
               >
                 {hasBackFace && (

@@ -68,18 +68,13 @@ function GridCardTile({
     >
       {/* Resting bottom-edge signals ONLY when high-signal metadata or Saved state exists */}
       {hasRestingSignals && (
-        <div
-          className={cn(
-            CARD_RESTING_STRIP_CLS,
-            hasBackFace ? "[@media(hover:none)]:pr-16" : "[@media(hover:none)]:pr-10"
-          )}
-        >
+        <div className={CARD_RESTING_STRIP_CLS}>
           <CardSignalBadges card={card} inDeck={inDeck} isSaved={isSaved} includeSaved appearance="glass" />
         </div>
       )}
 
-      {/* Desktop hover / focus-within glass overlay (hidden completely at rest!) */}
-      <div className={cn(CARD_OVERLAY_BAR_BASE_CLS, "rounded-b-xl [@media(hover:none)]:hidden")}>
+      {/* Hover / focus-within glass overlay (completely hidden at rest for pure full-bleed card art!) */}
+      <div className={cn(CARD_OVERLAY_BAR_BASE_CLS, "rounded-b-xl")}>
         {hasSignalBadges && (
           <div className="pointer-events-auto flex flex-wrap gap-1">
             <CardSignalBadges card={card} inDeck={inDeck} appearance="glass" />
@@ -106,19 +101,6 @@ function GridCardTile({
             <CardFlipButton cardName={card.name} flipped={back} onToggleFlip={() => setBack((b) => !b)} layout="icon" />
           )}
         </div>
-      </div>
-
-      {/* Touch-only subtle corner quick-actions (keeps mobile cards full-bleed while preserving 1-tap Save & Flip) */}
-      <div className="hidden items-center gap-1 [@media(hover:none)]:absolute [@media(hover:none)]:right-1.5 [@media(hover:none)]:bottom-1.5 [@media(hover:none)]:z-20 [@media(hover:none)]:flex">
-        {hasBackFace && (
-          <CardFlipButton
-            cardName={card.name}
-            flipped={back}
-            onToggleFlip={() => setBack((b) => !b)}
-            layout="touch-circle"
-          />
-        )}
-        <SaveCardButton card={card} isSaved={isSaved} onToggleSave={onToggleSave} appearance="touch-circle" />
       </div>
     </FlipCardArt>
   );

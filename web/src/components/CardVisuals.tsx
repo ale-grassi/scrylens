@@ -17,7 +17,7 @@ export const CARD_OVERLAY_BAR_BASE_CLS =
   "pointer-events-none absolute inset-x-0 bottom-0 z-20 flex translate-y-1 flex-col gap-1.5 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-2.5 pb-2.5 pt-10 opacity-0 transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:translate-y-0 group-focus-within:opacity-100";
 
 export const CARD_RESTING_STRIP_CLS =
-  "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end gap-1 rounded-b-xl bg-gradient-to-t from-black/80 via-black/35 to-transparent px-2 pb-1.5 pt-6 transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0";
+  "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end gap-1 rounded-b-xl bg-gradient-to-t from-black/80 via-black/30 to-transparent px-1.5 pb-1.5 pt-5 transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0";
 
 export type CardSignalTone =
   | "saved"
@@ -214,36 +214,11 @@ export function SaveCardButton({
   card: CardHit;
   isSaved: boolean;
   onToggleSave: (card: CardHit) => void;
-  appearance?: "outline" | "glass" | "touch-circle";
+  appearance?: "outline" | "glass";
   className?: string;
 }) {
   const label = isSaved ? `Remove ${card.name} from Saved` : `Save ${card.name}`;
   const title = isSaved ? label : `Save ${card.name} to your Saved list`;
-
-  if (appearance === "touch-circle") {
-    return (
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-xs"
-        title={title}
-        aria-label={label}
-        aria-pressed={isSaved}
-        data-dec="keep"
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggleSave(card);
-        }}
-        className={cn(
-          "size-7 rounded-full active:scale-95",
-          isSaved ? CARD_GLASS_BTN_SAVED_CLS : CARD_GLASS_BTN_CLS,
-          className
-        )}
-      >
-        {isSaved ? <BookmarkCheck className="size-3.5" /> : <Bookmark className="size-3.5" />}
-      </Button>
-    );
-  }
 
   if (appearance === "glass") {
     return (
@@ -311,7 +286,7 @@ export function CardFlipButton({
   cardName: string;
   flipped: boolean;
   onToggleFlip: () => void;
-  layout?: "icon" | "label" | "touch-circle";
+  layout?: "icon" | "label";
   label?: string;
   title?: string;
   className?: string;
@@ -319,26 +294,6 @@ export function CardFlipButton({
   const defaultTitle = flipped
     ? `Flip ${cardName} to front face`
     : `Flip ${cardName} to back face`;
-
-  if (layout === "touch-circle") {
-    return (
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-xs"
-        title={title || defaultTitle}
-        aria-label={defaultTitle}
-        aria-pressed={flipped}
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggleFlip();
-        }}
-        className={cn("size-7 rounded-full active:scale-95", CARD_GLASS_BTN_CLS, className)}
-      >
-        <RotateCw className={cn("size-3.5 transition-transform duration-300", flipped && "rotate-180")} />
-      </Button>
-    );
-  }
 
   if (layout === "label") {
     return (

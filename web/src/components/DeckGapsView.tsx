@@ -352,30 +352,20 @@ function VisualDeckCardTile({
       )}
 
       {hasBackFace && (
-        <>
-          <div
-            className={cn(
-              CARD_OVERLAY_BAR_BASE_CLS,
-              "flex-row justify-center rounded-b-xl [@media(hover:none)]:hidden"
-            )}
-          >
-            <CardFlipButton
-              cardName={card.name}
-              flipped={back}
-              onToggleFlip={() => setBack((b) => !b)}
-              layout="label"
-              className="pointer-events-auto"
-            />
-          </div>
-          <div className="hidden [@media(hover:none)]:absolute [@media(hover:none)]:right-1.5 [@media(hover:none)]:bottom-1.5 [@media(hover:none)]:z-20 [@media(hover:none)]:flex">
-            <CardFlipButton
-              cardName={card.name}
-              flipped={back}
-              onToggleFlip={() => setBack((b) => !b)}
-              layout="touch-circle"
-            />
-          </div>
-        </>
+        <div
+          className={cn(
+            CARD_OVERLAY_BAR_BASE_CLS,
+            "flex-row justify-center rounded-b-xl [@media(pointer:coarse)]:translate-y-0 [@media(pointer:coarse)]:opacity-100"
+          )}
+        >
+          <CardFlipButton
+            cardName={card.name}
+            flipped={back}
+            onToggleFlip={() => setBack((b) => !b)}
+            layout="label"
+            className="pointer-events-auto"
+          />
+        </div>
       )}
     </FlipCardArt>
   );
