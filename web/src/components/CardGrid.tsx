@@ -11,6 +11,7 @@ import {
   CARD_RESTING_STRIP_CLS,
   CardFlipButton,
   CardSignalBadges,
+  DeckToggleButton,
   FlipCardArt,
   hasCardSignalBadges,
   SaveCardButton,
@@ -22,31 +23,51 @@ import { cn } from "@/lib/utils";
 
 export { SaveCardButton };
 
-/** Unified responsive full-width grid for readable card images across Discover and My Deck Visual view. */
+/** Unified responsive full-width grid for readable card images across Discover and Decklist Visual view. */
 export const UNIFIED_CARD_GRID_CLS =
   "grid grid-cols-2 gap-3.5 sm:grid-cols-[repeat(auto-fill,minmax(240px,1fr))]";
 
-function GridCardTile({
+/**
+ * Unified full-bleed MTG card tile shared across BOTH Find Upgrades and Decklist Grid view.
+ * Always exposes the same 3 core controls on hover: Similar, Save, and +Deck / -Deck (+ Flip on DFCs).
+ */
+export function GridCardTile({
   card,
   index,
   isSaved,
   inDeck,
+  hideInDeckBadge = false,
+  isCommander = false,
+  qty,
+  customTag,
   onOpen,
   onSimilar,
   onToggleSave,
+  onAddToDeck,
+  onRemoveFromDeck,
 }: {
   card: CardHit;
   index: number;
   isSaved: boolean;
   inDeck: boolean;
+  hideInDeckBadge?: boolean;
+  isCommander?: boolean;
+  qty?: number;
+  customTag?: string;
   onOpen: (index: number, trigger: HTMLElement | null) => void;
   onSimilar: (cardName: string) => void;
   onToggleSave: (card: CardHit) => void;
+  onAddToDeck?: (card: CardHit) => void;
+  onRemoveFromDeck?: (card: CardHit) => void;
 }) {
   const [back, setBack] = useState(false);
 
   const hasBackFace = Boolean(card.back_image_url);
-  const hasSignalBadges = hasCardSignalBadges(card, inDeck);
+  const hasSignalBadges = hasCardSignalBadges(card, inDeck, {
+    qty,
+    customTag,
+    hideInDeck: hideInDeckBadge,
+  });
   const hasRestingSignals = hasSignalBadges || isSaved;
 
   return (
@@ -69,18 +90,34 @@ function GridCardTile({
       {/* Resting bottom-edge signals ONLY when high-signal metadata or Saved state exists */}
       {hasRestingSignals && (
         <div className={CARD_RESTING_STRIP_CLS}>
-          <CardSignalBadges card={card} inDeck={inDeck} isSaved={isSaved} includeSaved appearance="glass" />
+          <CardSignalBadges
+            card={card}
+            inDeck={inDeck}
+            hideInDeck={hideInDeckBadge}
+            qty={qty}
+            customTag={customTag}
+            isSaved={isSaved}
+            includeSaved
+            appearance="glass"
+          />
         </div>
       )}
 
-      {/* Hover / focus-within glass overlay (completely hidden at rest for pure full-bleed card art!) */}
+      {/* Hover / focus-visible glass overlay (completely hidden at rest!) */}
       <div className={cn(CARD_OVERLAY_BAR_BASE_CLS, "rounded-b-xl")}>
         {hasSignalBadges && (
           <div className="pointer-events-auto flex flex-wrap gap-1">
-            <CardSignalBadges card={card} inDeck={inDeck} appearance="glass" />
+            <CardSignalBadges
+              card={card}
+              inDeck={inDeck}
+              hideInDeck={hideInDeckBadge}
+              qty={qty}
+              customTag={customTag}
+              appearance="glass"
+            />
           </div>
         )}
-        <div className="pointer-events-auto flex items-center gap-1.5">
+        <div className="pointer-events-auto flex items-center gap-1">
           <Button
             type="button"
             variant="ghost"
@@ -89,14 +126,23 @@ function GridCardTile({
             aria-label={`Find cards similar to ${card.name}`}
             onClick={(e) => {
               e.stopPropagation();
+              if (e.detail > 0) e.currentTarget.blur();
               onSimilar(card.name);
             }}
-            className={cn("h-7 flex-1 gap-1 px-2 text-[11px] font-medium", CARD_GLASS_BTN_CLS)}
+            className={cn("h-7 flex-1 gap-1 px-1.5 text-[11px] font-medium", CARD_GLASS_BTN_CLS)}
           >
             <Sparkles className="size-3" />
             <span>Similar</span>
           </Button>
           <SaveCardButton card={card} isSaved={isSaved} onToggleSave={onToggleSave} appearance="glass" />
+          <DeckToggleButton
+            card={card}
+            inDeck={inDeck}
+            isCommander={isCommander}
+            onAddToDeck={onAddToDeck}
+            onRemoveFromDeck={onRemoveFromDeck}
+            appearance="glass"
+          />
           {hasBackFace && (
             <CardFlipButton cardName={card.name} flipped={back} onToggleFlip={() => setBack((b) => !b)} layout="icon" />
           )}
@@ -106,23 +152,35 @@ function GridCardTile({
   );
 }
 
-function ListCardRow({
+export function ListCardRow({
   card,
   index,
   isSaved,
   inDeck,
+  hideInDeckBadge = false,
+  isCommander = false,
+  qty,
+  customTag,
   onOpen,
   onSimilar,
   onToggleSave,
+  onAddToDeck,
+  onRemoveFromDeck,
   onAddTag,
 }: {
   card: CardHit;
   index: number;
   isSaved: boolean;
   inDeck: boolean;
+  hideInDeckBadge?: boolean;
+  isCommander?: boolean;
+  qty?: number;
+  customTag?: string;
   onOpen: (index: number, trigger: HTMLElement | null) => void;
   onSimilar: (cardName: string) => void;
   onToggleSave: (card: CardHit) => void;
+  onAddToDeck?: (card: CardHit) => void;
+  onRemoveFromDeck?: (card: CardHit) => void;
   onAddTag: (slug: string) => void;
 }) {
   const preview = useCardPreview();
@@ -183,7 +241,14 @@ function ListCardRow({
           </button>
           <ManaSymbols text={card.mana_cost} className="text-sm" />
           <span className="text-xs text-muted-foreground">{metaBits.join(" · ")}</span>
-          <CardSignalBadges card={card} inDeck={inDeck} appearance="surface" />
+          <CardSignalBadges
+            card={card}
+            inDeck={inDeck}
+            hideInDeck={hideInDeckBadge}
+            qty={qty}
+            customTag={customTag}
+            appearance="surface"
+          />
           {matchLabel && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">{matchLabel}</Badge>}
         </div>
 
@@ -207,13 +272,23 @@ function ListCardRow({
         )}
       </div>
 
-      <div className="col-span-2 flex flex-row items-center gap-1.5 sm:col-span-1 sm:w-28 sm:flex-col sm:items-stretch">
+      <div className="col-span-2 flex flex-row items-center gap-1.5 sm:col-span-1 sm:w-32 sm:flex-col sm:items-stretch">
+        <DeckToggleButton
+          card={card}
+          inDeck={inDeck}
+          isCommander={isCommander}
+          onAddToDeck={onAddToDeck}
+          onRemoveFromDeck={onRemoveFromDeck}
+        />
         <SaveCardButton card={card} isSaved={isSaved} onToggleSave={onToggleSave} />
         <Button
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => onSimilar(card.name)}
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur();
+            onSimilar(card.name);
+          }}
           className="h-7 gap-1 text-xs"
         >
           <Sparkles className="size-3" />
@@ -239,9 +314,12 @@ export const CardResultsView = memo(function CardResultsView({
   viewMode,
   getRecord,
   deckCardKeys,
+  commanderKeys,
   onOpen,
   onSimilar,
   onDecide,
+  onAddToDeck,
+  onRemoveFromDeck,
   onAddTag,
   emptyState,
 }: {
@@ -249,9 +327,12 @@ export const CardResultsView = memo(function CardResultsView({
   viewMode: ViewMode;
   getRecord: (name: string) => TriageRecord | undefined;
   deckCardKeys?: Set<string>;
+  commanderKeys?: Set<string>;
   onOpen: (index: number, trigger: HTMLElement | null) => void;
   onSimilar: (cardName: string) => void;
   onDecide: (card: CardHit, decision: TriageDecision) => void;
+  onAddToDeck?: (card: CardHit) => void;
+  onRemoveFromDeck?: (card: CardHit) => void;
   onAddTag: (slug: string) => void;
   emptyState?: React.ReactNode;
 }) {
@@ -284,9 +365,12 @@ export const CardResultsView = memo(function CardResultsView({
             index={idx}
             isSaved={isCardSaved(card.name)}
             inDeck={Boolean(deckCardKeys?.has(cardKey(card.name)))}
+            isCommander={Boolean(commanderKeys?.has(cardKey(card.name)))}
             onOpen={onOpen}
             onSimilar={onSimilar}
             onToggleSave={handleToggleSave}
+            onAddToDeck={onAddToDeck}
+            onRemoveFromDeck={onRemoveFromDeck}
             onAddTag={onAddTag}
           />
         ))}
@@ -303,9 +387,12 @@ export const CardResultsView = memo(function CardResultsView({
           index={idx}
           isSaved={isCardSaved(card.name)}
           inDeck={Boolean(deckCardKeys?.has(cardKey(card.name)))}
+          isCommander={Boolean(commanderKeys?.has(cardKey(card.name)))}
           onOpen={onOpen}
           onSimilar={onSimilar}
           onToggleSave={handleToggleSave}
+          onAddToDeck={onAddToDeck}
+          onRemoveFromDeck={onRemoveFromDeck}
         />
       ))}
     </div>

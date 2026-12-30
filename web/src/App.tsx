@@ -4,6 +4,7 @@ import {
   Bookmark,
   Bot,
   Compass,
+  Download,
   ExternalLink,
   HelpCircle,
   Info,
@@ -50,7 +51,8 @@ import { AskAiDialog } from "@/components/AskAiDialog";
 import { CardDetailModal } from "@/components/CardDetailModal";
 import { CardGridSkeleton, CardResultsView } from "@/components/CardGrid";
 import { CardName, CardPreviewProvider } from "@/components/CardHoverPreview";
-import { computeEffectiveBracket, DeckGapsView } from "@/components/DeckGapsView";
+import { computeEffectiveBracket, DeckGapsView, ROLE_GROUP_PRIORITY } from "@/components/DeckGapsView";
+import { ExportDeckDialog } from "@/components/ExportDeckDialog";
 import { ManaSymbols } from "@/components/ManaText";
 import { TagsView } from "@/components/TagsView";
 import { TokenCombobox } from "@/components/TokenCombobox";
@@ -81,6 +83,11 @@ import {
   QUERY_SYNTAX_EXAMPLES,
 } from "@/lib/querySyntax";
 import { detectDeckUrl, normalizeImportedDeckText } from "@/lib/deckImport";
+import {
+  addCardToDeckText,
+  removeCardFromDeckText,
+  setCardTagInDeckText,
+} from "@/lib/deckEdit";
 import {
   deckIdentityKey,
   loadDeckLibrary,
@@ -324,6 +331,8 @@ export function App() {
   const [viewMode, setViewMode] = useState<ViewMode>(loadSavedView);
   const [triageOpen, setTriageOpen] = useState(false);
   const [askAiOpen, setAskAiOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [deckUndoStack, setDeckUndoStack] = useState<string[]>([]);
   const [mobileQuickFiltersOpen, setMobileQuickFiltersOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [tagsDialogOpen, setTagsDialogOpen] = useState(false);
@@ -767,7 +776,12 @@ export function App() {
   const analyzeDeckText = useCallback(
     async (
       textToAnalyze: string,
-      { fromHash = false, filename, preferredTitle }: { fromHash?: boolean; filename?: string; preferredTitle?: string } = {}
+      {
+        fromHash = false,
+        silentEdit = false,
+        filename,
+        preferredTitle,
+      }: { fromHash?: boolean; silentEdit?: boolean; filename?: string; preferredTitle?: string } = {}
     ): Promise<{ ok: boolean; err: string | null; deck: CommittedDeck | null }> => {
       const trimmed = textToAnalyze.trim();
       if (!trimmed) {
@@ -781,7 +795,7 @@ export function App() {
       }
       const normalized = normalizeImportedDeckText(trimmed, filename);
       const finalText = normalized.text.trim();
-      if (normalized.detectedFormat) {
+      if (normalized.detectedFormat && !silentEdit) {
         setDeckText(finalText);
         toast.success(`Imported ${normalized.detectedFormat} decklist.`);
       }
@@ -831,9 +845,15 @@ export function App() {
           const nextSearch: SearchState = deckChanged
             ? { ...SEARCH_DEFAULTS, noGc: bracketLevel < 4, noLands: true, useDeck: true }
             : { ...searchRef.current, useDeck: true };
-          setSearchState(nextSearch);
-          syncDraftsFromState(nextSearch);
-          executeDiscover(nextSearch, DISCOVER_PAGE_SIZE, { deckOverride: committed });
+          if (deckChanged) {
+            setSearchState(nextSearch);
+            syncDraftsFromState(nextSearch);
+          }
+          executeDiscover(
+            nextSearch,
+            silentEdit ? Math.max(DISCOVER_PAGE_SIZE, discoverLimit) : DISCOVER_PAGE_SIZE,
+            { deckOverride: committed, append: silentEdit }
+          );
         }
         return { ok: true, err: null, deck: committed };
       } catch (err) {
@@ -1175,6 +1195,90 @@ export function App() {
     [engine]
   );
 
+  const applyLiveDeckEdit = useCallback(
+    async (nextText: string, message: string, opts: { pushUndo?: boolean } = {}) => {
+      const prevText = committedDeckRef.current?.text || "";
+      if (opts.pushUndo !== false && prevText && prevText !== nextText) {
+        setDeckUndoStack((st) => [...st.slice(-24), prevText]);
+      }
+      setDeckText(nextText);
+      const res = await analyzeDeckText(nextText, { silentEdit: true });
+      if (res.ok && message) {
+        toast.success(message, {
+          action:
+            opts.pushUndo !== false && prevText
+              ? {
+                  label: "Undo",
+                  onClick: () => {
+                    setDeckUndoStack((st) => (st.length > 0 && st[st.length - 1] === prevText ? st.slice(0, -1) : st));
+                    setDeckText(prevText);
+                    analyzeDeckText(prevText, { silentEdit: true });
+                  },
+                }
+              : undefined,
+        });
+      }
+    },
+    [analyzeDeckText]
+  );
+
+  const handleAddCardToDeck = useCallback(
+    (cardOrName: CardHit | string, qty = 1) => {
+      const cur = committedDeckRef.current;
+      if (!cur) return;
+      const name = typeof cardOrName === "string" ? cardOrName.trim() : cardOrName.name;
+      if (!name) return;
+      const nextText = addCardToDeckText(cur.text, name, qty);
+      applyLiveDeckEdit(nextText, `Added ${name} to deck`);
+    },
+    [applyLiveDeckEdit]
+  );
+
+  const handleRemoveCardFromDeck = useCallback(
+    (cardOrName: CardHit | string) => {
+      const cur = committedDeckRef.current;
+      if (!cur) return;
+      const name = typeof cardOrName === "string" ? cardOrName.trim() : cardOrName.name;
+      if (!name) return;
+      const { text: nextText, removedQty, wasCommander } = removeCardFromDeckText(
+        cur.text,
+        name,
+        cur.report.commanders
+      );
+      if (wasCommander) {
+        toast.info(`${name} is your Commander — switch commanders under Edit Text.`);
+        return;
+      }
+      if (removedQty === 0) return;
+      applyLiveDeckEdit(nextText, `Removed ${name} from deck`);
+    },
+    [applyLiveDeckEdit]
+  );
+
+  const handleSetCardTag = useCallback(
+    (cardName: string, tag: string) => {
+      const cur = committedDeckRef.current;
+      if (!cur) return;
+      const nextText = setCardTagInDeckText(cur.text, cardName, tag);
+      applyLiveDeckEdit(
+        nextText,
+        tag ? `Tagged ${cardName} as #${tag}` : `Cleared custom tag on ${cardName}`
+      );
+    },
+    [applyLiveDeckEdit]
+  );
+
+  const handleUndoDeckEdit = useCallback(() => {
+    setDeckUndoStack((st) => {
+      if (st.length === 0) return st;
+      const prevText = st[st.length - 1];
+      setDeckText(prevText);
+      analyzeDeckText(prevText, { silentEdit: true });
+      toast.info("Undid last deck change.");
+      return st.slice(0, -1);
+    });
+  }, [analyzeDeckText]);
+
   const jumpToSimilar = useCallback(
     (cardName: string) => {
       updateSearch(
@@ -1261,6 +1365,7 @@ export function App() {
     deckAnalysisSeqRef.current += 1;
     combosSeqRef.current += 1;
     setDeckText("");
+    setDeckUndoStack([]);
     setCommittedDeck(null);
     setActiveDeckId(null);
     setDeckCombos(null);
@@ -1532,6 +1637,34 @@ export function App() {
       for (const e of committedDeck.cards.mainboard) set.add(cardKey(e.card.name));
     }
     return set;
+  }, [committedDeck]);
+
+  const commanderKeys = useMemo(() => {
+    const set = new Set<string>();
+    if (!committedDeck) return set;
+    for (const nm of committedDeck.report.commanders) set.add(cardKey(nm));
+    if (committedDeck.cards) {
+      for (const c of committedDeck.cards.commanders) set.add(cardKey(c.name));
+    }
+    return set;
+  }, [committedDeck]);
+
+  const deckRoleByName = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!committedDeck) return map;
+    for (const r of ROLE_GROUP_PRIORITY) {
+      for (const nm of committedDeck.report.roles[r.key] || []) {
+        if (!map.has(nm)) map.set(nm, r.label);
+      }
+    }
+    if (committedDeck.cards) {
+      for (const entry of committedDeck.cards.mainboard) {
+        if (!map.has(entry.card.name) && entry.card.functional_tags?.includes("tutor")) {
+          map.set(entry.card.name, "Tutors");
+        }
+      }
+    }
+    return map;
   }, [committedDeck]);
 
   const effectiveBracket = useMemo(
@@ -1841,20 +1974,32 @@ export function App() {
                   · Locked to deck colors · Current cards hidden
                 </span>
               </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  setDeckEditorOpen(true);
-                  handleTabChange("overview");
-                }}
-                className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
-              >
-                <Pencil className="size-3" />
-                <span className="hidden sm:inline">Edit / Switch Deck</span>
-                <span className="sm:hidden">Edit</span>
-              </Button>
+              <div className="flex items-center gap-1">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setExportOpen(true)}
+                  className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <Download className="size-3" />
+                  <span className="hidden sm:inline">Export</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setDeckEditorOpen(true);
+                    handleTabChange("overview");
+                  }}
+                  className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <Pencil className="size-3" />
+                  <span className="hidden sm:inline">Edit / Switch Deck</span>
+                  <span className="sm:hidden">Edit</span>
+                </Button>
+              </div>
             </div>
           </div>
         )}
@@ -1893,11 +2038,21 @@ export function App() {
               onDeleteSavedDeck={handleDeleteSavedDeck}
               onClearDeck={handleClearDeck}
               onOpenAskAi={() => setAskAiOpen(true)}
+              onOpenExport={() => setExportOpen(true)}
               onApplyGapQuery={handleApplyGapQuery}
               onDeckDiscoveryShortcut={handleDeckDiscoveryShortcut}
               onDeckEdhrecShortcut={handleDeckEdhrecShortcut}
               onInspectRoleCards={inspectCardNames}
               onInspectCardHits={(cards, idx, el) => openModalFrom("custom", idx, el, cards)}
+              getRecord={triage.getRecord}
+              onToggleSave={(card) => handleCardDecide(card, "keep")}
+              onSimilar={jumpToSimilar}
+              onAddCardToDeck={handleAddCardToDeck}
+              onRemoveCardFromDeck={handleRemoveCardFromDeck}
+              onSetCardTag={handleSetCardTag}
+              onUndoDeckEdit={handleUndoDeckEdit}
+              canUndoDeckEdit={deckUndoStack.length > 0}
+              searchCardNames={searchCardNamesCombo}
             />
           )}
 
@@ -2687,9 +2842,13 @@ export function App() {
                     cards={discoverItems}
                     viewMode={viewMode}
                     getRecord={triage.getRecord}
+                    deckCardKeys={deckCardKeys}
+                    commanderKeys={commanderKeys}
                     onOpen={handleOpenDiscoverCard}
                     onSimilar={jumpToSimilar}
                     onDecide={handleCardDecide}
+                    onAddToDeck={handleAddCardToDeck}
+                    onRemoveFromDeck={handleRemoveCardFromDeck}
                     onAddTag={addTagToSearch}
                     emptyState={discoverEmptyState}
                   />
@@ -2769,13 +2928,24 @@ export function App() {
           cards={activeModalCards}
           index={modalIndex}
           deckCardKeys={deckCardKeys}
+          commanderKeys={commanderKeys}
           onIndexChange={setModalIndex}
           onClose={closeModalAndRestoreFocus}
           getRecord={triage.getRecord}
           onDecide={(card, dec, opts) => triage.setDecision(card, dec, opts)}
+          onAddToDeck={handleAddCardToDeck}
+          onRemoveFromDeck={handleRemoveCardFromDeck}
           onAddTag={addTagToSearch}
           onSimilar={jumpToSimilar}
           fetchSimilarCards={fetchModalSimilarCards}
+        />
+
+        {/* Multi-Platform Deck Export Dialog (Moxfield, Archidekt, Plain/MTGO, Arena, Share Link) */}
+        <ExportDeckDialog
+          open={exportOpen}
+          onOpenChange={setExportOpen}
+          committedDeck={committedDeck}
+          roleByName={deckRoleByName}
         />
 
         {/* Unified AI / MCP Connect Dialog (accessible from topbar AND My Deck!) */}

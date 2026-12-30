@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Bookmark,
+  BookmarkCheck,
   Bot,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
   Compass,
-  Copy,
+  Crown,
+  Download,
   ExternalLink,
   FileUp,
   Gem,
@@ -16,11 +19,14 @@ import {
   Link2,
   List,
   Loader2,
+  Minus,
   Pencil,
+  Plus,
   Search,
-  Share2,
   Sparkles,
+  Tag,
   Trash2,
+  Undo2,
   Upload,
   X,
   Zap,
@@ -30,6 +36,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
 import {
   Select,
@@ -39,26 +46,25 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { EffectiveBracketInfo } from "@/components/AskAiDialog";
-import { UNIFIED_CARD_GRID_CLS } from "@/components/CardGrid";
-import {
-  CARD_OVERLAY_BAR_BASE_CLS,
-  CARD_RESTING_STRIP_CLS,
-  CardFlipButton,
-  CardSignalBadge,
-  FlipCardArt,
-} from "@/components/CardVisuals";
+import { GridCardTile, UNIFIED_CARD_GRID_CLS } from "@/components/CardGrid";
 import { CardName, useCardPreview } from "@/components/CardHoverPreview";
 import { ManaSymbols } from "@/components/ManaText";
+import { TokenCombobox, type ComboOption } from "@/components/TokenCombobox";
 import {
-  copyToClipboard,
+  cardKey,
   decodeDeckFragment,
-  encodeDeckFragment,
   GAP_TITLES,
   ROLE_LABELS,
   ROLE_TARGETS,
   smallImageUrl,
 } from "@/lib/deckCodec";
+import {
+  extractDeckCustomTags,
+  QUICK_DECK_TAGS,
+  resolveDeckCardTag,
+} from "@/lib/deckEdit";
 import { detectDeckUrl, fetchDecklistFromUrl } from "@/lib/deckImport";
 import type { SavedDeckEntry } from "@/lib/deckLibrary";
 import type {
@@ -98,11 +104,21 @@ interface DeckGapsViewProps {
   onDeleteSavedDeck: (id: string) => void;
   onClearDeck: () => void;
   onOpenAskAi: () => void;
+  onOpenExport: () => void;
   onApplyGapQuery: (q: GapQuerySpec) => void;
   onDeckDiscoveryShortcut: (sortMode: string, newOnly: boolean) => void;
   onDeckEdhrecShortcut: () => void;
   onInspectRoleCards: (cards: string[], clickedIndex: number, trigger: HTMLElement | null) => void;
   onInspectCardHits: (cards: CardHit[], clickedIndex: number, trigger: HTMLElement | null) => void;
+  getRecord: (name: string) => TriageRecord | undefined;
+  onToggleSave: (card: CardHit) => void;
+  onSimilar: (cardName: string) => void;
+  onAddCardToDeck: (cardOrName: CardHit | string, qty?: number) => void;
+  onRemoveCardFromDeck: (cardOrName: CardHit | string) => void;
+  onSetCardTag: (cardName: string, tag: string) => void;
+  onUndoDeckEdit: () => void;
+  canUndoDeckEdit: boolean;
+  searchCardNames: (token: string) => Promise<ComboOption[]>;
 }
 
 const COLOR_BAR_CLS: Record<string, string> = {
@@ -150,8 +166,46 @@ function formatCompactCount(n: number): string {
 }
 
 type DeckSubTab = "overview" | "cards" | "combos";
-type GroupByMode = "type" | "mv" | "role";
-type DeckCardView = "list" | "visual";
+type GroupByMode = "type" | "tag" | "mv" | "color" | "none";
+type DeckSortMode = "mv_asc" | "mv_desc" | "name" | "edhrec" | "tag";
+type DeckCardView = "list" | "grid";
+
+const DECK_GROUP_OPTIONS: { value: GroupByMode; label: string }[] = [
+  { value: "type", label: "Card Type" },
+  { value: "tag", label: "Tag / Role (Moxfield)" },
+  { value: "mv", label: "Mana Value" },
+  { value: "color", label: "Color" },
+  { value: "none", label: "None (Flat)" },
+];
+
+const DECK_SORT_OPTIONS: { value: DeckSortMode; label: string }[] = [
+  { value: "mv_asc", label: "Mana Value ↑" },
+  { value: "mv_desc", label: "Mana Value ↓" },
+  { value: "name", label: "Name (A–Z)" },
+  { value: "edhrec", label: "EDHREC Popularity" },
+  { value: "tag", label: "Tag / Role" },
+];
+
+const COLOR_GROUP_ORDER = [
+  "Commanders",
+  "White",
+  "Blue",
+  "Black",
+  "Red",
+  "Green",
+  "Multicolor",
+  "Colorless",
+  "Lands",
+];
+
+function colorGroupLabel(card: CardHit): string {
+  const front = (card.type_line || "").split(" // ")[0];
+  if (front.includes("Land")) return "Lands";
+  const ci = (card.color_identity || "").replace(/[^WUBRG]/g, "");
+  if (ci.length === 0) return "Colorless";
+  if (ci.length > 1) return "Multicolor";
+  return COLOR_NAMES[ci] || "Colorless";
+}
 
 function primaryTypeGroup(card: CardHit): string {
   const front = (card.type_line || "").split(" // ")[0];
@@ -202,14 +256,16 @@ const MV_GROUP_ORDER = [
   "Lands",
 ];
 
-const ROLE_GROUP_PRIORITY = [
+export const ROLE_GROUP_PRIORITY = [
   { key: "ramp", label: "Ramp" },
   { key: "draw_engine", label: "Card Draw" },
   { key: "spot_removal", label: "Spot Removal" },
   { key: "board_wipe", label: "Board Wipes" },
   { key: "stack_counters", label: "Counterspells" },
-  { key: "graveyard_hate", label: "Graveyard Hate" },
   { key: "phasing_protection", label: "Protection" },
+  { key: "graveyard_hate", label: "Graveyard Hate" },
+  { key: "token_producer", label: "Token Makers" },
+  { key: "lifegain", label: "Lifegain" },
 ];
 
 const IMPORT_GUIDES = [
@@ -315,59 +371,102 @@ export function computeEffectiveBracket(
   };
 }
 
-function VisualDeckCardTile({
-  card,
-  qty,
-  onInspect,
+/** Compact popover for assigning or clearing a Moxfield-style `#Tag` on any card in the deck. */
+function CardTagPopoverButton({
+  cardName,
+  currentTag,
+  onSetTag,
 }: {
-  card: CardHit;
-  qty: number;
-  onInspect: (trigger: HTMLElement | null) => void;
+  cardName: string;
+  currentTag: string;
+  onSetTag: (cardName: string, tag: string) => void;
 }) {
-  const [back, setBack] = useState(false);
-  const hasBackFace = Boolean(card.back_image_url);
+  const [open, setOpen] = useState(false);
+  const [custom, setCustom] = useState(currentTag);
+
+  useEffect(() => {
+    if (open) setCustom(currentTag);
+  }, [open, currentTag]);
+
+  const apply = (tag: string) => {
+    onSetTag(cardName, tag.trim());
+    setOpen(false);
+  };
 
   return (
-    <FlipCardArt
-      name={card.name}
-      frontUrl={card.image_url}
-      backUrl={card.back_image_url}
-      flipped={back}
-      sizing="aspect"
-      onClick={(e) => onInspect(e.currentTarget)}
-    >
-      {(qty > 1 || card.game_changer) && (
-        <div className={CARD_RESTING_STRIP_CLS}>
-          {qty > 1 && (
-            <CardSignalBadge tone="neutral" appearance="glass" className="font-mono">
-              {qty}×
-            </CardSignalBadge>
-          )}
-          {card.game_changer && (
-            <CardSignalBadge tone="gameChanger" appearance="glass">
-              Game Changer
-            </CardSignalBadge>
-          )}
-        </div>
-      )}
-
-      {hasBackFace && (
-        <div
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          title={currentTag ? `Deck tag: #${currentTag} (click to edit)` : `Assign Moxfield tag to ${cardName}`}
+          aria-label={`Edit tag for ${cardName}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (e.detail > 0) e.currentTarget.blur();
+          }}
           className={cn(
-            CARD_OVERLAY_BAR_BASE_CLS,
-            "flex-row justify-center rounded-b-xl [@media(pointer:coarse)]:translate-y-0 [@media(pointer:coarse)]:opacity-100"
+            "size-6",
+            currentTag ? "text-primary hover:text-primary" : "text-muted-foreground hover:text-foreground"
           )}
         >
-          <CardFlipButton
-            cardName={card.name}
-            flipped={back}
-            onToggleFlip={() => setBack((b) => !b)}
-            layout="label"
-            className="pointer-events-auto"
-          />
+          <Tag className="size-3" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="end"
+        onClick={(e) => e.stopPropagation()}
+        className="w-64 space-y-2.5 p-3 text-xs"
+      >
+        <div className="font-semibold text-foreground">Tag for {cardName}</div>
+        <div className="flex flex-wrap gap-1">
+          {QUICK_DECK_TAGS.map((t) => {
+            const active = currentTag.toLowerCase() === t.toLowerCase();
+            return (
+              <Button
+                key={t}
+                type="button"
+                variant={active ? "secondary" : "outline"}
+                size="xs"
+                onClick={() => apply(active ? "" : t)}
+                className="h-6 px-2 text-[11px]"
+              >
+                {t}
+              </Button>
+            );
+          })}
         </div>
-      )}
-    </FlipCardArt>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            apply(custom);
+          }}
+          className="flex items-center gap-1.5"
+        >
+          <Input
+            value={custom}
+            onChange={(e) => setCustom(e.target.value)}
+            placeholder="Custom tag (e.g. Blink)"
+            className="h-7 flex-1 text-xs"
+          />
+          <Button type="submit" size="xs" className="h-7 px-2">
+            Set
+          </Button>
+        </form>
+        {currentTag && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={() => apply("")}
+            className="h-6 w-full text-[11px] text-muted-foreground"
+          >
+            Clear custom tag (use auto role)
+          </Button>
+        )}
+      </PopoverContent>
+    </Popover>
   );
 }
 
@@ -394,11 +493,21 @@ export function DeckGapsView({
   onDeleteSavedDeck,
   onClearDeck,
   onOpenAskAi,
+  onOpenExport,
   onApplyGapQuery,
   onDeckDiscoveryShortcut,
   onDeckEdhrecShortcut,
   onInspectRoleCards,
   onInspectCardHits,
+  getRecord,
+  onToggleSave,
+  onSimilar,
+  onAddCardToDeck,
+  onRemoveCardFromDeck,
+  onSetCardTag,
+  onUndoDeckEdit,
+  canUndoDeckEdit,
+  searchCardNames,
 }: DeckGapsViewProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -406,7 +515,6 @@ export function DeckGapsView({
 
   const [expandedRole, setExpandedRole] = useState<string | null>(null);
   const [showExtraRoles, setShowExtraRoles] = useState(false);
-  const [shareFallbackUrl, setShareFallbackUrl] = useState<string>("");
   const [comboTab, setComboTab] = useState<"present" | "conditional" | "one_card_away">("present");
   const [comboSort, setComboSort] = useState<ComboSortMode>("popularity");
   const [comboFilter, setComboFilter] = useState("");
@@ -418,9 +526,11 @@ export function DeckGapsView({
   const detectedUrl = useMemo(() => detectDeckUrl(deckText), [deckText]);
   const detectedLinkInput = useMemo(() => detectDeckUrl(linkInput), [linkInput]);
 
-  // Decklist browser controls
+  // Decklist editor controls (Moxfield-style Group By + Sort By + Quick Add)
+  const [quickAddCard, setQuickAddCard] = useState("");
   const [cardFilter, setCardFilter] = useState("");
-  const [groupBy, setGroupBy] = useState<GroupByMode>("type");
+  const [groupBy, setGroupBy] = useState<GroupByMode>("tag");
+  const [sortBy, setSortBy] = useState<DeckSortMode>("mv_asc");
   const [deckCardView, setDeckCardView] = useState<DeckCardView>("list");
 
   // Collapse editor automatically whenever a new deck is committed
@@ -498,58 +608,63 @@ export function DeckGapsView({
     }
   };
 
-  const handleShare = async () => {
-    const txt = committedDeck?.text || deckText.trim();
-    if (!txt) {
-      toast.error("Paste or load a decklist first to share.");
-      return;
-    }
-    try {
-      const frag = await encodeDeckFragment(txt);
-      const url = `${window.location.origin}${window.location.pathname}#deck=${frag}`;
-      const ok = await copyToClipboard(url);
-      if (ok) {
-        setShareFallbackUrl("");
-        toast.success("Copied shareable deck link!");
-      } else {
-        setShareFallbackUrl(url);
-      }
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Could not encode deck link.");
-    }
-  };
-
   const rep = committedDeck?.report ?? null;
   const deckCards = committedDeck?.cards ?? null;
+
+  const customTagsByCard = useMemo(
+    () => (committedDeck ? extractDeckCustomTags(committedDeck.text) : new Map<string, string[]>()),
+    [committedDeck]
+  );
+
+  const commanderKeySet = useMemo(() => {
+    const s = new Set<string>();
+    for (const c of deckCards?.commanders || []) s.add(cardKey(c.name));
+    for (const nm of rep?.commanders || []) s.add(cardKey(nm));
+    return s;
+  }, [deckCards, rep]);
+
+  const roleByName = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!rep) return map;
+    for (const r of ROLE_GROUP_PRIORITY) {
+      for (const nm of rep.roles[r.key] || []) {
+        if (!map.has(nm)) map.set(nm, r.label);
+      }
+    }
+    if (deckCards) {
+      for (const entry of deckCards.mainboard) {
+        if (!map.has(entry.card.name) && entry.card.functional_tags?.includes("tutor")) {
+          map.set(entry.card.name, "Tutors");
+        }
+      }
+    }
+    return map;
+  }, [rep, deckCards]);
 
   const effectiveBracket: EffectiveBracketInfo = useMemo(
     () => computeEffectiveBracket(rep, deckCombos, combosLoading, combosError),
     [rep, deckCombos, combosLoading, combosError]
   );
 
-  // Build grouped decklist for the "Decklist" sub-tab
+  // Build grouped & sorted decklist for the "Decklist" editor tab (supports Moxfield Tag/Role grouping!)
   const groupedDeckSections = useMemo(() => {
-    if (!deckCards || !rep) return { sections: [] as { title: string; count: number; entries: DeckCardEntry[] }[], flatCards: [] as CardHit[] };
+    if (!deckCards || !rep) {
+      return { sections: [] as { title: string; count: number; entries: DeckCardEntry[] }[], flatCards: [] as CardHit[] };
+    }
     const q = cardFilter.trim().toLowerCase();
+
+    const getTagForCard = (c: CardHit) => resolveDeckCardTag(c, customTagsByCard, roleByName);
 
     const matchesFilter = (c: CardHit) => {
       if (!q) return true;
+      const tag = getTagForCard(c).toLowerCase();
       return (
         c.name.toLowerCase().includes(q) ||
         c.type_line.toLowerCase().includes(q) ||
-        c.oracle.toLowerCase().includes(q)
+        c.oracle.toLowerCase().includes(q) ||
+        tag.includes(q)
       );
     };
-
-    // Map card name -> first matching priority role for groupBy === "role"
-    const roleByName = new Map<string, string>();
-    if (groupBy === "role") {
-      for (const r of ROLE_GROUP_PRIORITY) {
-        for (const nm of rep.roles[r.key] || []) {
-          if (!roleByName.has(nm)) roleByName.set(nm, r.label);
-        }
-      }
-    }
 
     const buckets = new Map<string, DeckCardEntry[]>();
     const pushTo = (title: string, entry: DeckCardEntry) => {
@@ -560,49 +675,73 @@ export function DeckGapsView({
 
     for (const cmdr of deckCards.commanders) {
       if (matchesFilter(cmdr)) {
-        pushTo("Commanders", { qty: 1, category: "Commander", card: cmdr });
+        pushTo(groupBy === "none" ? "All Cards" : "Commanders", { qty: 1, category: "Commander", card: cmdr });
       }
     }
     for (const entry of deckCards.mainboard) {
       if (!matchesFilter(entry.card)) continue;
       let grp: string;
-      if (groupBy === "type") {
+      if (groupBy === "none") {
+        grp = "All Cards";
+      } else if (groupBy === "type") {
         grp = primaryTypeGroup(entry.card);
       } else if (groupBy === "mv") {
         grp = mvGroupLabel(entry.card);
+      } else if (groupBy === "color") {
+        grp = colorGroupLabel(entry.card);
       } else {
-        const front = (entry.card.type_line || "").split(" // ")[0];
-        if (front.includes("Land")) grp = "Lands";
-        else grp = roleByName.get(entry.card.name) || "Core Threats & Synergy";
+        grp = getTagForCard(entry.card);
       }
       pushTo(grp, entry);
     }
 
+    const compareEntries = (a: DeckCardEntry, b: DeckCardEntry): number => {
+      if (sortBy === "name") return a.card.name.localeCompare(b.card.name);
+      if (sortBy === "mv_desc") return b.card.cmc - a.card.cmc || a.card.name.localeCompare(b.card.name);
+      if (sortBy === "edhrec") {
+        return (a.card.edhrec_rank ?? 999999) - (b.card.edhrec_rank ?? 999999) || a.card.name.localeCompare(b.card.name);
+      }
+      if (sortBy === "tag") {
+        return getTagForCard(a.card).localeCompare(getTagForCard(b.card)) || a.card.cmc - b.card.cmc || a.card.name.localeCompare(b.card.name);
+      }
+      return a.card.cmc - b.card.cmc || a.card.name.localeCompare(b.card.name);
+    };
+
     const order =
-      groupBy === "type"
+      groupBy === "none"
+        ? ["All Cards"]
+        : groupBy === "type"
         ? TYPE_GROUP_ORDER
         : groupBy === "mv"
         ? MV_GROUP_ORDER
-        : ["Commanders", ...ROLE_GROUP_PRIORITY.map((r) => r.label), "Core Threats & Synergy", "Lands"];
+        : groupBy === "color"
+        ? COLOR_GROUP_ORDER
+        : ["Commanders", ...ROLE_GROUP_PRIORITY.map((r) => r.label), "Tutors", "Synergy & Core", "Lands"];
 
     const sections: { title: string; count: number; entries: DeckCardEntry[] }[] = [];
     for (const title of order) {
       const entries = buckets.get(title);
       if (!entries || entries.length === 0) continue;
-      entries.sort((a, b) => a.card.cmc - b.card.cmc || a.card.name.localeCompare(b.card.name));
+      entries.sort(compareEntries);
       const count = entries.reduce((sum, e) => sum + e.qty, 0);
       sections.push({ title, count, entries });
       buckets.delete(title);
     }
-    for (const [title, entries] of buckets.entries()) {
-      entries.sort((a, b) => a.card.cmc - b.card.cmc || a.card.name.localeCompare(b.card.name));
+    // Any user-created custom Moxfield #Tags appear cleanly in alphabetical order right before Lands
+    const extraTitles = [...buckets.keys()].sort((a, b) => a.localeCompare(b));
+    const landsIdx = sections.findIndex((s) => s.title === "Lands");
+    for (const title of extraTitles) {
+      const entries = buckets.get(title);
+      if (!entries || entries.length === 0) continue;
+      entries.sort(compareEntries);
       const count = entries.reduce((sum, e) => sum + e.qty, 0);
-      sections.push({ title, count, entries });
+      if (landsIdx >= 0) sections.splice(landsIdx, 0, { title, count, entries });
+      else sections.push({ title, count, entries });
     }
 
     const flatCards = sections.flatMap((s) => s.entries.map((e) => e.card));
     return { sections, flatCards };
-  }, [cardFilter, deckCards, groupBy, rep]);
+  }, [cardFilter, customTagsByCard, deckCards, groupBy, rep, roleByName, sortBy]);
 
   // Extra non-zero role traits for the collapsible "More traits" section
   const extraNonZeroRoles = useMemo(() => {
@@ -1150,7 +1289,6 @@ export function DeckGapsView({
                 size="sm"
                 onClick={() => {
                   setExpandedRole(null);
-                  setShareFallbackUrl("");
                   setEditorOpen(false);
                   onClearDeck();
                 }}
@@ -1289,9 +1427,9 @@ export function DeckGapsView({
                 <Bot className="size-3.5" />
                 Ask AI
               </Button>
-              <Button type="button" variant="outline" size="sm" onClick={handleShare} className="gap-1.5">
-                <Share2 className="size-3.5" />
-                Share Link
+              <Button type="button" variant="outline" size="sm" onClick={onOpenExport} className="gap-1.5">
+                <Download className="size-3.5" />
+                Export
               </Button>
               <Button
                 type="button"
@@ -1301,28 +1439,10 @@ export function DeckGapsView({
                 className="gap-1.5"
               >
                 <Pencil className="size-3.5" />
-                Edit Deck
+                Edit Text
               </Button>
             </div>
           </div>
-
-          {shareFallbackUrl && (
-            <div className="flex items-center gap-2">
-              <Input value={shareFallbackUrl} readOnly className="h-8 font-mono text-xs" />
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={async () => {
-                  if (await copyToClipboard(shareFallbackUrl)) toast.success("Copied deck URL");
-                }}
-                className="h-8 gap-1"
-              >
-                <Copy className="size-3.5" />
-                Copy
-              </Button>
-            </div>
-          )}
 
           {/* 4 Scannable Stat Tiles (shown on Overview so Decklist & Combos stay focused and high up!) */}
           {activeSection === "overview" && (
@@ -1728,77 +1848,148 @@ export function DeckGapsView({
         </div>
       )}
 
-      {/* SUB-TAB 2: FULL VISUAL / GROUPED DECKLIST */}
+      {/* SUB-TAB 2: INTERACTIVE MOXFIELD-STYLE DECK EDITOR (GRID + LIST WITH UNIFIED CONTROLS) */}
       {activeSection === "cards" && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="relative min-w-[220px] flex-1 max-w-sm">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                type="search"
-                value={cardFilter}
-                onChange={(e) => setCardFilter(e.target.value)}
-                placeholder="Filter cards in your deck…"
-                aria-label="Filter cards in your deck"
-                className="h-8 pl-8 text-xs [&::-webkit-search-cancel-button]:hidden"
-              />
-            </div>
+          <Card className="p-3 sm:p-3.5">
+            <div className="space-y-2.5">
+              {/* Row 1: Quick Add Card + Filter in Deck + Live Count + Undo + Export */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="min-w-[220px] flex-1">
+                  <TokenCombobox
+                    id="deck-quick-add"
+                    value={quickAddCard}
+                    onChange={setQuickAddCard}
+                    onCommit={(val) => {
+                      const clean = val.trim();
+                      if (!clean) return;
+                      onAddCardToDeck(clean, 1);
+                      setQuickAddCard("");
+                    }}
+                    minChars={2}
+                    debounceMs={70}
+                    fetchOptions={(tok) => searchCardNames(tok)}
+                    placeholder="Add any card to deck… (e.g. Rhystic Study, Sol Ring)"
+                    ariaLabel="Add card to deck"
+                    inputClassName="h-8 pl-8 text-xs"
+                    leadingAddon={
+                      <Plus className="pointer-events-none absolute left-2.5 top-1/2 z-10 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                    }
+                  />
+                </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center rounded-md border bg-secondary/40 p-0.5 text-xs">
-                {(
-                  [
-                    { id: "type", label: "By Type" },
-                    { id: "mv", label: "By Cost" },
-                    { id: "role", label: "By Role" },
-                  ] as const
-                ).map((g) => (
-                  <button
-                    key={g.id}
-                    type="button"
-                    onClick={() => setGroupBy(g.id)}
+                <div className="relative min-w-[180px] flex-1 sm:max-w-[240px]">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    type="search"
+                    value={cardFilter}
+                    onChange={(e) => setCardFilter(e.target.value)}
+                    placeholder="Filter deck by name or tag…"
+                    aria-label="Filter cards in your deck"
+                    className="h-8 pl-8 text-xs [&::-webkit-search-cancel-button]:hidden"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 sm:ml-auto">
+                  <Badge
+                    variant="outline"
                     className={cn(
-                      "rounded px-2.5 py-1 font-medium transition-colors",
-                      groupBy === g.id
-                        ? "bg-background text-foreground shadow-sm"
-                        : "text-muted-foreground hover:text-foreground"
+                      "h-7 px-2 font-mono text-xs font-semibold",
+                      rep.composition.total === 100
+                        ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                        : "border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300"
                     )}
                   >
-                    {g.label}
-                  </button>
-                ))}
+                    {rep.composition.total} / 100
+                    {rep.composition.total !== 100 && (
+                      <span className="ml-1 font-normal">
+                        ({rep.composition.total > 100 ? `+${rep.composition.total - 100}` : rep.composition.total - 100})
+                      </span>
+                    )}
+                  </Badge>
+                  {canUndoDeckEdit && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={onUndoDeckEdit}
+                      className="h-7 gap-1 px-2 text-xs"
+                    >
+                      <Undo2 className="size-3.5" />
+                      Undo
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={onOpenExport}
+                    className="h-7 gap-1 px-2.5 text-xs"
+                  >
+                    <Download className="size-3.5" />
+                    Export
+                  </Button>
+                </div>
               </div>
 
-              <div className="flex items-center rounded-md border bg-secondary/40 p-0.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setDeckCardView("list")}
-                  className={cn(
-                    "inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium transition-colors",
-                    deckCardView === "list"
-                      ? "bg-background text-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
+              {/* Row 2: Moxfield-style Group By + Sort By + Unified Grid/List Toggle */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-medium text-muted-foreground">Group by</span>
+                    <Select value={groupBy} onValueChange={(v) => setGroupBy(v as GroupByMode)}>
+                      <SelectTrigger className="h-7 w-[168px] text-xs" aria-label="Group deck cards by">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {DECK_GROUP_OPTIONS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-medium text-muted-foreground">Sort</span>
+                    <Select value={sortBy} onValueChange={(v) => setSortBy(v as DeckSortMode)}>
+                      <SelectTrigger className="h-7 w-[152px] text-xs" aria-label="Sort deck cards by">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {DECK_SORT_OPTIONS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+
+                <ToggleGroup
+                  type="single"
+                  value={deckCardView}
+                  onValueChange={(v) => {
+                    if (v === "grid" || v === "list") setDeckCardView(v);
+                  }}
+                  variant="outline"
+                  size="sm"
+                  aria-label="Decklist view layout"
                 >
-                  <List className="size-3.5" />
-                  List
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDeckCardView("visual")}
-                  className={cn(
-                    "inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium transition-colors",
-                    deckCardView === "visual"
-                      ? "bg-background text-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  <LayoutGrid className="size-3.5" />
-                  Visual
-                </button>
+                  <ToggleGroupItem value="grid" aria-label="Grid view" className="h-7 gap-1 px-2 text-xs">
+                    <LayoutGrid className="size-3.5" />
+                    Grid
+                  </ToggleGroupItem>
+                  <ToggleGroupItem value="list" aria-label="List view" className="h-7 gap-1 px-2 text-xs">
+                    <List className="size-3.5" />
+                    List
+                  </ToggleGroupItem>
+                </ToggleGroup>
               </div>
             </div>
-          </div>
+          </Card>
 
           {!deckCards ? (
             <Card className="p-8 text-center text-sm text-muted-foreground">
@@ -1822,44 +2013,136 @@ export function DeckGapsView({
                     {sec.entries.map((entry) => {
                       const flatIdx = groupedDeckSections.flatCards.findIndex((c) => c.name === entry.card.name);
                       const mdfc = isMdfcLand(entry.card);
+                      const isCmdr = commanderKeySet.has(cardKey(entry.card.name));
+                      const rec = getRecord(entry.card.name);
+                      const isSaved = Boolean(rec && (rec.decision === "keep" || rec.decision === "spare"));
+                      const customTag = customTagsByCard.get(cardKey(entry.card.name))?.[0] || "";
                       return (
-                        <button
+                        <div
                           key={entry.card.name}
-                          type="button"
-                          onClick={(e) => {
-                            preview?.hidePreview();
-                            onInspectCardHits(groupedDeckSections.flatCards, Math.max(0, flatIdx), e.currentTarget);
-                          }}
-                          onPointerEnter={(e) => {
-                            if (e.pointerType !== "touch") {
-                              preview?.showPreview(
-                                entry.card.name,
-                                e.currentTarget.getBoundingClientRect(),
-                                entry.card.image_url
-                              );
-                            }
-                          }}
-                          onPointerLeave={() => preview?.hidePreview()}
-                          className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors hover:bg-muted/70"
+                          className="group relative flex items-center justify-between gap-2 rounded px-2 py-1.5 text-xs transition-colors hover:bg-muted/70"
                         >
-                          <div className="flex min-w-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              preview?.hidePreview();
+                              onInspectCardHits(groupedDeckSections.flatCards, Math.max(0, flatIdx), e.currentTarget);
+                            }}
+                            onPointerEnter={(e) => {
+                              if (e.pointerType !== "touch") {
+                                preview?.showPreview(
+                                  entry.card.name,
+                                  e.currentTarget.getBoundingClientRect(),
+                                  entry.card.image_url
+                                );
+                              }
+                            }}
+                            onPointerLeave={() => preview?.hidePreview()}
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none"
+                          >
                             {entry.qty > 1 && (
                               <span className="font-mono font-semibold text-muted-foreground">{entry.qty}×</span>
                             )}
                             <span className="truncate font-medium text-foreground">{entry.card.name}</span>
                             {entry.card.game_changer && (
                               <Badge variant="destructive" className="h-4 px-1 text-[9px]">
-                                Game Changer
+                                GC
                               </Badge>
                             )}
                             {mdfc && (
                               <Badge variant="outline" className="h-4 px-1 text-[9px] text-muted-foreground">
-                                MDFC Land
+                                MDFC
                               </Badge>
                             )}
+                            {customTag && groupBy !== "tag" && (
+                              <Badge variant="secondary" className="h-4 px-1 text-[9px] font-normal">
+                                #{customTag}
+                              </Badge>
+                            )}
+                          </button>
+
+                          <ManaSymbols
+                            text={entry.card.mana_cost}
+                            className="shrink-0 text-xs transition-opacity group-hover:opacity-0 group-has-[:focus-visible]:opacity-0"
+                          />
+
+                          {/* Unified row action buttons (Similar, Save, Tag, Remove) — cleanly revealed on hover */}
+                          <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded bg-card/95 pl-2 opacity-0 shadow-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              title={`Find cards similar to ${entry.card.name}`}
+                              aria-label={`Find cards similar to ${entry.card.name}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (e.detail > 0) e.currentTarget.blur();
+                                preview?.hidePreview();
+                                onSimilar(entry.card.name);
+                              }}
+                              className="size-6 text-muted-foreground hover:text-foreground"
+                            >
+                              <Sparkles className="size-3" />
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              title={isSaved ? `Remove ${entry.card.name} from Saved` : `Save ${entry.card.name}`}
+                              aria-label={isSaved ? `Remove ${entry.card.name} from Saved` : `Save ${entry.card.name}`}
+                              aria-pressed={isSaved}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (e.detail > 0) e.currentTarget.blur();
+                                onToggleSave(entry.card);
+                              }}
+                              className={cn(
+                                "size-6",
+                                isSaved
+                                  ? "text-emerald-600 hover:text-emerald-500 dark:text-emerald-400"
+                                  : "text-muted-foreground hover:text-foreground"
+                              )}
+                            >
+                              {isSaved ? <BookmarkCheck className="size-3" /> : <Bookmark className="size-3" />}
+                            </Button>
+                            {!isCmdr && (
+                              <CardTagPopoverButton
+                                cardName={entry.card.name}
+                                currentTag={customTag}
+                                onSetTag={onSetCardTag}
+                              />
+                            )}
+                            {isCmdr ? (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-xs"
+                                disabled
+                                title="Commander (edit in Edit Text)"
+                                className="size-6 text-amber-500"
+                              >
+                                <Crown className="size-3" />
+                              </Button>
+                            ) : (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-xs"
+                                title={`Remove ${entry.card.name} from deck`}
+                                aria-label={`Remove ${entry.card.name} from deck`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (e.detail > 0) e.currentTarget.blur();
+                                  preview?.hidePreview();
+                                  onRemoveCardFromDeck(entry.card);
+                                }}
+                                className="size-6 text-muted-foreground hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400"
+                              >
+                                <Minus className="size-3.5" />
+                              </Button>
+                            )}
                           </div>
-                          <ManaSymbols text={entry.card.mana_cost} className="shrink-0 text-xs" />
-                        </button>
+                        </div>
                       );
                     })}
                   </CardContent>
@@ -1879,15 +2162,28 @@ export function DeckGapsView({
                   <div className={UNIFIED_CARD_GRID_CLS}>
                     {sec.entries.map((entry) => {
                       const flatIdx = groupedDeckSections.flatCards.findIndex((c) => c.name === entry.card.name);
+                      const rec = getRecord(entry.card.name);
+                      const isSaved = Boolean(rec && (rec.decision === "keep" || rec.decision === "spare"));
+                      const isCmdr = commanderKeySet.has(cardKey(entry.card.name));
+                      const customTag = customTagsByCard.get(cardKey(entry.card.name))?.[0] || "";
                       return (
-                        <VisualDeckCardTile
+                        <GridCardTile
                           key={entry.card.name}
                           card={entry.card}
+                          index={Math.max(0, flatIdx)}
+                          isSaved={isSaved}
+                          inDeck={true}
+                          hideInDeckBadge={true}
+                          isCommander={isCmdr}
                           qty={entry.qty}
-                          onInspect={(trigger) => {
+                          customTag={customTag && groupBy !== "tag" ? customTag : undefined}
+                          onOpen={(idx, trigger) => {
                             preview?.hidePreview();
-                            onInspectCardHits(groupedDeckSections.flatCards, Math.max(0, flatIdx), trigger);
+                            onInspectCardHits(groupedDeckSections.flatCards, idx, trigger);
                           }}
+                          onSimilar={onSimilar}
+                          onToggleSave={onToggleSave}
+                          onRemoveFromDeck={onRemoveCardFromDeck}
                         />
                       );
                     })}

@@ -1,5 +1,5 @@
 import { type MouseEvent, type ReactNode, useEffect, useState } from "react";
-import { Bookmark, BookmarkCheck, RotateCw } from "lucide-react";
+import { Bookmark, BookmarkCheck, Crown, Minus, Plus, RotateCw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { formatEdhrecBadge } from "@/lib/edhrec";
@@ -13,11 +13,22 @@ export const CARD_GLASS_BTN_CLS =
 export const CARD_GLASS_BTN_SAVED_CLS =
   "border border-emerald-400/70 bg-emerald-600/85 text-white shadow-sm backdrop-blur-md hover:bg-emerald-500/90 hover:text-white dark:hover:bg-emerald-500/90 focus-visible:ring-white/75";
 
+export const CARD_GLASS_BTN_ADD_CLS =
+  "border border-sky-400/50 bg-sky-600/80 text-white shadow-sm backdrop-blur-md hover:border-sky-300/75 hover:bg-sky-500/90 hover:text-white dark:hover:bg-sky-500/90 focus-visible:ring-white/75";
+
+export const CARD_GLASS_BTN_REMOVE_CLS =
+  "border border-rose-400/55 bg-rose-950/80 text-rose-100 shadow-sm backdrop-blur-md hover:border-rose-400/80 hover:bg-rose-600/90 hover:text-white dark:hover:bg-rose-600/90 focus-visible:ring-white/75";
+
+/**
+ * Hover/keyboard-focus-visible bottom overlay bar.
+ * Uses `group-has-[:focus-visible]` instead of `group-focus-within` so mouse-clicking a button
+ * never leaves the card stuck in hover state after the cursor moves away.
+ */
 export const CARD_OVERLAY_BAR_BASE_CLS =
-  "pointer-events-none absolute inset-x-0 bottom-0 z-20 flex translate-y-1 flex-col gap-1.5 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-2.5 pb-2.5 pt-10 opacity-0 transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:translate-y-0 group-focus-within:opacity-100";
+  "pointer-events-none absolute inset-x-0 bottom-0 z-20 flex translate-y-1 flex-col gap-1.5 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-2 pb-2 pt-10 opacity-0 transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-has-[:focus-visible]:translate-y-0 group-has-[:focus-visible]:opacity-100";
 
 export const CARD_RESTING_STRIP_CLS =
-  "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end gap-1 rounded-b-xl bg-gradient-to-t from-black/80 via-black/30 to-transparent px-1.5 pb-1.5 pt-5 transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0";
+  "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end gap-1 rounded-b-xl bg-gradient-to-t from-black/80 via-black/30 to-transparent px-1.5 pb-1.5 pt-5 transition-opacity duration-150 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0";
 
 export type CardSignalTone =
   | "saved"
@@ -87,10 +98,16 @@ export function newReleaseTooltip(card: CardHit): string {
   return `First-ever Magic printing in ${year} — matched by Synergy-192 from its rules text before EDHREC decklists catch up.`;
 }
 
-export function hasCardSignalBadges(card: CardHit, inDeck: boolean): boolean {
+export function hasCardSignalBadges(
+  card: CardHit,
+  inDeck: boolean,
+  opts: { qty?: number; customTag?: string; hideInDeck?: boolean } = {}
+): boolean {
   const edhBadge = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
   return Boolean(
-    inDeck ||
+    (!opts.hideInDeck && inDeck) ||
+      (opts.qty && opts.qty > 1) ||
+      opts.customTag ||
       card.sim != null ||
       edhBadge ||
       card.game_changer ||
@@ -135,12 +152,18 @@ export function CardSignalBadge({
 export function CardSignalBadges({
   card,
   inDeck = false,
+  hideInDeck = false,
+  qty,
+  customTag,
   isSaved = false,
   includeSaved = false,
   appearance = "glass",
 }: {
   card: CardHit;
   inDeck?: boolean;
+  hideInDeck?: boolean;
+  qty?: number;
+  customTag?: string;
   isSaved?: boolean;
   includeSaved?: boolean;
   appearance?: "glass" | "surface";
@@ -150,15 +173,25 @@ export function CardSignalBadges({
 
   return (
     <>
+      {qty && qty > 1 && (
+        <CardSignalBadge tone="neutral" appearance={appearance} className="font-mono">
+          {qty}×
+        </CardSignalBadge>
+      )}
       {includeSaved && isSaved && (
         <CardSignalBadge tone="saved" appearance={appearance} title="Saved to your shortlist">
           <BookmarkCheck className="!size-2.5" />
           Saved
         </CardSignalBadge>
       )}
-      {inDeck && (
+      {!hideInDeck && inDeck && (
         <CardSignalBadge tone="inDeck" appearance={appearance} title="Already in your loaded Commander deck">
           In Deck
+        </CardSignalBadge>
+      )}
+      {customTag && (
+        <CardSignalBadge tone="neutral" appearance={appearance} title={`Deck tag: ${customTag}`}>
+          #{customTag}
         </CardSignalBadge>
       )}
       {card.sim != null && (
@@ -232,10 +265,11 @@ export function SaveCardButton({
         data-dec="keep"
         onClick={(e) => {
           e.stopPropagation();
+          if (e.detail > 0) e.currentTarget.blur();
           onToggleSave(card);
         }}
         className={cn(
-          "h-7 flex-1 gap-1 px-2 text-[11px] font-medium",
+          "h-7 flex-1 gap-1 px-1.5 text-[11px] font-medium",
           isSaved ? CARD_GLASS_BTN_SAVED_CLS : CARD_GLASS_BTN_CLS,
           className
         )}
@@ -257,6 +291,7 @@ export function SaveCardButton({
       data-dec="keep"
       onClick={(e) => {
         e.stopPropagation();
+        if (e.detail > 0) e.currentTarget.blur();
         onToggleSave(card);
       }}
       className={cn(
@@ -269,6 +304,125 @@ export function SaveCardButton({
     >
       {isSaved ? <BookmarkCheck className="size-3.5" /> : <Bookmark className="size-3.5" />}
       <span>{isSaved ? "Saved" : "Save"}</span>
+    </Button>
+  );
+}
+
+/** Centralized Add-to-Deck / Remove-from-Deck action built on shadcn `<Button>`, unified across every view. */
+export function DeckToggleButton({
+  card,
+  inDeck,
+  isCommander = false,
+  onAddToDeck,
+  onRemoveFromDeck,
+  appearance = "outline",
+  verbose = false,
+  className,
+}: {
+  card: CardHit;
+  inDeck: boolean;
+  isCommander?: boolean;
+  onAddToDeck?: (card: CardHit) => void;
+  onRemoveFromDeck?: (card: CardHit) => void;
+  appearance?: "outline" | "glass";
+  verbose?: boolean;
+  className?: string;
+}) {
+  if (inDeck && isCommander) {
+    if (appearance === "glass") {
+      return (
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          disabled
+          title={`${card.name} is your Commander (change commander in Edit Deck)`}
+          aria-label={`${card.name} is your Commander`}
+          className={cn("h-7 flex-1 gap-1 px-1.5 text-[11px] font-medium opacity-75", CARD_GLASS_BTN_CLS, className)}
+        >
+          <Crown className="size-3" />
+          <span>Cmdr</span>
+        </Button>
+      );
+    }
+    return (
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled
+        title={`${card.name} is your Commander (change commander in Edit Deck)`}
+        className={cn("h-7 gap-1 px-2 text-xs font-medium", className)}
+      >
+        <Crown className="size-3" />
+        <span>Commander</span>
+      </Button>
+    );
+  }
+
+  const canAct = inDeck ? Boolean(onRemoveFromDeck) : Boolean(onAddToDeck);
+  if (!canAct) return null;
+
+  const title = inDeck
+    ? `Remove ${card.name} from your active deck`
+    : `Add ${card.name} to your active deck`;
+  const text = inDeck
+    ? verbose
+      ? "Remove from Deck"
+      : "Deck"
+    : verbose
+      ? "Add to Deck"
+      : "Deck";
+
+  if (appearance === "glass") {
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        size="xs"
+        title={title}
+        aria-label={title}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (e.detail > 0) e.currentTarget.blur();
+          if (inDeck) onRemoveFromDeck?.(card);
+          else onAddToDeck?.(card);
+        }}
+        className={cn(
+          "h-7 flex-1 gap-0.5 px-1.5 text-[11px] font-medium",
+          inDeck ? CARD_GLASS_BTN_REMOVE_CLS : CARD_GLASS_BTN_ADD_CLS,
+          className
+        )}
+      >
+        {inDeck ? <Minus className="size-3" /> : <Plus className="size-3" />}
+        <span>{text}</span>
+      </Button>
+    );
+  }
+
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      title={title}
+      aria-label={title}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (e.detail > 0) e.currentTarget.blur();
+        if (inDeck) onRemoveFromDeck?.(card);
+        else onAddToDeck?.(card);
+      }}
+      className={cn(
+        "h-7 gap-1 px-2 text-xs font-medium",
+        inDeck
+          ? "border-rose-500/45 text-rose-700 hover:bg-rose-500/15 hover:text-rose-800 dark:text-rose-400 dark:hover:text-rose-300"
+          : "border-sky-500/50 bg-sky-500/10 text-sky-700 hover:bg-sky-500/20 hover:text-sky-800 dark:text-sky-300 dark:hover:text-sky-200",
+        className
+      )}
+    >
+      {inDeck ? <Minus className="size-3.5" /> : <Plus className="size-3.5" />}
+      <span>{text}</span>
     </Button>
   );
 }
@@ -306,6 +460,7 @@ export function CardFlipButton({
         aria-pressed={flipped}
         onClick={(e) => {
           e.stopPropagation();
+          if (e.detail > 0) e.currentTarget.blur();
           onToggleFlip();
         }}
         className={cn("h-7 gap-1.5 px-2.5 text-[11px] font-medium", CARD_GLASS_BTN_CLS, className)}
@@ -326,6 +481,7 @@ export function CardFlipButton({
       aria-pressed={flipped}
       onClick={(e) => {
         e.stopPropagation();
+        if (e.detail > 0) e.currentTarget.blur();
         onToggleFlip();
       }}
       className={cn("size-7 shrink-0", CARD_GLASS_BTN_CLS, className)}

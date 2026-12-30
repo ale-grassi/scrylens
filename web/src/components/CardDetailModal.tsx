@@ -18,6 +18,7 @@ import {
   CARD_OVERLAY_BAR_BASE_CLS,
   CardFlipButton,
   CardSignalBadge,
+  DeckToggleButton,
   FlipCardArt,
   SaveCardButton,
 } from "@/components/CardVisuals";
@@ -32,10 +33,13 @@ interface CardDetailModalProps {
   cards: CardHit[];
   index: number;
   deckCardKeys?: Set<string>;
+  commanderKeys?: Set<string>;
   onIndexChange: (next: number) => void;
   onClose: () => void;
   getRecord: (name: string) => TriageRecord | undefined;
   onDecide: (card: CardHit, decision: TriageDecision, opts?: { reason?: string; toggleOff?: boolean }) => void;
+  onAddToDeck?: (card: CardHit) => void;
+  onRemoveFromDeck?: (card: CardHit) => void;
   onAddTag: (slug: string) => void;
   onSimilar: (cardName: string) => void;
   fetchSimilarCards?: (cardName: string) => Promise<CardHit[]>;
@@ -46,10 +50,13 @@ export function CardDetailModal({
   cards,
   index,
   deckCardKeys,
+  commanderKeys,
   onIndexChange,
   onClose,
   getRecord,
   onDecide,
+  onAddToDeck,
+  onRemoveFromDeck,
   onAddTag,
   onSimilar,
   fetchSimilarCards,
@@ -183,6 +190,7 @@ export function CardDetailModal({
   ];
 
   const inActiveDeck = Boolean(deckCardKeys?.has(cardKey(card.name)));
+  const isCommander = Boolean(commanderKeys?.has(cardKey(card.name)));
   const metaBits = [
     card.type_line,
     card.stats,
@@ -229,6 +237,7 @@ export function CardDetailModal({
     <>
       <Dialog open={open} onOpenChange={(nextOpen) => !nextOpen && onClose()}>
         <DialogContent
+          onOpenAutoFocus={(e) => e.preventDefault()}
           onEscapeKeyDown={(e) => {
             if (zoomOpen) {
               e.preventDefault();
@@ -337,14 +346,25 @@ export function CardDetailModal({
                 </DialogDescription>
               </DialogHeader>
 
-              {/* Simple Save + Note */}
+              {/* Unified Deck + Save + Note toolbar */}
               <div className="flex flex-col gap-2 rounded-lg border bg-muted/35 p-2.5 sm:flex-row sm:items-center">
-                <SaveCardButton
-                  card={card}
-                  isSaved={isSaved}
-                  onToggleSave={(c) => onDecide(c, "keep", { toggleOff: true })}
-                  className="h-8 shrink-0 px-3"
-                />
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <DeckToggleButton
+                    card={card}
+                    inDeck={inActiveDeck}
+                    isCommander={isCommander}
+                    onAddToDeck={onAddToDeck}
+                    onRemoveFromDeck={onRemoveFromDeck}
+                    verbose
+                    className="h-8 px-2.5"
+                  />
+                  <SaveCardButton
+                    card={card}
+                    isSaved={isSaved}
+                    onToggleSave={(c) => onDecide(c, "keep", { toggleOff: true })}
+                    className="h-8 shrink-0 px-2.5"
+                  />
+                </div>
                 <Input
                   type="text"
                   value={note}
