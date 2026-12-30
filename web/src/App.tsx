@@ -191,9 +191,11 @@ export function App() {
   } | null>(null);
   const [discoverLimit, setDiscoverLimit] = useState(DISCOVER_PAGE_SIZE);
   const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [discoverLoadingMore, setDiscoverLoadingMore] = useState(false);
   const [discoverLoadingLabel, setDiscoverLoadingLabel] = useState("");
   const [discoverError, setDiscoverError] = useState("");
   const [edhrecWarning, setEdhrecWarning] = useState("");
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
   const [hasSearchedOnce, setHasSearchedOnce] = useState(false);
   hasSearchedOnceRef.current = hasSearchedOnce;
 
@@ -301,9 +303,9 @@ export function App() {
     async (
       st: SearchState,
       limit: number,
-      opts: { clearError?: boolean; deckOverride?: CommittedDeck | null } = {}
+      opts: { clearError?: boolean; deckOverride?: CommittedDeck | null; append?: boolean } = {}
     ) => {
-      const { clearError = true, deckOverride } = opts;
+      const { clearError = true, deckOverride, append = false } = opts;
       // Bump sequence & cancel any in-flight EDHREC fetch BEFORE validation so stale results can never overwrite errors
       const seq = ++discoverSeqRef.current;
       if (discoverAbortRef.current) {
@@ -316,6 +318,7 @@ export function App() {
       const rxErr = validateRegex(st.rx);
       if (rxErr) {
         setDiscoverLoading(false);
+        setDiscoverLoadingMore(false);
         setDiscoverLoadingLabel("");
         setDiscoverError(rxErr);
         setDiscoverItems([]);
@@ -326,14 +329,20 @@ export function App() {
       }
 
       setDiscoverError("");
-      setDiscoverLoading(true);
-      setDiscoverLoadingLabel(st.edhrec.length > 0 ? "Fetching EDHREC…" : "Searching…");
+      if (append) {
+        setDiscoverLoadingMore(true);
+      } else {
+        setDiscoverLoadingMore(false);
+        setDiscoverLoading(true);
+        setDiscoverLoadingLabel(st.edhrec.length > 0 ? "Fetching EDHREC…" : "Searching…");
+      }
       const t0 = performance.now();
 
       const activeDeck = deckOverride !== undefined ? deckOverride : committedDeckRef.current;
       // Deck-first architecture: Find Upgrades ALWAYS requires a loaded Commander deck
       if (!activeDeck?.text) {
         setDiscoverLoading(false);
+        setDiscoverLoadingMore(false);
         setDiscoverLoadingLabel("");
         setDiscoverItems([]);
         setDiscoverMeta(null);
@@ -471,13 +480,18 @@ export function App() {
       } catch (err) {
         if (seq !== discoverSeqRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
-        setDiscoverItems([]);
-        setDiscoverMeta(null);
-        setDiscoverError(msg);
-        engine.setEngineError(msg);
+        if (append) {
+          toast.error(msg);
+        } else {
+          setDiscoverItems([]);
+          setDiscoverMeta(null);
+          setDiscoverError(msg);
+          engine.setEngineError(msg);
+        }
       } finally {
         if (seq === discoverSeqRef.current) {
           setDiscoverLoading(false);
+          setDiscoverLoadingMore(false);
           setDiscoverLoadingLabel("");
           setHasSearchedOnce(true);
         }
@@ -1307,6 +1321,32 @@ export function App() {
     discoverMeta !== null &&
     discoverItems.length >= discoverLimit &&
     discoverItems.length < discoverMeta.total;
+
+  const loadMoreDiscover = useCallback(() => {
+    if (discoverLoading || discoverLoadingMore || !hasMoreDiscover) return;
+    const nextLim = discoverLimit + DISCOVER_PAGE_SIZE;
+    setDiscoverLimit(nextLim);
+    executeDiscover(searchRef.current, nextLim, { append: true });
+  }, [discoverLimit, discoverLoading, discoverLoadingMore, executeDiscover, hasMoreDiscover]);
+
+  // Seamless infinite scroll: prefetch next batch ~700px before reaching the bottom of the grid
+  useEffect(() => {
+    if (activeTab !== "upgrades" || !hasMoreDiscover || discoverLoading || discoverLoadingMore) return;
+    const sentinel = loadMoreSentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver === "undefined") return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer.disconnect();
+          loadMoreDiscover();
+        }
+      },
+      { rootMargin: "700px 0px" }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [activeTab, hasMoreDiscover, discoverLoading, discoverLoadingMore, loadMoreDiscover]);
 
   const discoverEmptyState = useMemo(() => {
     if (rxError) {
@@ -2449,19 +2489,27 @@ export function App() {
               </div>
 
               {hasMoreDiscover && (
-                <div className="flex justify-center pt-2">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    disabled={discoverLoading}
-                    onClick={() => {
-                      const nextLim = discoverLimit + DISCOVER_PAGE_SIZE;
-                      setDiscoverLimit(nextLim);
-                      executeDiscover(search, nextLim);
-                    }}
-                  >
-                    {discoverLoading ? "Loading…" : `Load ${DISCOVER_PAGE_SIZE} more cards`}
-                  </Button>
+                <div
+                  ref={loadMoreSentinelRef}
+                  className="flex min-h-12 items-center justify-center pt-2"
+                >
+                  {discoverLoadingMore ? (
+                    <span className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                      <Loader2 className="size-3.5 animate-spin" />
+                      Loading more cards…
+                    </span>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={discoverLoading}
+                      onClick={loadMoreDiscover}
+                      className="text-xs text-muted-foreground hover:text-foreground"
+                    >
+                      Load {DISCOVER_PAGE_SIZE} more cards
+                    </Button>
+                  )}
                 </div>
               )}
             </div>
