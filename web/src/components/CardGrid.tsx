@@ -12,6 +12,7 @@ import {
   CardSignalBadges,
   DeckToggleButton,
   FlipCardArt,
+  FunctionalTagBadge,
   hasCardSignalBadges,
   MTG_CARD_RADIUS_CLS,
   SaveCardButton,
@@ -246,16 +247,12 @@ export function ListCardRow({
         {card.functional_tags.length > 0 && (
           <div className="flex flex-wrap gap-1 pt-0.5">
             {card.functional_tags.slice(0, 5).map((slug) => (
-              <Badge
+              <FunctionalTagBadge
                 key={slug}
-                variant="outline"
-                asChild
-                className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground hover:border-ring hover:text-foreground"
-              >
-                <button type="button" onClick={() => onAddTag(slug)} title={`Filter by category: ${slug}`}>
-                  {slug.replace(/-/g, " ")}
-                </button>
-              </Badge>
+                slug={slug}
+                label={slug.replace(/-/g, " ")}
+                onClick={() => onAddTag(slug)}
+              />
             ))}
           </div>
         )}

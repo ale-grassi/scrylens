@@ -1,10 +1,11 @@
-import { type MouseEvent, type ReactNode, useEffect, useState } from "react";
+import { createContext, type MouseEvent, type ReactNode, useContext, useEffect, useMemo, useState } from "react";
 import { Bookmark, BookmarkCheck, Crown, LayoutGrid, List, Minus, Plus, RotateCw, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatEdhrecBadge } from "@/lib/edhrec";
-import type { CardHit, ViewMode } from "@/lib/types";
+import type { CardHit, TagItem, ViewMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 /** Matches official physical MTG / Scryfall card corner geometry at every size (clips baked-in white JPEG corners). */
@@ -188,6 +189,83 @@ export function CardSignalBadge({
     <ToneBadge tone={SIGNAL_TO_SEMANTIC[tone]} appearance={appearance} title={title} className={className}>
       {children}
     </ToneBadge>
+  );
+}
+
+/** Strips Scryfall Tagger markdown links `[label](https://...)` into clean readable prose for tooltips & dropdowns. */
+export function formatTagDescriptionPlain(raw?: string | null): string {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  return s.replace(/\[([^\]]+)\]\(https?:\/\/[^)\s]+\)/g, "$1").replace(/\s+/g, " ").trim();
+}
+
+const TagCatalogContext = createContext<Map<string, TagItem>>(new Map());
+
+/** Provides O(1) Scryfall functional-tag descriptions and card counts to any `<FunctionalTagBadge>` in the app. */
+export function TagCatalogProvider({ tags, children }: { tags: TagItem[]; children: ReactNode }) {
+  const bySlug = useMemo(() => {
+    const map = new Map<string, TagItem>();
+    for (const t of tags) {
+      map.set(t.slug.toLowerCase(), t);
+    }
+    return map;
+  }, [tags]);
+  return <TagCatalogContext.Provider value={bySlug}>{children}</TagCatalogContext.Provider>;
+}
+
+/**
+ * Centralized clickable Scryfall functional-tag pill with a shadcn `<Tooltip>` hover card showing
+ * the tag's description and card count. Reused across Card Detail Modal and Find Upgrades List view.
+ */
+export function FunctionalTagBadge({
+  slug,
+  label,
+  variant = "outline",
+  onClick,
+  className,
+}: {
+  slug: string;
+  label?: string;
+  variant?: "outline" | "secondary";
+  onClick: () => void;
+  className?: string;
+}) {
+  const catalog = useContext(TagCatalogContext);
+  const info = catalog.get(slug.toLowerCase());
+  const desc = formatTagDescriptionPlain(info?.description);
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Badge
+          variant={variant}
+          asChild
+          className={cn(
+            "cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-normal hover:border-ring hover:text-foreground",
+            variant === "outline" && "text-muted-foreground",
+            className
+          )}
+        >
+          <button type="button" onClick={onClick}>
+            {label ?? slug}
+          </button>
+        </Badge>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="space-y-1 text-left">
+        <div className="flex items-center justify-between gap-3">
+          <span className="font-mono text-[11px] font-semibold text-foreground">{slug}</span>
+          {info && info.cards > 0 && (
+            <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
+              {info.cards.toLocaleString()} cards
+            </span>
+          )}
+        </div>
+        <p className="text-[11px] leading-snug text-muted-foreground">
+          {desc || "Scryfall functional tag grouping cards with this mechanical role."}
+        </p>
+        <p className="text-[10px] text-muted-foreground/75">Click to filter upgrades by this tag</p>
+      </TooltipContent>
+    </Tooltip>
   );
 }
 

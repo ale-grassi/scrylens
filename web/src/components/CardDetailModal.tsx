@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, ChevronLeft, ChevronRight, Copy, ExternalLink, Sparkles, X, ZoomIn } from "lucide-react";
 import { toast } from "sonner";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -21,6 +20,7 @@ import {
   CardSignalBadge,
   DeckToggleButton,
   FlipCardArt,
+  FunctionalTagBadge,
   MTG_CARD_RADIUS_CLS,
   SaveCardButton,
 } from "@/components/CardVisuals";
@@ -451,27 +451,21 @@ export function CardDetailModal({
                 <OracleText text={card.oracle} className="text-sm leading-relaxed" />
               </div>
 
-              {/* Tags */}
+              {/* Tags (hover any tag for its Scryfall description + card count) */}
               {card.functional_tags.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                   {card.functional_tags.map((slug) => (
-                    <Badge
+                    <FunctionalTagBadge
                       key={slug}
+                      slug={slug}
+                      label={`+ ${slug}`}
                       variant="secondary"
-                      asChild
-                      className="cursor-pointer font-mono text-[11px] hover:bg-accent"
-                    >
-                      <button
-                        type="button"
-                        title={`Filter Discover by tag "${slug}"`}
-                        onClick={() => {
-                          onClose();
-                          onAddTag(slug);
-                        }}
-                      >
-                        + {slug}
-                      </button>
-                    </Badge>
+                      className="font-mono hover:bg-accent"
+                      onClick={() => {
+                        onClose();
+                        onAddTag(slug);
+                      }}
+                    />
                   ))}
                 </div>
               )}

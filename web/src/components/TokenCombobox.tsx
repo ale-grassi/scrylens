@@ -8,6 +8,7 @@ export interface ComboOption {
   value: string;
   label: string;
   meta?: string;
+  description?: string;
   imageUrl?: string;
 }
 
@@ -267,7 +268,14 @@ export function TokenCombobox({
                           />
                         </span>
                       )}
-                      <span className="truncate font-medium">{opt.label}</span>
+                      <span className="min-w-0">
+                        <span className="block truncate font-medium">{opt.label}</span>
+                        {opt.description && (
+                          <span className="block truncate text-[11px] text-muted-foreground">
+                            {opt.description}
+                          </span>
+                        )}
+                      </span>
                     </span>
                     {opt.meta &&
                       (opt.meta.includes("{") ? (

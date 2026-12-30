@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -106,7 +105,6 @@ interface DeckGapsViewProps {
   onSelectSavedDeck: (entry: SavedDeckEntry) => Promise<void>;
   onDeleteSavedDeck: (id: string) => void;
   onClearDeck: () => void;
-  onOpenAskAi: () => void;
   onOpenExport: () => void;
   onApplyGapQuery: (q: GapQuerySpec) => void;
   onDeckDiscoveryShortcut: (sortMode: string, newOnly: boolean) => void;
@@ -504,7 +502,6 @@ export function DeckGapsView({
   onSelectSavedDeck,
   onDeleteSavedDeck,
   onClearDeck,
-  onOpenAskAi,
   onOpenExport,
   onApplyGapQuery,
   onDeckDiscoveryShortcut,
@@ -1421,16 +1418,6 @@ export function DeckGapsView({
               >
                 <Sparkles className="size-3.5" />
                 Find Upgrades
-              </Button>
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={onOpenAskAi}
-                className="gap-1.5"
-              >
-                <Bot className="size-3.5" />
-                Ask AI
               </Button>
               <Button type="button" variant="outline" size="sm" onClick={onOpenExport} className="gap-1.5">
                 <Download className="size-3.5" />

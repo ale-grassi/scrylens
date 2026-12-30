@@ -44,11 +44,17 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Toaster } from "@/components/ui/sonner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { AskAiDialog } from "@/components/AskAiDialog";
 import { CardDetailModal } from "@/components/CardDetailModal";
 import { CardGridSkeleton, CardResultsView } from "@/components/CardGrid";
 import { CardName, CardPreviewProvider } from "@/components/CardHoverPreview";
-import { BracketBadge, ViewModeToggle } from "@/components/CardVisuals";
+import {
+  BracketBadge,
+  formatTagDescriptionPlain,
+  TagCatalogProvider,
+  ViewModeToggle,
+} from "@/components/CardVisuals";
 import { computeEffectiveBracket, DeckGapsView, ROLE_GROUP_PRIORITY } from "@/components/DeckGapsView";
 import { ExportDeckDialog } from "@/components/ExportDeckDialog";
 import { ManaSymbols } from "@/components/ManaText";
@@ -1041,6 +1047,7 @@ export function App() {
         value: t.slug,
         label: t.slug,
         meta: `${t.cards.toLocaleString()} cards`,
+        description: formatTagDescriptionPlain(t.description) || undefined,
       }));
     },
     [engine.allTags]
@@ -1122,6 +1129,7 @@ export function App() {
           value: `${ext.prefix}${t.value} `,
           label: `${ext.prefix}${t.label}`,
           meta: t.meta,
+          description: t.description,
         }));
       }
 
@@ -1805,7 +1813,9 @@ export function App() {
   );
 
   return (
-    <CardPreviewProvider resolveCardDetail={resolveHoverCard}>
+    <TooltipProvider delayDuration={180}>
+      <TagCatalogProvider tags={engine.allTags}>
+        <CardPreviewProvider resolveCardDetail={resolveHoverCard}>
       <Tabs
         value={activeTab}
         onValueChange={handleTabChange}
@@ -2051,7 +2061,6 @@ export function App() {
               onSelectSavedDeck={handleSelectSavedDeck}
               onDeleteSavedDeck={handleDeleteSavedDeck}
               onClearDeck={handleClearDeck}
-              onOpenAskAi={() => setAskAiOpen(true)}
               onOpenExport={() => setExportOpen(true)}
               onApplyGapQuery={handleApplyGapQuery}
               onDeckDiscoveryShortcut={handleDeckDiscoveryShortcut}
@@ -2999,6 +3008,8 @@ export function App() {
         <Toaster theme={theme} position="bottom-center" />
       </Tabs>
     </CardPreviewProvider>
+    </TagCatalogProvider>
+    </TooltipProvider>
   );
 }
 
