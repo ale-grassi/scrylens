@@ -25,7 +25,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { copyToClipboard, encodeDeckFragment, GAP_TITLES, ROLE_TARGETS } from "@/lib/deckCodec";
+import { copyToClipboard, GAP_TITLES, ROLE_TARGETS } from "@/lib/deckCodec";
 import type { CommittedDeck, DeckCombosReport, SiteManifest, TriageRecord } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -140,7 +140,6 @@ export function AskAiDialog({
   const [customGoal, setCustomGoal] = useState("");
   const [includeAnalysis, setIncludeAnalysis] = useState(true);
   const [includeSaved, setIncludeSaved] = useState(true);
-  const [deckFrag, setDeckFrag] = useState("");
   const [editedPrompt, setEditedPrompt] = useState<string | null>(null);
   const [workerInput, setWorkerInput] = useState<string>(loadSavedWorkerBase);
   const [workerHealth, setWorkerHealth] = useState<WorkerHealthState>("idle");
@@ -150,7 +149,6 @@ export function AskAiDialog({
   const cleanBase = normalizeWorkerBase(workerInput);
   const mcpUrl = cleanBase ? `${cleanBase}/mcp` : "";
   const llmsUrl = cleanBase ? `${cleanBase}/llms.txt` : "";
-  const deckApiUrl = cleanBase && deckFrag ? `${cleanBase}/api/deck?d=${encodeURIComponent(deckFrag)}` : "";
 
   const activeSaved = useMemo(
     () => savedCards.filter((c) => c.decision !== "reject"),
@@ -164,24 +162,6 @@ export function AskAiDialog({
   }, [manifest]);
 
   const cardCountLabel = manifest?.n_cards ? manifest.n_cards.toLocaleString() : "32,650+";
-
-  // Clear stale fragment immediately when deck text changes; re-encode cleanly
-  const deckTextVal = committedDeck?.text || "";
-  useEffect(() => {
-    setDeckFrag("");
-    if (!open || !deckTextVal) return;
-    let cancelled = false;
-    encodeDeckFragment(deckTextVal)
-      .then((frag) => {
-        if (!cancelled) setDeckFrag(frag);
-      })
-      .catch(() => {
-        if (!cancelled) setDeckFrag("");
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, deckTextVal]);
 
   // Verify Worker /health cleanly when dialog opens or Worker URL changes (checks ok && ready honestly! Opus P3)
   useEffect(() => {
@@ -245,18 +225,17 @@ export function AskAiDialog({
   const oneLineConnectPrompt = useMemo(() => {
     const cmdrs = committedDeck?.report.commanders.join(" + ") || "Commander deckbuilding";
     if (cleanBase) {
-      return `Connect to ScryLens (${mcpUrl} for MCP, or read ${llmsUrl} via HTTP) to search all ${cardCountLabel} Commander cards, score ${modelLabel} deck upgrades, and verify combos for ${cmdrs}.${
-        deckApiUrl ? ` Full deck data: ${deckApiUrl}` : ""
-      }`;
+      return `Connect to ScryLens (${mcpUrl} for MCP, or HTTP ${llmsUrl}; batch card lookup via GET ${cleanBase}/api/cards?names=Card+A;Card+B) to search all ${cardCountLabel} Commander cards, score ${modelLabel} deck upgrades, and verify combos for ${cmdrs}.`;
     }
     return `Review my ${cmdrs} Commander deck using ScryLens. Verify exact oracle text, color identity, and Commander Spellbook combos before suggesting cuts or upgrades.`;
-  }, [cardCountLabel, cleanBase, committedDeck, deckApiUrl, llmsUrl, mcpUrl, modelLabel]);
+  }, [cardCountLabel, cleanBase, committedDeck, llmsUrl, mcpUrl, modelLabel]);
 
-  // Compact prompt design: fits under 5,800 URL-encoded chars for TRUE 1-click launch in Claude & ChatGPT! (U1)
+  // Compact prompt design: embeds deck summary + full decklist inline (never relies on huge ?d= URLs that web-fetch tools reject!)
+  // AND gives concise MCP + batch HTTP (/api/cards?names=...) instructions so Claude/ChatGPT never hit fetch rate limits.
   const generatedPrompt = useMemo(() => {
     if (!committedDeck) {
       const lines = [
-        `Connect to ScryLens (${mcpUrl || "https://scrylens.agras.si/mcp"} for MCP, or read ${llmsUrl || "https://scrylens.agras.si/llms.txt"} via HTTP) to search all ${cardCountLabel} Commander cards, score ${modelLabel} deck upgrades, estimate Commander Brackets, and verify 130,000+ Commander Spellbook combos.`,
+        `Connect to ScryLens (${mcpUrl || "https://scrylens.agras.si/mcp"} for MCP, or HTTP ${llmsUrl || "https://scrylens.agras.si/llms.txt"}; batch card lookup GET ${(cleanBase || "https://scrylens.agras.si")}/api/cards?names=Card+A;Card+B) to search all ${cardCountLabel} Commander cards, score ${modelLabel} deck upgrades, estimate Commander Brackets, and verify 130,000+ Commander Spellbook combos.`,
       ];
       if (customGoal.trim()) {
         lines.push("", `Goal: ${customGoal.trim()}`);
@@ -279,22 +258,17 @@ export function AskAiDialog({
       lines.push(`Notes: ${customGoal.trim()}`);
     }
 
-    // Live Gateway mode: super-compact 1-click prompt referencing live API + MCP directly.
-    // If the gateway health check failed (unreachable), fall back cleanly to standalone mode (Opus P2 #10).
-    if (cleanBase && deckApiUrl && workerHealth !== "unreachable") {
+    if (cleanBase && workerHealth !== "unreachable") {
       lines.push("");
-      lines.push(`Live deck JSON (decklist + bracket + gaps + combos): ${deckApiUrl}`);
-      lines.push(`ScryLens MCP: ${mcpUrl} | HTTP guide: ${llmsUrl}`);
       lines.push(
-        `Use ScryLens (${modelLabel}) to look up exact oracle text, score upgrades, and verify combos.`
+        `ScryLens Tools: MCP ${mcpUrl} | Batch card lookup (up to 40 cards in 1 call): ${cleanBase}/api/cards?names=Card+A;Card+B | Search: ${cleanBase}/api/search?q=...&ci=${rep.color_identity || "C"} | Guide: ${llmsUrl}`
       );
-      if (includeSaved && activeSaved.length > 0) {
-        lines.push(`Shortlist: ${activeSaved.slice(0, 15).map((s) => s.name).join(", ")}`);
-      }
-      return lines.join("\n");
+      lines.push(
+        `Tip: Use ONE batched /api/cards?names=... call instead of many single /api/card requests.`
+      );
     }
 
-    // Standalone compact mode (no duplicate share link so full 100-card decks stay < 5,800 encoded chars!)
+    // Always include precomputed Bracket/Roles/Gaps/Combos + plain decklist inline so AI chats never need to fetch a huge URL!
     if (includeAnalysis) {
       const totalMana = rep.composition.lands + rep.composition.mdfc_lands;
       const roleBits = ROLE_TARGETS.filter((r) => !r.blueOnly || rep.color_identity.includes("U")).map(
@@ -336,7 +310,6 @@ export function AskAiDialog({
     cleanBase,
     committedDeck,
     customGoal,
-    deckApiUrl,
     deckCombos,
     effectiveBracket,
     includeAnalysis,

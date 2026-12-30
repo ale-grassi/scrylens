@@ -32,7 +32,7 @@ export const STATIC_WEB_PATH_RE =
 const IMMUTABLE_ASSET_RE =
   /^\/(?:assets\/|(?:pack|synergy|combos|svd|potion)-[a-f0-9]+\.bin\.gz$|scrylens-[a-f0-9]+\.wasm$)/;
 const PROXY_TIMEOUT_MS = 15_000;
-const CACHEABLE_API_PATHS = new Set(["/api/card", "/api/search", "/api/similar", "/api/tags"]);
+const CACHEABLE_API_PATHS = new Set(["/api/card", "/api/cards", "/api/search", "/api/similar", "/api/tags"]);
 
 let cachedEngine: ScrylensWasmEngine | null = null;
 let cachedKey = "";

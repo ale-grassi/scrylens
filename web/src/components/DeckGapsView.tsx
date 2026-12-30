@@ -2009,7 +2009,7 @@ export function DeckGapsView({
                       {sec.count}
                     </Badge>
                   </CardHeader>
-                  <CardContent className="divide-y divide-border/60 px-2 pb-2 pt-0">
+                  <CardContent className="space-y-0.5 px-2 pb-2 pt-0">
                     {sec.entries.map((entry) => {
                       const flatIdx = groupedDeckSections.flatCards.findIndex((c) => c.name === entry.card.name);
                       const mdfc = isMdfcLand(entry.card);

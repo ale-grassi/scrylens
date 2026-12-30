@@ -119,7 +119,9 @@ directly from this server with ZERO authentication or installation.
 ## Option B: Direct HTTP REST Endpoints (Works from ANY chat or agent with web fetch)
 - OpenAPI 3.1 schema: ${origin}/openapi.json
 - Health & dataset counts: GET ${origin}/api/status
-- Exact card lookup (full oracle text, mana cost, CI, EDHREC rank, Game Changer, tags):
+- Batch card lookup (RECOMMENDED — up to 40 cards in ONE call, semicolon-separated, avoids web-fetch rate limits!):
+    GET ${origin}/api/cards?names=Orcish+Bowmasters;Archivist+of+Oghma;Mangara,+the+Diplomat
+- Single card lookup (full oracle text, mana cost, CI, EDHREC rank, Game Changer, tags):
     GET ${origin}/api/card?name=Kaalia+of+the+Vast
 - Multi-channel card discovery (concept + Scryfall tags + strict filters by default):
     GET ${origin}/api/search?q=whenever+you+draw+your+second+card+each+turn&ci=esper&mv_max=4&no_gc=true&top=15
@@ -160,6 +162,22 @@ export function buildOpenApiSchema(origin: string): Record<string, unknown> {
           summary: "Look up full oracle text, mana cost, color identity, EDHREC rank, and tags for a Commander card",
           parameters: [{ name: "name", in: "query", required: true, schema: { type: "string" } }],
           responses: { "200": { description: "Card details" }, "404": { description: "Card not found" } },
+        },
+      },
+      "/api/cards": {
+        get: {
+          operationId: "scrylensBatchCards",
+          summary: "Batch lookup up to 40 Commander cards in ONE GET request (semicolon-separated or repeated ?names= params)",
+          parameters: [
+            {
+              name: "names",
+              in: "query",
+              required: true,
+              schema: { type: "string" },
+              description: "Semicolon-separated card names (or repeat ?names= param; commas inside card names are preserved)",
+            },
+          ],
+          responses: { "200": { description: "Batch card details" } },
         },
       },
       "/api/search": {
@@ -403,9 +421,75 @@ export async function handleHttpApiRequest(
       return jsonResp(engine.getStatus(), 200, "public, max-age=60");
     }
 
+    if (path === "/api/cards" && request.method === "GET") {
+      const rawParams = [
+        ...url.searchParams.getAll("names"),
+        ...url.searchParams.getAll("name"),
+        ...url.searchParams.getAll("cards"),
+      ];
+      const uniqueNames: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of rawParams) {
+        for (const piece of raw.split(/[;|]/)) {
+          const clean = piece.trim().slice(0, 140);
+          if (!clean) continue;
+          const k = clean.toLowerCase();
+          if (!seen.has(k)) {
+            seen.add(k);
+            uniqueNames.push(clean);
+            if (uniqueNames.length >= 40) break;
+          }
+        }
+        if (uniqueNames.length >= 40) break;
+      }
+      if (uniqueNames.length === 0) {
+        return jsonResp({ error: "Provide ?names=Card+A;Card+B;Card+C (up to 40 semicolon-separated card names)" }, 400);
+      }
+      await engine.ensureReady(waitUntil);
+      const cards: Record<string, unknown>[] = [];
+      const missing: string[] = [];
+      for (const nm of uniqueNames) {
+        try {
+          const raw = await engine.cardDetail(nm, waitUntil);
+          cards.push(slimHit(raw, true));
+        } catch {
+          missing.push(nm);
+        }
+      }
+      return jsonResp(
+        { requested: uniqueNames.length, found: cards.length, missing, cards },
+        200,
+        "public, max-age=300"
+      );
+    }
+
     if (path === "/api/card" && request.method === "GET") {
-      const name = (url.searchParams.get("name") || url.searchParams.get("card") || "").trim().slice(0, 140);
-      if (!name) return jsonResp({ error: "Provide ?name=<card name>" }, 400);
+      const rawName = (url.searchParams.get("name") || url.searchParams.get("card") || "").trim();
+      if (!rawName) return jsonResp({ error: "Provide ?name=<card name>" }, 400);
+      // Gracefully support semicolon-separated multi-card lookups on /api/card too
+      if (rawName.includes(";") || rawName.includes("|")) {
+        const names = rawName
+          .split(/[;|]/)
+          .map((s) => s.trim().slice(0, 140))
+          .filter(Boolean)
+          .slice(0, 40);
+        await engine.ensureReady(waitUntil);
+        const cards: Record<string, unknown>[] = [];
+        const missing: string[] = [];
+        for (const nm of names) {
+          try {
+            cards.push(slimHit(await engine.cardDetail(nm, waitUntil), true));
+          } catch {
+            missing.push(nm);
+          }
+        }
+        return jsonResp(
+          { requested: names.length, found: cards.length, missing, cards },
+          200,
+          "public, max-age=300"
+        );
+      }
+      const name = rawName.slice(0, 140);
       const raw = await engine.cardDetail(name, waitUntil);
       return jsonResp(slimHit(raw, true), 200, "public, max-age=300");
     }

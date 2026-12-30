@@ -1057,6 +1057,7 @@ export function App() {
           value: c.name,
           label: c.name,
           meta: c.mana_cost || c.type_line.split(" — ")[0],
+          imageUrl: c.image_url || undefined,
         }));
     },
     [engine]
@@ -1106,6 +1107,7 @@ export function App() {
           value: `${formatSimilarToken(c.value)} `,
           label: c.label,
           meta: c.meta,
+          imageUrl: c.imageUrl,
         }));
       }
 
