@@ -15,13 +15,17 @@ export const CARD_GLASS_BTN_CLS =
   "border border-white/20 bg-zinc-950/75 text-white shadow-sm backdrop-blur-md hover:border-white/35 hover:bg-white/20 hover:text-white dark:hover:bg-white/20 focus-visible:ring-white/75";
 
 export const CARD_GLASS_BTN_SAVED_CLS =
-  "border border-emerald-400/70 bg-emerald-600/85 text-white shadow-sm backdrop-blur-md hover:bg-emerald-500/90 hover:text-white dark:hover:bg-emerald-500/90 focus-visible:ring-white/75";
+  "border border-amber-400/70 bg-amber-500/90 text-zinc-950 shadow-sm backdrop-blur-md hover:bg-amber-400 hover:text-zinc-950 dark:hover:bg-amber-400 focus-visible:ring-white/75";
 
 export const CARD_GLASS_BTN_ADD_CLS =
-  "border border-sky-400/50 bg-sky-600/80 text-white shadow-sm backdrop-blur-md hover:border-sky-300/75 hover:bg-sky-500/90 hover:text-white dark:hover:bg-sky-500/90 focus-visible:ring-white/75";
+  "border border-emerald-400/70 bg-emerald-600/85 text-white shadow-sm backdrop-blur-md hover:border-emerald-300/80 hover:bg-emerald-500/90 hover:text-white dark:hover:bg-emerald-500/90 focus-visible:ring-white/75";
 
 export const CARD_GLASS_BTN_REMOVE_CLS =
   "border border-rose-400/55 bg-rose-950/80 text-rose-100 shadow-sm backdrop-blur-md hover:border-rose-400/80 hover:bg-rose-600/90 hover:text-white dark:hover:bg-rose-600/90 focus-visible:ring-white/75";
+
+/** Centralized Saved/Bookmarked card outline rings (gold — never collides with green Deck actions). */
+export const CARD_SAVED_RING_CLS = "ring-2 ring-amber-400/90 shadow-md group-hover:shadow-xl";
+export const CARD_SAVED_RING_SUBTLE_CLS = "ring-1 ring-amber-500/70";
 
 /**
  * Hover/keyboard-focus-visible bottom overlay bar.
@@ -34,13 +38,14 @@ export const CARD_OVERLAY_BAR_BASE_CLS =
 export const CARD_RESTING_STRIP_CLS =
   "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end gap-1 bg-gradient-to-t from-black/80 via-black/30 to-transparent px-1.5 pb-1.5 pt-5 transition-opacity duration-150 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0";
 
-export type SemanticTone = "emerald" | "rose" | "amber" | "sky" | "violet" | "fuchsia" | "neutral";
+export type SemanticTone = "emerald" | "rose" | "amber" | "orange" | "sky" | "violet" | "fuchsia" | "neutral";
 
 /** Single source of truth for tinted shadcn `<Badge>` surfaces across Grid, List, Decklist, Overview, Combos & Modal. */
 export const SEMANTIC_SURFACE_CLS: Record<SemanticTone, string> = {
   emerald: "border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
   rose: "border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-300",
-  amber: "border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300",
+  amber: "border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300",
+  orange: "border-orange-500/45 bg-orange-500/15 text-orange-700 dark:text-orange-300",
   sky: "border-sky-500/45 bg-sky-500/15 text-sky-800 dark:text-sky-300",
   violet: "border-violet-500/45 bg-violet-500/15 text-violet-700 dark:text-violet-300",
   fuchsia: "border-fuchsia-500/45 bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300",
@@ -51,7 +56,8 @@ export const SEMANTIC_SURFACE_CLS: Record<SemanticTone, string> = {
 export const SEMANTIC_GLASS_CLS: Record<SemanticTone, string> = {
   emerald: "border-emerald-400/55 bg-emerald-950/85 text-emerald-200",
   rose: "border-rose-400/60 bg-rose-950/90 text-rose-200",
-  amber: "border-amber-400/55 bg-amber-950/85 text-amber-200",
+  amber: "border-amber-400/65 bg-amber-950/90 text-amber-200",
+  orange: "border-orange-400/60 bg-orange-950/90 text-orange-200",
   sky: "border-sky-400/50 bg-sky-950/85 text-sky-200",
   violet: "border-violet-400/50 bg-violet-950/85 text-violet-200",
   fuchsia: "border-fuchsia-400/55 bg-fuchsia-950/85 text-fuchsia-200",
@@ -70,14 +76,14 @@ export type CardSignalTone =
   | "neutral";
 
 const SIGNAL_TO_SEMANTIC: Record<CardSignalTone, SemanticTone> = {
-  saved: "emerald",
+  saved: "amber",
   inDeck: "emerald",
   sim: "neutral",
   edhrec: "violet",
   gameChanger: "rose",
   newRelease: "fuchsia",
   sleeper: "sky",
-  combo: "amber",
+  combo: "orange",
   neutral: "neutral",
 };
 
@@ -437,7 +443,7 @@ export function SaveCardButton({
         className={cn(
           "h-6 gap-1 px-1.5 text-[11px] font-medium",
           isSaved
-            ? "text-emerald-600 hover:bg-emerald-500/15 hover:text-emerald-500 dark:text-emerald-400"
+            ? "text-amber-600 hover:bg-amber-500/15 hover:text-amber-500 dark:text-amber-400"
             : "text-muted-foreground hover:text-foreground",
           className
         )}
@@ -492,7 +498,7 @@ export function SaveCardButton({
       className={cn(
         "h-7 gap-1 px-2 text-xs font-medium",
         isSaved
-          ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 hover:text-emerald-800 dark:text-emerald-400 dark:hover:text-emerald-300"
+          ? "border-amber-500/65 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 hover:text-amber-900 dark:text-amber-300 dark:hover:text-amber-200"
           : "text-muted-foreground hover:text-foreground",
         className
       )}
@@ -603,7 +609,7 @@ export function DeckToggleButton({
           "h-6 gap-1 px-1.5 text-[11px] font-medium text-muted-foreground",
           inDeck
             ? "hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400"
-            : "hover:bg-sky-500/15 hover:text-sky-600 dark:hover:text-sky-400",
+            : "hover:bg-emerald-500/15 hover:text-emerald-600 dark:hover:text-emerald-400",
           className
         )}
       >
@@ -656,7 +662,7 @@ export function DeckToggleButton({
         "h-7 gap-1 px-2 text-xs font-medium",
         inDeck
           ? "border-rose-500/45 text-rose-700 hover:bg-rose-500/15 hover:text-rose-800 dark:text-rose-400 dark:hover:text-rose-300"
-          : "border-sky-500/50 bg-sky-500/10 text-sky-700 hover:bg-sky-500/20 hover:text-sky-800 dark:text-sky-300 dark:hover:text-sky-200",
+          : "border-emerald-500/55 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 hover:text-emerald-800 dark:text-emerald-300 dark:hover:text-emerald-200",
         className
       )}
     >

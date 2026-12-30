@@ -6,6 +6,8 @@ import { useCardPreview } from "@/components/CardHoverPreview";
 import {
   CARD_OVERLAY_BAR_BASE_CLS,
   CARD_RESTING_STRIP_CLS,
+  CARD_SAVED_RING_CLS,
+  CARD_SAVED_RING_SUBTLE_CLS,
   CardFlipButton,
   CardSignalBadges,
   DeckToggleButton,
@@ -81,7 +83,7 @@ export function GridCardTile({
       buttonClassName="card-name-btn"
       ringClass={
         isSaved
-          ? "ring-2 ring-emerald-500/90 shadow-md group-hover:shadow-xl"
+          ? CARD_SAVED_RING_CLS
           : "ring-1 ring-border/75 shadow-sm group-hover:ring-ring/75 group-hover:shadow-xl"
       }
       onClick={(e) => onOpen(index, e.currentTarget)}
@@ -179,7 +181,7 @@ export function ListCardRow({
       data-card-key={cardKey(card.name)}
       className={cn(
         "grid grid-cols-[52px_minmax(0,1fr)] gap-3 border-border/80 bg-card p-3 transition-colors hover:border-ring/60 sm:grid-cols-[56px_minmax(0,1fr)_auto]",
-        isSaved && "ring-1 ring-emerald-500/70"
+        isSaved && CARD_SAVED_RING_SUBTLE_CLS
       )}
     >
       <button

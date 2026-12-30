@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Copy, Download, PlusCircle, RotateCcw, Trash2, Upload, X } from "lucide-react";
 import { toast } from "sonner";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -13,6 +12,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { useCardPreview } from "@/components/CardHoverPreview";
+import { CardSignalBadge } from "@/components/CardVisuals";
 import { ManaSymbols } from "@/components/ManaText";
 import { cardKey, copyToClipboard } from "@/lib/deckCodec";
 import type { TriageDecision, TriageRecord } from "@/lib/types";
@@ -99,12 +99,9 @@ function SavedCardRow({
           </button>
           {item.mana_cost && <ManaSymbols text={item.mana_cost} className="text-xs" />}
           {inDeck && (
-            <Badge
-              variant="outline"
-              className="border-emerald-500/50 bg-emerald-500/15 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-300"
-            >
+            <CardSignalBadge tone="inDeck" appearance="surface">
               In Deck
-            </Badge>
+            </CardSignalBadge>
           )}
         </div>
         <Button

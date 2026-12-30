@@ -16,6 +16,7 @@ import { useCardPreview } from "@/components/CardHoverPreview";
 import {
   CARD_GLASS_BTN_CLS,
   CARD_OVERLAY_BAR_BASE_CLS,
+  CARD_SAVED_RING_CLS,
   CardFlipButton,
   CardSignalBadge,
   DeckToggleButton,
@@ -543,7 +544,7 @@ export function CardDetailModal({
                             className={cn(
                               "group relative aspect-[488/680] w-full overflow-hidden bg-muted text-left transition-all duration-150 hover:-translate-y-0.5 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                               MTG_CARD_RADIUS_CLS,
-                              simSaved ? "ring-2 ring-emerald-500/85" : "ring-1 ring-border/75 hover:ring-ring/75"
+                              simSaved ? CARD_SAVED_RING_CLS : "ring-1 ring-border/75 hover:ring-ring/75"
                             )}
                           >
                             {simThumb ? (
