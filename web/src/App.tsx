@@ -916,12 +916,53 @@ export function App() {
     await analyzeDeckText(entry.text, { preferredTitle: entry.title });
   };
 
-  const handleDeleteSavedDeck = (id: string) => {
-    setSavedDecks((prev) => removeSavedDeck(prev, id));
-    if (activeDeckId === id) {
-      setActiveDeckId(null);
+  const resetActiveDeckState = useCallback(() => {
+    deckAnalysisSeqRef.current += 1;
+    combosSeqRef.current += 1;
+    setDeckText("");
+    setCommittedDeck(null);
+    setActiveDeckId(null);
+    setDeckCombos(null);
+    setCombosLoading(false);
+    setCombosError("");
+    setDiscoverItems([]);
+    setDiscoverMeta(null);
+    setHasSearchedOnce(false);
+    setActiveTab("overview");
+    setDeckEditorOpen(false);
+    committedDeckRef.current = null;
+    lastHashDeckRef.current = null;
+    lastAppliedHashRef.current = "";
+    try {
+      localStorage.removeItem(LAST_DECK_KEY);
+    } catch {
+      // ignore
     }
-    toast.success("Removed deck from saved library.");
+    clearDeckHashFromUrl();
+    writeStateToUrl(SEARCH_DEFAULTS, "overview", viewMode, [], false);
+  }, [viewMode]);
+
+  const handleDeleteSavedDeck = (id: string) => {
+    const removed = savedDecks.find((d) => d.id === id) || null;
+    const wasActive =
+      activeDeckId === id ||
+      Boolean(committedDeckRef.current && deckIdentityKey(committedDeckRef.current.report.commanders, "") === id);
+
+    setSavedDecks((prev) => removeSavedDeck(prev, id));
+    if (wasActive) {
+      resetActiveDeckState();
+    }
+    toast.success(removed ? `Removed "${removed.title}".` : "Removed deck.", {
+      action: removed
+        ? {
+            label: "Undo",
+            onClick: () => {
+              setDeckText(removed.text);
+              analyzeDeckText(removed.text, { preferredTitle: removed.title });
+            },
+          }
+        : undefined,
+    });
   };
 
   const handleAddSavedToDeck = async (names: string[]) => {
@@ -961,29 +1002,29 @@ export function App() {
   };
 
   const handleClearDeck = () => {
-    deckAnalysisSeqRef.current += 1;
-    combosSeqRef.current += 1;
-    setDeckText("");
-    setCommittedDeck(null);
-    setActiveDeckId(null);
-    setDeckCombos(null);
-    setCombosLoading(false);
-    setCombosError("");
-    setDiscoverItems([]);
-    setDiscoverMeta(null);
-    setHasSearchedOnce(false);
-    setActiveTab("overview");
-    setDeckEditorOpen(false);
-    committedDeckRef.current = null;
-    lastHashDeckRef.current = null;
-    lastAppliedHashRef.current = "";
-    try {
-      localStorage.removeItem(LAST_DECK_KEY);
-    } catch {
-      // ignore
+    const cur = committedDeckRef.current;
+    const targetId =
+      activeDeckId || (cur ? deckIdentityKey(cur.report.commanders, "") : null);
+    const removed = targetId ? savedDecks.find((d) => d.id === targetId) || null : null;
+
+    if (targetId) {
+      setSavedDecks((prev) => removeSavedDeck(prev, targetId));
     }
-    clearDeckHashFromUrl();
-    writeStateToUrl(SEARCH_DEFAULTS, "overview", viewMode, [], false);
+    resetActiveDeckState();
+
+    if (cur) {
+      const prevText = cur.text;
+      const prevTitle = removed?.title;
+      toast.success(prevTitle ? `Removed "${prevTitle}".` : "Removed deck.", {
+        action: {
+          label: "Undo",
+          onClick: () => {
+            setDeckText(prevText);
+            analyzeDeckText(prevText, { preferredTitle: prevTitle });
+          },
+        },
+      });
+    }
   };
 
   const handleApplyGapQuery = (q: GapQuerySpec) => {
