@@ -2344,82 +2344,76 @@ export function App() {
                         </span>
                       )}
                       {search.sort === "sleeper" ? (
-                        <span className="text-sky-700 dark:text-sky-400">
+                        <span className="font-medium text-sky-700 dark:text-sky-400">
                           · Prioritizing rare picks (EDHREC #3,500+ or unranked)
                         </span>
                       ) : sleeperResultCount > 0 ? (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="xs"
-                          onClick={() => updateSearch({ sort: "sleeper" })}
-                          title="Synergy-192 surfaced these cards outside EDHREC's top 3,500 staples. Click to prioritize underplayed gems."
-                          className="h-5 rounded-full border-sky-500/35 bg-sky-500/10 px-2 text-[11px] font-medium text-sky-700 hover:bg-sky-500/20 hover:text-sky-800 dark:text-sky-300 dark:hover:text-sky-200"
+                        <span
+                          title="Cards in these results ranked #3,500+ or unranked on EDHREC, surfaced by Synergy-192 from your full 99."
+                          className="font-medium text-sky-700 dark:text-sky-400"
                         >
-                          {sleeperResultCount} rare {sleeperResultCount === 1 ? "gem" : "gems"} (EDHREC #3,500+)
-                        </Button>
+                          · {sleeperResultCount} rare {sleeperResultCount === 1 ? "gem" : "gems"} (EDHREC #3,500+)
+                        </span>
                       ) : null}
-                      {discoverMeta.activeModels.length > 0 && (
-                        <Popover>
-                          <PopoverTrigger asChild>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="xs"
-                              className="h-5 gap-1 rounded-full bg-muted/40 px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground"
-                            >
-                              <Info className="size-3" />
-                              vs EDHREC
-                            </Button>
-                          </PopoverTrigger>
-                          <PopoverContent align="start" className="w-80 space-y-2.5 p-3.5 text-xs">
-                            <div className="font-semibold text-foreground">
-                              Why ScryLens AI finds cards EDHREC misses
-                            </div>
-                            <ul className="space-y-2 text-muted-foreground">
-                              <li>
-                                <strong className="text-foreground">Reads your full 99, not just your commander:</strong>{" "}
-                                EDHREC averages generic decks for one commander. Synergy-192 scores all 32,654 legal cards against your entire list to match your exact sub-themes.
-                              </li>
-                              <li>
-                                <strong className="text-foreground">Surfaces Rare · EDHREC #3,500+ gems:</strong>{" "}
-                                Popularity pages bury deep cuts below the same staples. Badges like{" "}
-                                <span className="font-mono text-[11px] text-sky-600 dark:text-sky-400">Rare · EDHREC #14,332</span>{" "}
-                                show the exact EDHREC rank of overlooked fits our AI pulled up.
-                              </li>
-                              <li>
-                                <strong className="text-foreground">Zero wait on brand-new sets:</strong>{" "}
-                                <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">New card (2026)</span>{" "}
-                                releases match immediately from their rules text without waiting months for EDHREC deck counts.
-                              </li>
-                            </ul>
-                            <p className="border-t pt-2 text-[11px] text-muted-foreground">
-                              Want community consensus too? Blend live EDHREC pages anytime under <strong>More Filters</strong>.
-                            </p>
-                          </PopoverContent>
-                        </Popover>
-                      )}
                     </>
                   )}
                 </div>
 
-                <ToggleGroup
-                  type="single"
-                  value={viewMode}
-                  onValueChange={handleViewModeChange}
-                  variant="outline"
-                  size="sm"
-                  aria-label="Result view layout"
-                >
-                  <ToggleGroupItem value="grid" aria-label="Grid view" className="h-7 gap-1 px-2 text-xs">
-                    <LayoutGrid className="size-3.5" />
-                    Grid
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value="list" aria-label="List view" className="h-7 gap-1 px-2 text-xs">
-                    <List className="size-3.5" />
-                    List
-                  </ToggleGroupItem>
-                </ToggleGroup>
+                <div className="flex items-center gap-2">
+                  {discoverMeta && discoverMeta.activeModels.length > 0 && (
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <Button type="button" variant="outline" size="sm" className="h-7 gap-1.5 px-2.5 text-xs">
+                          <Info className="size-3.5 text-muted-foreground" />
+                          Why not EDHREC?
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent align="end" className="w-80 space-y-2.5 p-3.5 text-xs">
+                        <div className="font-semibold text-foreground">
+                          Why ScryLens AI finds cards EDHREC misses
+                        </div>
+                        <ul className="space-y-2 text-muted-foreground">
+                          <li>
+                            <strong className="text-foreground">Reads your full 99, not just your commander:</strong>{" "}
+                            EDHREC averages generic decks for one commander. Synergy-192 scores all 32,654 legal cards against your entire list to match your exact sub-themes.
+                          </li>
+                          <li>
+                            <strong className="text-foreground">Surfaces Rare · EDHREC #3,500+ gems:</strong>{" "}
+                            Popularity pages bury deep cuts below the same staples. Badges like{" "}
+                            <span className="font-mono text-[11px] text-sky-600 dark:text-sky-400">Rare · EDHREC #14,332</span>{" "}
+                            show the exact EDHREC rank of overlooked fits our AI pulled up.
+                          </li>
+                          <li>
+                            <strong className="text-foreground">Zero wait on brand-new sets:</strong>{" "}
+                            <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">New card (2026)</span>{" "}
+                            releases match immediately from their rules text without waiting months for EDHREC deck counts.
+                          </li>
+                        </ul>
+                        <p className="border-t pt-2 text-[11px] text-muted-foreground">
+                          Want community consensus too? Blend live EDHREC pages anytime under <strong>More Filters</strong>.
+                        </p>
+                      </PopoverContent>
+                    </Popover>
+                  )}
+
+                  <ToggleGroup
+                    type="single"
+                    value={viewMode}
+                    onValueChange={handleViewModeChange}
+                    variant="outline"
+                    size="sm"
+                    aria-label="Result view layout"
+                  >
+                    <ToggleGroupItem value="grid" aria-label="Grid view" className="h-7 gap-1 px-2 text-xs">
+                      <LayoutGrid className="size-3.5" />
+                      Grid
+                    </ToggleGroupItem>
+                    <ToggleGroupItem value="list" aria-label="List view" className="h-7 gap-1 px-2 text-xs">
+                      <List className="size-3.5" />
+                      List
+                    </ToggleGroupItem>
+                  </ToggleGroup>
+                </div>
               </div>
 
               {/* Results Grid / List / Skeletons */}
