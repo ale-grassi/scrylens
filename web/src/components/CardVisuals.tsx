@@ -335,17 +335,17 @@ export function SimilarCardButton({
 }: {
   cardName: string;
   onSimilar: (cardName: string) => void;
-  appearance?: "outline" | "glass" | "icon";
+  appearance?: "outline" | "glass" | "compact";
   className?: string;
 }) {
   const label = `Find cards similar to ${cardName}`;
 
-  if (appearance === "icon") {
+  if (appearance === "compact") {
     return (
       <Button
         type="button"
         variant="ghost"
-        size="icon-xs"
+        size="xs"
         title={label}
         aria-label={label}
         onClick={(e) => {
@@ -353,9 +353,10 @@ export function SimilarCardButton({
           if (e.detail > 0) e.currentTarget.blur();
           onSimilar(cardName);
         }}
-        className={cn("size-6 text-muted-foreground hover:text-foreground", className)}
+        className={cn("h-6 gap-1 px-1.5 text-[11px] font-medium text-muted-foreground hover:text-foreground", className)}
       >
         <Sparkles className="size-3" />
+        <span>Similar</span>
       </Button>
     );
   }
@@ -412,18 +413,18 @@ export function SaveCardButton({
   card: CardHit;
   isSaved: boolean;
   onToggleSave: (card: CardHit) => void;
-  appearance?: "outline" | "glass" | "icon";
+  appearance?: "outline" | "glass" | "compact";
   className?: string;
 }) {
   const label = isSaved ? `Remove ${card.name} from Saved` : `Save ${card.name}`;
   const title = isSaved ? label : `Save ${card.name} to your Saved list`;
 
-  if (appearance === "icon") {
+  if (appearance === "compact") {
     return (
       <Button
         type="button"
         variant="ghost"
-        size="icon-xs"
+        size="xs"
         title={title}
         aria-label={label}
         aria-pressed={isSaved}
@@ -434,14 +435,15 @@ export function SaveCardButton({
           onToggleSave(card);
         }}
         className={cn(
-          "size-6",
+          "h-6 gap-1 px-1.5 text-[11px] font-medium",
           isSaved
-            ? "text-emerald-600 hover:text-emerald-500 dark:text-emerald-400"
+            ? "text-emerald-600 hover:bg-emerald-500/15 hover:text-emerald-500 dark:text-emerald-400"
             : "text-muted-foreground hover:text-foreground",
           className
         )}
       >
         {isSaved ? <BookmarkCheck className="size-3" /> : <Bookmark className="size-3" />}
+        <span>{isSaved ? "Saved" : "Save"}</span>
       </Button>
     );
   }
@@ -517,23 +519,24 @@ export function DeckToggleButton({
   isCommander?: boolean;
   onAddToDeck?: (card: CardHit) => void;
   onRemoveFromDeck?: (card: CardHit) => void;
-  appearance?: "outline" | "glass" | "icon";
+  appearance?: "outline" | "glass" | "compact";
   verbose?: boolean;
   className?: string;
 }) {
   if (inDeck && isCommander) {
-    if (appearance === "icon") {
+    if (appearance === "compact") {
       return (
         <Button
           type="button"
           variant="ghost"
-          size="icon-xs"
+          size="xs"
           disabled
           title={`${card.name} is your Commander (change commander in Edit Deck)`}
           aria-label={`${card.name} is your Commander`}
-          className={cn("size-6 text-amber-500", className)}
+          className={cn("h-6 gap-1 px-1.5 text-[11px] font-medium text-amber-500", className)}
         >
           <Crown className="size-3" />
+          <span>Cmdr</span>
         </Button>
       );
     }
@@ -582,12 +585,12 @@ export function DeckToggleButton({
       ? "Add to Deck"
       : "Deck";
 
-  if (appearance === "icon") {
+  if (appearance === "compact") {
     return (
       <Button
         type="button"
         variant="ghost"
-        size="icon-xs"
+        size="xs"
         title={title}
         aria-label={title}
         onClick={(e) => {
@@ -597,14 +600,15 @@ export function DeckToggleButton({
           else onAddToDeck?.(card);
         }}
         className={cn(
-          "size-6 text-muted-foreground",
+          "h-6 gap-1 px-1.5 text-[11px] font-medium text-muted-foreground",
           inDeck
             ? "hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400"
             : "hover:bg-sky-500/15 hover:text-sky-600 dark:hover:text-sky-400",
           className
         )}
       >
-        {inDeck ? <Minus className="size-3.5" /> : <Plus className="size-3.5" />}
+        {inDeck ? <Minus className="size-3" /> : <Plus className="size-3" />}
+        <span>{inDeck ? "Remove" : "Add"}</span>
       </Button>
     );
   }

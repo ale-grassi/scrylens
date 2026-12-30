@@ -379,10 +379,12 @@ function CardTagPopoverButton({
   cardName,
   currentTag,
   onSetTag,
+  onOpenStart,
 }: {
   cardName: string;
   currentTag: string;
   onSetTag: (cardName: string, tag: string) => void;
+  onOpenStart?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [custom, setCustom] = useState(currentTag);
@@ -397,12 +399,18 @@ function CardTagPopoverButton({
   };
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        if (next) onOpenStart?.();
+        setOpen(next);
+      }}
+    >
       <PopoverTrigger asChild>
         <Button
           type="button"
           variant="ghost"
-          size="icon-xs"
+          size="xs"
           title={currentTag ? `Deck tag: #${currentTag} (click to edit)` : `Assign Moxfield tag to ${cardName}`}
           aria-label={`Edit tag for ${cardName}`}
           onClick={(e) => {
@@ -410,11 +418,12 @@ function CardTagPopoverButton({
             if (e.detail > 0) e.currentTarget.blur();
           }}
           className={cn(
-            "size-6",
+            "h-6 gap-1 px-1.5 text-[11px] font-medium",
             currentTag ? "text-primary hover:text-primary" : "text-muted-foreground hover:text-foreground"
           )}
         >
           <Tag className="size-3" />
+          <span>Tag</span>
         </Button>
       </PopoverTrigger>
       <PopoverContent
@@ -1872,7 +1881,7 @@ export function DeckGapsView({
                   />
                 </div>
 
-                <div className="relative min-w-[180px] flex-1 sm:max-w-[240px]">
+                <div className="relative min-w-[180px] flex-1 sm:max-w-[260px]">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                   <Input
                     type="search"
@@ -1884,41 +1893,18 @@ export function DeckGapsView({
                   />
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5 sm:ml-auto">
-                  <ToneBadge
-                    tone={rep.composition.total === 100 ? "emerald" : "amber"}
-                    className="h-7 rounded-full px-2.5 font-mono text-xs font-semibold"
-                  >
-                    {rep.composition.total} / 100
-                    {rep.composition.total !== 100 && (
-                      <span className="ml-1 font-normal">
-                        ({rep.composition.total > 100 ? `+${rep.composition.total - 100}` : rep.composition.total - 100})
-                      </span>
-                    )}
-                  </ToneBadge>
-                  {canUndoDeckEdit && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={onUndoDeckEdit}
-                      className="h-7 gap-1 px-2 text-xs"
-                    >
-                      <Undo2 className="size-3.5" />
-                      Undo
-                    </Button>
-                  )}
+                {canUndoDeckEdit && (
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
-                    onClick={onOpenExport}
-                    className="h-7 gap-1 px-2.5 text-xs"
+                    onClick={onUndoDeckEdit}
+                    className="h-8 shrink-0 gap-1 px-2.5 text-xs"
                   >
-                    <Download className="size-3.5" />
-                    Export
+                    <Undo2 className="size-3.5" />
+                    Undo
                   </Button>
-                </div>
+                )}
               </div>
 
               {/* Row 2: Moxfield-style Group By + Sort By + Unified Grid/List Toggle */}
@@ -2050,27 +2036,28 @@ export function DeckGapsView({
                               className="shrink-0 text-xs transition-opacity group-hover:opacity-0 group-has-[:focus-visible]:opacity-0"
                             />
 
-                            {/* Unified row action buttons (Similar, Save, Tag, Remove) — centralized shadcn controls */}
-                            <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-card/95 pl-2 opacity-0 shadow-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100">
+                            {/* Unified labeled row action buttons (Similar, Save, Tag, Remove) — clear plain-English labels */}
+                            <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md border border-border/70 bg-card/95 px-1 py-0.5 opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-has-[[data-state=open]]:pointer-events-auto group-has-[[data-state=open]]:opacity-100">
                               <SimilarCardButton
                                 cardName={entry.card.name}
                                 onSimilar={(name) => {
                                   preview?.hidePreview();
                                   onSimilar(name);
                                 }}
-                                appearance="icon"
+                                appearance="compact"
                               />
                               <SaveCardButton
                                 card={entry.card}
                                 isSaved={isSaved}
                                 onToggleSave={onToggleSave}
-                                appearance="icon"
+                                appearance="compact"
                               />
                               {!isCmdr && (
                                 <CardTagPopoverButton
                                   cardName={entry.card.name}
                                   currentTag={customTag}
                                   onSetTag={onSetCardTag}
+                                  onOpenStart={() => preview?.hidePreview()}
                                 />
                               )}
                               <DeckToggleButton
@@ -2081,7 +2068,7 @@ export function DeckGapsView({
                                   preview?.hidePreview();
                                   onRemoveCardFromDeck(c);
                                 }}
-                                appearance="icon"
+                                appearance="compact"
                               />
                             </div>
                           </div>
