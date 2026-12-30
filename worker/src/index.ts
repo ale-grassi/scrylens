@@ -21,6 +21,7 @@ export interface Env {
   PAGES_BASE_URL?: string;
   CACHE_TTL_SECONDS?: string;
   ALLOWED_ORIGINS?: string;
+  MOXFIELD_USER_AGENT?: string;
 }
 
 const DEFAULT_PAGES_BASE_URL = "https://ale-grassi.github.io/scrylens";
@@ -166,7 +167,9 @@ export default {
       if (hit) return hit;
     }
 
-    const apiResp = await handleHttpApiRequest(request, url, engine, waitUntil);
+    const apiResp = await handleHttpApiRequest(request, url, engine, waitUntil, {
+      moxfieldUserAgent: env.MOXFIELD_USER_AGENT,
+    });
     if (apiResp !== null) {
       if (edgeCache && cacheKey && apiResp.ok) {
         const toCache = apiResp.clone();

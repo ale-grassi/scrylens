@@ -10,12 +10,13 @@
  */
 
 export interface DetectedDeckUrl {
-  provider: "moxfield" | "archidekt" | "mtggoldfish" | "deckstats" | "tappedout" | "other";
+  provider: "scrylens" | "moxfield" | "archidekt" | "mtggoldfish" | "deckstats" | "tappedout" | "other";
   providerLabel: string;
   url: string;
   steps: string;
   reason: string;
   canDirectImport?: boolean;
+  scrylensFragment?: string;
 }
 
 const DEFAULT_IMPORT_GATEWAY = "https://scrylens.agras.si";
@@ -57,13 +58,25 @@ export function detectDeckUrl(raw: string): DetectedDeckUrl | null {
   try {
     const u = new URL(candidate);
     const host = u.hostname.toLowerCase();
+    // Detect ScryLens share links (#deck=<deflated>) — decoded 100% locally in browser!
+    if (u.hash.startsWith("#deck=") && u.hash.length > 6) {
+      return {
+        provider: "scrylens",
+        providerLabel: "ScryLens Share Link",
+        url: candidate,
+        steps: 'Click "Import Link" to decode and analyze this ScryLens share link locally.',
+        reason: "ScryLens share links decode instantly in your browser with zero external requests.",
+        canDirectImport: true,
+        scrylensFragment: u.hash.slice("#deck=".length),
+      };
+    }
     if (host === "moxfield.com" || host === "www.moxfield.com") {
       return {
         provider: "moxfield",
         providerLabel: "Moxfield",
         url: candidate,
         steps: 'Open the deck → click "More" → "Export" → "Copy for Moxfield" (or MTGO), then click Paste & Analyze below.',
-        reason: "Moxfield blocks direct browser fetches from static sites (Cloudflare HTTP 403).",
+        reason: "Moxfield restricts automated URL fetches to approved API partners.",
       };
     }
     if (host === "archidekt.com" || host === "www.archidekt.com") {

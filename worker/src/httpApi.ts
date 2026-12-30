@@ -369,7 +369,8 @@ export async function handleHttpApiRequest(
   request: Request,
   url: URL,
   engine: ScrylensWasmEngine,
-  waitUntil?: (p: Promise<unknown>) => void
+  waitUntil?: (p: Promise<unknown>) => void,
+  opts: { moxfieldUserAgent?: string } = {}
 ): Promise<Response | null> {
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -501,7 +502,7 @@ export async function handleHttpApiRequest(
 
     if (path === "/api/import-deck" && request.method === "GET") {
       const targetUrl = url.searchParams.get("url") || "";
-      const imported = await fetchDeckFromUrl(targetUrl);
+      const imported = await fetchDeckFromUrl(targetUrl, { moxfieldUserAgent: opts.moxfieldUserAgent });
       return jsonResp(imported, 200, "private, no-store");
     }
 

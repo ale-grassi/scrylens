@@ -13,6 +13,7 @@ import {
   Gem,
   Layers,
   LayoutGrid,
+  Link2,
   List,
   Loader2,
   Pencil,
@@ -44,6 +45,7 @@ import { CardName, useCardPreview } from "@/components/CardHoverPreview";
 import { ManaSymbols } from "@/components/ManaText";
 import {
   copyToClipboard,
+  decodeDeckFragment,
   encodeDeckFragment,
   GAP_TITLES,
   ROLE_LABELS,
@@ -347,9 +349,11 @@ export function DeckGapsView({
   const [comboFilter, setComboFilter] = useState("");
   const [importGuide, setImportGuide] = useState<ImportGuideId>("moxfield");
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [linkInput, setLinkInput] = useState("");
   const [importingUrl, setImportingUrl] = useState(false);
 
   const detectedUrl = useMemo(() => detectDeckUrl(deckText), [deckText]);
+  const detectedLinkInput = useMemo(() => detectDeckUrl(linkInput), [linkInput]);
 
   // Decklist browser controls
   const [cardFilter, setCardFilter] = useState("");
@@ -375,14 +379,31 @@ export function DeckGapsView({
   const isDirty = Boolean(committedDeck && deckText.trim() !== committedDeck.text);
 
   const handleImportUrl = async (targetUrl?: string) => {
-    const raw = (targetUrl || detectedUrl?.url || deckText).trim();
+    const raw = (targetUrl ?? (linkInput.trim() || detectedUrl?.url || deckText)).trim();
     if (!raw) return;
+    const match = detectDeckUrl(raw);
+    if (match && !match.canDirectImport) {
+      toast.info(`${match.providerLabel} blocks direct URL imports — copy the exported text list and click Paste & Analyze.`);
+      return;
+    }
     setImportingUrl(true);
     try {
+      if (match?.provider === "scrylens" && match.scrylensFragment) {
+        const decoded = await decodeDeckFragment(match.scrylensFragment);
+        setExpandedRole(null);
+        const errMsg = await onLoadFile(decoded);
+        if (!errMsg) {
+          setLinkInput("");
+          setEditorOpen(false);
+          toast.success("Loaded deck from ScryLens share link!");
+        }
+        return;
+      }
       const imported = await fetchDecklistFromUrl(raw);
       setExpandedRole(null);
       const errMsg = await onLoadFile(imported.decklist, undefined, imported.name || undefined);
       if (!errMsg) {
+        setLinkInput("");
         setEditorOpen(false);
         toast.success(imported.name ? `Imported "${imported.name}" from Archidekt!` : "Imported deck from Archidekt!");
       }
@@ -597,32 +618,41 @@ export function DeckGapsView({
     />
   );
 
-  const urlHelperBanner = detectedUrl ? (
-    detectedUrl.canDirectImport ? (
+  const activeUrlNotice =
+    detectedLinkInput && !detectedLinkInput.canDirectImport
+      ? detectedLinkInput
+      : detectedUrl;
+
+  const urlHelperBanner = activeUrlNotice ? (
+    activeUrlNotice.canDirectImport ? (
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs">
         <div className="space-y-0.5">
           <div className="font-semibold text-emerald-700 dark:text-emerald-300">
-            Public {detectedUrl.providerLabel} deck detected — ready to import directly
+            {activeUrlNotice.provider === "scrylens"
+              ? "ScryLens share link detected — ready to decode locally"
+              : `Public ${activeUrlNotice.providerLabel} deck detected — ready to import directly`}
           </div>
-          <p className="text-muted-foreground">{detectedUrl.steps}</p>
+          <p className="text-muted-foreground">{activeUrlNotice.steps}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button
             type="button"
             size="sm"
             disabled={!engineReady || importingUrl}
-            onClick={() => handleImportUrl(detectedUrl.url)}
+            onClick={() => handleImportUrl(activeUrlNotice.url)}
             className="h-8 gap-1.5 text-xs"
           >
             {importingUrl ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
             {importingUrl ? "Importing…" : "Import & Analyze"}
           </Button>
-          <Button type="button" variant="outline" size="sm" asChild className="h-8 gap-1 text-xs">
-            <a href={detectedUrl.url} target="_blank" rel="noopener noreferrer">
-              Open
-              <ExternalLink className="size-3" />
-            </a>
-          </Button>
+          {activeUrlNotice.provider !== "scrylens" && (
+            <Button type="button" variant="outline" size="sm" asChild className="h-8 gap-1 text-xs">
+              <a href={activeUrlNotice.url} target="_blank" rel="noopener noreferrer">
+                Open
+                <ExternalLink className="size-3" />
+              </a>
+            </Button>
+          )}
         </div>
       </div>
     ) : (
@@ -631,16 +661,16 @@ export function DeckGapsView({
           <AlertTriangle className="mt-0.5 size-4 shrink-0" />
           <div className="space-y-1">
             <div className="font-semibold">
-              Detected {detectedUrl.providerLabel} link — export &amp; paste the card list instead
+              Detected {activeUrlNotice.providerLabel} link — export &amp; paste the card list instead
             </div>
-            <p className="text-muted-foreground">{detectedUrl.reason}</p>
-            <p className="text-foreground">{detectedUrl.steps}</p>
+            <p className="text-muted-foreground">{activeUrlNotice.reason}</p>
+            <p className="text-foreground">{activeUrlNotice.steps}</p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 pl-6">
           <Button type="button" variant="outline" size="sm" asChild className="h-7 gap-1 text-xs">
-            <a href={detectedUrl.url} target="_blank" rel="noopener noreferrer">
-              Open on {detectedUrl.providerLabel}
+            <a href={activeUrlNotice.url} target="_blank" rel="noopener noreferrer">
+              Open on {activeUrlNotice.providerLabel}
               <ExternalLink className="size-3" />
             </a>
           </Button>
@@ -652,6 +682,61 @@ export function DeckGapsView({
       </div>
     )
   ) : null;
+
+  const importLinkBar = (
+    <div className="space-y-2.5">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          handleImportUrl(linkInput);
+        }}
+        className="flex flex-col gap-2 sm:flex-row"
+      >
+        <div className="relative flex-1">
+          <Link2 className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            type="url"
+            value={linkInput}
+            onChange={(e) => setLinkInput(e.target.value)}
+            placeholder="Import from link: https://archidekt.com/decks/… or ScryLens #deck=… share link"
+            aria-label="Import deck from Archidekt or ScryLens link"
+            className="h-9 pl-9 pr-8 text-xs sm:text-sm"
+          />
+          {linkInput && (
+            <button
+              type="button"
+              aria-label="Clear deck link"
+              onClick={() => setLinkInput("")}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-sm p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <X className="size-3.5" />
+            </button>
+          )}
+        </div>
+        <Button
+          type="submit"
+          variant={detectedLinkInput?.canDirectImport ? "default" : "secondary"}
+          size="sm"
+          disabled={
+            !engineReady ||
+            importingUrl ||
+            !linkInput.trim() ||
+            Boolean(detectedLinkInput && !detectedLinkInput.canDirectImport)
+          }
+          className="h-9 shrink-0 gap-1.5 px-4 text-xs"
+        >
+          {importingUrl ? <Loader2 className="size-3.5 animate-spin" /> : <Link2 className="size-3.5" />}
+          {importingUrl ? "Importing…" : "Import Link"}
+        </Button>
+      </form>
+      {urlHelperBanner}
+      <div className="flex items-center gap-3 text-[11px] uppercase tracking-wider text-muted-foreground/80">
+        <div className="h-px flex-1 bg-border" />
+        <span>or paste / drop a decklist</span>
+        <div className="h-px flex-1 bg-border" />
+      </div>
+    </div>
+  );
 
   const savedDecksStrip =
     savedDecks.length > 0 ? (
@@ -829,6 +914,8 @@ export function DeckGapsView({
           </CardHeader>
 
           <CardContent className="space-y-3">
+            {importLinkBar}
+
             {/* Compact site-specific import helper pills */}
             <div className="rounded-lg border bg-muted/25 p-2.5">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -851,8 +938,6 @@ export function DeckGapsView({
               </div>
               <p className="mt-1.5 text-xs text-muted-foreground">{activeGuide.tip}</p>
             </div>
-
-            {urlHelperBanner}
 
             <Textarea
               ref={textareaRef}
@@ -969,7 +1054,7 @@ export function DeckGapsView({
             </div>
           </CardHeader>
           <CardContent className="space-y-3">
-            {urlHelperBanner}
+            {importLinkBar}
             {isDirty && !detectedUrl && (
               <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300">
                 <AlertTriangle className="size-3.5 shrink-0" />
