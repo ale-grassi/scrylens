@@ -103,6 +103,7 @@ export const SEARCH_DEFAULTS: SearchState = {
   noPop: false,
   useDeck: true,
   boost: false,
+  cfgGamma: 0,
 };
 
 export const EXCLUDABLE_TYPES = [
@@ -292,6 +293,10 @@ export function readStateFromUrl(): {
   if (params.get("nopop") === "1") next.noPop = true;
   next.useDeck = true;
   if (params.get("boost") === "1") next.boost = true;
+  const rawSteer = parseFiniteNumber(params.get("steer"));
+  if (rawSteer !== null) {
+    next.cfgGamma = Math.round(Math.max(-0.35, Math.min(0.75, rawSteer)) * 100) / 100;
+  }
 
   const rawTab = params.get("tab");
   const explicitTab: TabId | null =
@@ -355,6 +360,9 @@ export function writeStateToUrl(
   if (state.newOnly) params.set("new", "1");
   if (state.noPop) params.set("nopop", "1");
   if (state.boost) params.set("boost", "1");
+  if (state.cfgGamma && Math.abs(state.cfgGamma) >= 0.01) {
+    params.set("steer", String(Math.round(state.cfgGamma * 100) / 100));
+  }
   if (viewMode === "list") params.set("view", "list");
 
   const qs = params.toString();

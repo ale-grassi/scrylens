@@ -156,12 +156,25 @@ assert.equal(bigResp.status, 413);
 // 8. Production-size WASM linear memory budget AFTER full search + synergy + combos (< 95 MiB << 128 MB Cloudflare cap! H1)
 const postStatus = engine.getStatus();
 console.log(
-  `  [full] WASM memory = ${postStatus.wasm_memory_mb} MiB | synergy_dim=${postStatus.models.synergy_dim} | synergy_b2=${postStatus.models.synergy_b2} | combos=${postStatus.combos?.n_variants}`
+  `  [full] WASM memory = ${postStatus.wasm_memory_mb} MiB | synergy_dim=${postStatus.models.synergy_dim} | synergy_v4=${postStatus.models.synergy_v4} | synergy_b2=${postStatus.models.synergy_b2} | combos=${postStatus.combos?.n_variants}`
 );
 assert.ok(
   Number(postStatus.wasm_memory_mb) < 95,
   `WASM linear memory ${postStatus.wasm_memory_mb} MiB exceeds 95 MiB safety ceiling (Cloudflare isolate limit is 128 MB)!`
 );
+
+// 8b. ScryLens v4 Commander-CFG tactical steering via POST /api/discover
+if (postStatus.models.synergy_v4) {
+  const steer0 = await (
+    await callApi("POST", "/api/discover", { for_deck: sampleDeck, tactical_steer: 0, top: 10 })
+  ).json();
+  const steer50 = await (
+    await callApi("POST", "/api/discover", { for_deck: sampleDeck, tactical_steer: 0.5, top: 10 })
+  ).json();
+  assert.ok(steer0.active_models.includes("synergy"));
+  assert.ok(steer50.active_models.includes("synergy"));
+  assert.ok(steer0.top.length > 0 && steer50.top.length > 0);
+}
 
 // 9. OpenAPI POST schemas exist (1.6)
 const openapi = await (await callApi("GET", "/openapi.json")).json();

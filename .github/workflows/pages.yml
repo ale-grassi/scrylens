@@ -38,7 +38,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install scrylens (with Synergy-192 v3 cold-start ONNX support)
+      - name: Install scrylens (with ScryLens v4 cold-start ONNX support)
         run: uv sync --extra cold
 
       - name: Cache daily Scryfall bulk snapshot (pushes only)
@@ -74,23 +74,23 @@ jobs:
               print(f"::warning::Commander Spellbook refresh failed ({exc}); continuing with cached copy if available.", file=sys.stderr)
           '
 
-      - name: Cache pinned Synergy-192 v3 warm & cold-start assets
+      - name: Cache pinned ScryLens v4 warm & cold-start assets
         uses: actions/cache@v4
         with:
           path: |
-            .scry_cache/synergy-v3.npz
-            .scry_cache/cold-synergy-v3.npz
-            .scry_cache/cold-encoder-v3-onnx
-          key: scrylens-synergy-v3-b42d6992-b85ef0fb-1d3f95e2
+            .scry_cache/synergy-v4.npz
+            .scry_cache/cold-synergy-v4.npz
+            .scry_cache/cold-encoder-v4-onnx
+          key: scrylens-synergy-v4-b084a855-2d53cac0-19118d3c
 
-      - name: Restore cross-day v3 ONNX incremental encoder cache
+      - name: Restore cross-day v4 ONNX incremental encoder cache
         uses: actions/cache@v4
         with:
-          path: .scry_cache/cold_v3_encoder_cache.npz
-          key: scrylens-cold-v3-hcache-1d3f95e2-${{ env.day }}-${{ github.run_id }}
-          restore-keys: scrylens-cold-v3-hcache-1d3f95e2-
+          path: .scry_cache/cold_v4_encoder_cache.npz
+          key: scrylens-cold-v4-hcache-19118d3c-${{ env.day }}-${{ github.run_id }}
+          restore-keys: scrylens-cold-v4-hcache-19118d3c-
 
-      - name: Download & align Synergy-192 v3 (B2_attn4 warm + 3-family cold-start)
+      - name: Download & align ScryLens v4 (Set Transformer warm + 2-family cold-start)
         run: |
           uv run python -c '
           from scrylens.synergy_model import download_synergy_model, build_synergy_cache
@@ -98,8 +98,8 @@ jobs:
           info = build_synergy_cache()
           print(info)
           bad = {k: info.get(k) for k in ("n_cold_resmlp", "n_cold_sidecar_unverified") if info.get(k) != 0}
-          if bad or info.get("onnx_failed") or not info.get("n_cold_sidecar") or not info.get("has_b2") or info.get("dim") != 192:
-              raise SystemExit(f"Synergy-192 v3 cold-start degraded: {bad or info}")
+          if bad or info.get("onnx_failed") or not info.get("n_cold_sidecar") or not info.get("has_v4") or info.get("dim") != 192:
+              raise SystemExit(f"ScryLens v4 cold-start degraded: {bad or info}")
           '
 
       - name: Setup Rust wasm32 target
@@ -125,27 +125,27 @@ jobs:
           npm ci
           npm run build
 
-      - name: Build static pack & GitHub Pages bundle (Synergy-192 v3 only)
+      - name: Build static pack & GitHub Pages bundle (ScryLens v4 only)
         run: uv run python web/pack_builder.py --out web/dist --synergy-only
 
-      - name: Verify Synergy-192 v3 & Spellbook combos were exported
+      - name: Verify ScryLens v4 & Spellbook combos were exported
         run: |
           uv run python -c '
           import json, pathlib, sys
           m = json.loads(pathlib.Path("web/dist/manifest.json").read_text())
           models = m.get("models") or {}
           if "synergy" not in models:
-              sys.exit("Missing custom Synergy-192 v3 model in manifest.json")
+              sys.exit("Missing ScryLens v4 model in manifest.json")
           legacy = [k for k in ("svd", "potion") if k in models]
           if legacy:
               sys.exit(f"Unexpected legacy models exported to web bundle: {legacy}")
           syn = models["synergy"]
-          if int(syn.get("dim") or 0) != 192 or not syn.get("b2_attn4"):
-              sys.exit(f"Expected Synergy-192 v3 (dim=192, b2_attn4=True), got: {syn}")
+          if int(syn.get("dim") or 0) != 192 or int(syn.get("version") or 0) != 3 or not syn.get("set_tx_v4"):
+              sys.exit(f"Expected ScryLens v4 (dim=192, version=3, set_tx_v4=True), got: {syn}")
           syn_gz = int(syn.get("gzip_bytes") or 0)
-          if syn_gz <= 0 or syn_gz > 6_500_000:
-              sys.exit(f"Synergy-192 v3 browser payload out of budget: {syn_gz} bytes (max 6,500,000)")
-          print("Verified Synergy-192 v3:", syn)
+          if syn_gz <= 0 or syn_gz > 7_200_000:
+              sys.exit(f"ScryLens v4 browser payload out of budget: {syn_gz} bytes (max 7,200,000)")
+          print("Verified ScryLens v4:", syn)
           combos = m.get("combos")
           if combos and combos.get("n_variants", 0) >= 50000:
               print("Verified combos:", combos)

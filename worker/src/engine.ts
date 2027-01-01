@@ -7,7 +7,7 @@
  *
  * Memory design (stays comfortably inside Cloudflare Workers' 128 MB isolate cap):
  *   - Pack + 130k Spellbook combos alone: ~25.5 MiB WASM linear memory (card/gaps/combos/tags run here!)
- *   - Full lazy SearchIndex (Apriori + u16 postings) + Synergy-192 v3: ~70-76 MiB WASM linear memory.
+ *   - Full lazy SearchIndex (Apriori + u16 postings) + ScryLens v4: ~74-82 MiB WASM linear memory.
  */
 
 export interface SiteManifest {
@@ -28,6 +28,7 @@ export interface SiteManifest {
       sha256_12?: string;
       dim?: number;
       version?: number;
+      set_tx_v4?: boolean;
       b2_attn4?: boolean;
       beta_k?: number;
     };

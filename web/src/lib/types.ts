@@ -12,6 +12,7 @@ export interface MatrixModelManifest {
   sha256_12: string;
   dim: number;
   version?: number;
+  set_tx_v4?: boolean;
   b2_attn4?: boolean;
   card_keys_sha12: string;
   beta_k?: number;
@@ -102,6 +103,7 @@ export interface CardHit {
   edhrec_num_decks?: number | null;
   edhrec_pages?: string[] | null;
   two_card_combo_with?: string[] | null;
+  guardrail_warnings?: string[] | null;
 }
 
 export interface SearchResponse {
@@ -189,6 +191,7 @@ export interface ComboHit {
   cards: string[];
   n_cards: number;
   result: string;
+  combo_kind?: "infinite_loop" | "near_infinite_loop" | "finite_burst" | "win_or_lock" | "synergy";
   bracket_tag: string;
   popularity: number;
   salt?: number | null;
@@ -267,6 +270,7 @@ export interface SearchState {
   noPop: boolean;
   useDeck: boolean;
   boost: boolean;
+  cfgGamma: number;
 }
 
 export interface TriageRecord {

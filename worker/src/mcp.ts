@@ -109,8 +109,13 @@ export const MCP_TOOLS = [
         card_types: { type: "array", items: { type: "string" }, description: "Include card types (e.g. ['creature', 'artifact', 'instant', 'permanent', 'noncreature'])." },
         not_types: { type: "array", items: { type: "string" }, description: "Exclude card types." },
         no_gc: { type: "boolean", description: "Exclude Commander Bracket Game Changers.", default: false },
+        max_gc: { type: "integer", minimum: 0, maximum: 6, description: "Auto-enforce no_gc if for_deck already meets this Game Changer cap (e.g. 3 for Bracket 3)." },
         exclude_lands: { type: "boolean", description: "Exclude lands.", default: false },
         exclude_two_card_combos: { type: "boolean", description: "Hide cards that complete a 2-card Spellbook combo with for_deck.", default: false },
+        exclude_all_combos: { type: "boolean", description: "Hide ALL 1-card-away exact Spellbook combo completers (2+ cards) before truncation.", default: false },
+        previously_cut: { type: "array", items: { type: "string" }, maxItems: 200, description: "Card names previously cut or dismissed from this deck (excluded before top-K)." },
+        apply_deck_guardrails: { type: "boolean", description: "Apply deterministic mechanical prerequisite & trigger-semantics guardrails (default true).", default: true },
+        tactical_steer: { type: "number", minimum: -0.35, maximum: 0.75, default: 0, description: "ScryLens v4 Commander-CFG tactical steering (-0.20 commander staples, 0 balanced, +0.25 your 99 first, +0.50 deep 99 synergy)." },
         new_only: { type: "boolean", description: "Only first-time printings.", default: false },
         strict_structured: { type: "boolean", description: "Strictly enforce tags/types/MV constraints (default true).", default: true },
         sort: { type: "string", enum: ["rrf", "agreement", "sleeper", "newest", "mv"], default: "rrf" },
@@ -350,7 +355,7 @@ export function slimHit(raw: Record<string, unknown>, fullDetail = false): Recor
   if (Array.isArray(raw.functional_tags) && raw.functional_tags.length > 0) {
     out.functional_tags = raw.functional_tags.slice(0, fullDetail ? 16 : 6);
   }
-  for (const k of ["rrf_score", "sim", "relevance", "channel_groups", "two_card_combo_with"]) {
+  for (const k of ["rrf_score", "sim", "relevance", "channel_groups", "two_card_combo_with", "guardrail_warnings"]) {
     if (raw[k] !== undefined && raw[k] !== null) {
       out[k] = raw[k];
     }
@@ -414,8 +419,16 @@ async function executeTool(
           card_types: asStringArray(args.card_types),
           not_types: asStringArray(args.not_types),
           no_gc: Boolean(args.no_gc),
+          max_gc: typeof args.max_gc === "number" && Number.isFinite(args.max_gc) ? Math.max(0, Math.floor(args.max_gc)) : undefined,
           exclude_lands: args.exclude_lands === undefined ? undefined : Boolean(args.exclude_lands),
           exclude_two_card_combos: Boolean(args.exclude_two_card_combos),
+          exclude_all_combos: Boolean(args.exclude_all_combos),
+          previously_cut: asStringArray(args.previously_cut, 200),
+          apply_deck_guardrails: args.apply_deck_guardrails === undefined ? true : Boolean(args.apply_deck_guardrails),
+          synergy_cfg_gamma:
+            typeof args.tactical_steer === "number" && Number.isFinite(args.tactical_steer)
+              ? Math.max(-0.35, Math.min(0.75, args.tactical_steer))
+              : undefined,
           new_only: Boolean(args.new_only),
           strict_structured: args.strict_structured === undefined ? true : Boolean(args.strict_structured),
           sort: typeof args.sort === "string" ? args.sort : "rrf",

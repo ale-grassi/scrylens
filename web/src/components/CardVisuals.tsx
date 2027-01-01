@@ -136,7 +136,8 @@ export function hasCardSignalBadges(
       card.game_changer ||
       card.is_new_release ||
       card.is_sleeper ||
-      (card.two_card_combo_with && card.two_card_combo_with.length > 0)
+      (card.two_card_combo_with && card.two_card_combo_with.length > 0) ||
+      (card.guardrail_warnings && card.guardrail_warnings.length > 0)
   );
 }
 
@@ -405,6 +406,15 @@ export function CardSignalBadges({
         >
           2-card combo w/ {comboPartner}
         </CardSignalBadge>
+      )}
+      {card.guardrail_warnings && card.guardrail_warnings.length > 0 && (
+        <ToneBadge
+          tone="amber"
+          appearance={appearance}
+          title={card.guardrail_warnings.join(" · ")}
+        >
+          ⚠ {card.guardrail_warnings[0].split(" (")[0]}
+        </ToneBadge>
       )}
     </>
   );

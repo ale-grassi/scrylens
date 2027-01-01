@@ -362,15 +362,32 @@ def _cmd_discover(args: argparse.Namespace) -> int:
         refresh_deck=args.refresh_deck,
         known_names_lower=set(sidx.lower_name_to_idx.keys()),
     )
+    prev_cut: set[str] = set()
+    for raw_cut in getattr(args, "previously_cut", None) or []:
+        for part in str(raw_cut).split(","):
+            if part.strip():
+                prev_cut.add(part.strip())
+    if getattr(args, "previously_cut_file", None):
+        prev_cut.update(
+            _deck_exclude_set(
+                args.previously_cut_file,
+                cache_dir=args.cache_dir,
+                refresh_deck=args.refresh_deck,
+                known_names_lower=set(sidx.lower_name_to_idx.keys()),
+            )
+        )
     eff_top = args.top if args.top is not None else (0 if args.json else 30)
 
     payload = discover_mod.run_discovery(
         sidx,
         ci=args.ci,
         no_gc=args.no_gc,
+        max_gc=getattr(args, "max_gc", None),
         exclude_lands=args.exclude_lands,
         exclude_two_card_combos=args.no_two_card_combos,
+        exclude_all_combos=getattr(args, "no_combos", False),
         exclude_names=excl or None,
+        previously_cut=prev_cut or None,
         mv_min=args.mv_min,
         mv_max=args.mv_max,
         power_min=args.power_min,
@@ -1078,6 +1095,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-two-card-combos",
         action="store_true",
         help="Hide known 2-card Commander Spellbook combo completions for --for-deck / --spellbook (uses local SLCB index).",
+    )
+    p_dc.add_argument(
+        "--no-combos",
+        action="store_true",
+        help="Hide ALL 1-card-away exact Commander Spellbook combo completions (2+ cards) before top-K truncation.",
+    )
+    p_dc.add_argument(
+        "--max-gc",
+        type=int,
+        default=None,
+        help="Automatically enforce --no-gc when --for-deck already meets or exceeds this Game Changer cap (e.g. 3 for Bracket 3).",
+    )
+    p_dc.add_argument(
+        "--previously-cut",
+        action="append",
+        default=[],
+        help="Comma-separated card name(s) previously cut/dismissed from this deck (excluded before top-K).",
+    )
+    p_dc.add_argument(
+        "--previously-cut-file",
+        default=None,
+        help="Text file listing previously cut/ignored cards to suppress before top-K.",
     )
     p_dc.add_argument("--triage", type=Path, default=None, help="Ingest candidates directly into this triage.json ledger.")
     p_dc.add_argument("--gap", default=None, help="Gap ID when using --triage.")

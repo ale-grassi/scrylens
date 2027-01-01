@@ -115,19 +115,19 @@ class CachePaths:
 
     @property
     def synergy_model_npz(self) -> Path:
-        return self.root / "synergy-v3.npz"
+        return self.root / "synergy-v4.npz"
 
     @property
     def synergy_cold_sidecar_npz(self) -> Path:
-        return self.root / "cold-synergy-v3.npz"
+        return self.root / "cold-synergy-v4.npz"
 
     @property
     def synergy_cold_onnx_dir(self) -> Path:
-        return self.root / "cold-encoder-v3-onnx"
+        return self.root / "cold-encoder-v4-onnx"
 
     @property
     def synergy_cold_encoder_cache(self) -> Path:
-        return self.root / "cold_v3_encoder_cache.npz"
+        return self.root / "cold_v4_encoder_cache.npz"
 
     @property
     def synergy_cache(self) -> Path:
@@ -136,6 +136,10 @@ class CachePaths:
     @property
     def synergy_b2_cache(self) -> Path:
         return self.root / "emb_synergy_b2.npz"
+
+    @property
+    def synergy_v4_cache(self) -> Path:
+        return self.root / "emb_synergy_v4.npz"
 
     @property
     def synergy_meta_cache(self) -> Path:

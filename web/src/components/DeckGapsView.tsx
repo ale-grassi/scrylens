@@ -3232,8 +3232,40 @@ export function DeckGapsView({
                               <span className="text-foreground">{c.result}</span>
                             </div>
 
-                            {/* Compact Spellbook metadata (Bracket · Popularity · Salt) + Guide link */}
+                            {/* Compact Spellbook metadata (Kind · Bracket · Popularity · Salt) + Guide link */}
                             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                              {c.combo_kind === "finite_burst" && (
+                                <ToneBadge
+                                  tone="sky"
+                                  title="Finite lethal/high-impact burst — not a repeatable recursive infinite loop"
+                                >
+                                  Finite Burst
+                                </ToneBadge>
+                              )}
+                              {c.combo_kind === "infinite_loop" && (
+                                <ToneBadge
+                                  tone="rose"
+                                  title="Repeatable infinite loop"
+                                >
+                                  Infinite Loop
+                                </ToneBadge>
+                              )}
+                              {c.combo_kind === "near_infinite_loop" && (
+                                <ToneBadge
+                                  tone="orange"
+                                  title="Recursive near-infinite loop (terminates on library/life exhaustion)"
+                                >
+                                  Near-Infinite Loop
+                                </ToneBadge>
+                              )}
+                              {c.combo_kind === "win_or_lock" && (
+                                <ToneBadge
+                                  tone="violet"
+                                  title="Direct game win or hard lock"
+                                >
+                                  Win / Lock
+                                </ToneBadge>
+                              )}
                               {c.bracket_tag && (
                                 <Badge
                                   variant="secondary"

@@ -3,6 +3,7 @@
 pub mod combos;
 pub mod dense;
 pub mod gaps;
+pub mod guardrails;
 pub mod index;
 pub mod lexicon;
 pub mod pack;
@@ -54,6 +55,7 @@ impl EngineState {
             "synergy": self.dense.has_synergy(),
             "synergy_dim": self.dense.synergy.as_ref().map(|m| m.dim),
             "synergy_b2": self.dense.has_synergy_b2(),
+            "synergy_v4": self.dense.has_synergy_v4(),
             "svd": self.dense.has_svd(),
             "svd_dim": self.dense.svd.as_ref().map(|m| m.dim),
             "potion": self.dense.has_potion(),
@@ -1174,8 +1176,8 @@ mod tests {
         let m_v2_id = QuantizedMatrix::from_slmv_owned(v2_id_buf, Some(n_r), Some("abc123def456")).unwrap();
         assert!(m_v2_id.has_b2());
 
-        let s_v1 = m_v1.score_deck_synergy(&[0], &[1, 2], 0b00101, None, 8.0);
-        let s_v2_id = m_v2_id.score_deck_synergy(&[0], &[1, 2], 0b00101, None, 8.0);
+        let s_v1 = m_v1.score_deck_synergy(&[0], &[1, 2], 0b00101, None, 8.0, 0.0);
+        let s_v2_id = m_v2_id.score_deck_synergy(&[0], &[1, 2], 0b00101, None, 8.0, 0.0);
         for i in 0..n_r {
             assert!((s_v1[i] - s_v2_id[i]).abs() < 1e-4);
         }
@@ -1183,7 +1185,7 @@ mod tests {
         // 2. Non-zero asymmetric adapter boosts card 2
         let v2_shift_buf = build_v2(0.0, 2.0, &[0.0, -0.5, 1.0, 0.0]);
         let m_v2_shift = QuantizedMatrix::from_slmv_owned(v2_shift_buf, Some(n_r), Some("abc123def456")).unwrap();
-        let s_shift = m_v2_shift.score_deck_synergy(&[0], &[1, 2], 0b00101, None, 8.0);
+        let s_shift = m_v2_shift.score_deck_synergy(&[0], &[1, 2], 0b00101, None, 8.0, 0.0);
         assert!(s_shift[2] > s_v1[2] + 0.2);
 
         // 3. Truncated SLMV v2 MUST fail (no silent downgrade)
@@ -1199,6 +1201,174 @@ mod tests {
         // 5. Deck parser hard cap (> 500 cards) MUST fail
         let huge_deck = (0..6).map(|i| format!("100 Card {i}")).collect::<Vec<_>>().join("\n");
         assert!(gaps::parse_decklist_text(&huge_deck).is_err());
+    }
+
+    #[test]
+    fn test_slmv_v3_v41_settx_partner_symmetry_cold_cmdr_and_cfg() {
+        fn f32_to_f16_bits(v: f32) -> u16 {
+            if v == 0.0 {
+                return 0;
+            }
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let mant = ((bits >> 13) & 0x03ff) as u16;
+            if exp <= 0 {
+                sign
+            } else if exp >= 31 {
+                sign | 0x7c00
+            } else {
+                sign | ((exp as u16) << 10) | mant
+            }
+        }
+
+        let rows = vec![
+            vec![1.0f32, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0],
+            vec![0.2, 0.1, 0.95, 0.0],
+            vec![0.3, 0.7, 0.1, 0.6],
+            vec![0.1, 0.2, 0.4, 0.88],
+        ];
+        let n_r = rows.len();
+        let dim = 4usize;
+        let h_cnt = 3usize;
+        let p_hid = 4usize;
+        let s_hid = 2usize;
+        let n_tx_layers = 2usize;
+        let n_tx_heads = 2usize;
+        let d_h = dim / n_tx_heads;
+        let partner_hid = 4usize;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(dense::SLMV_MAGIC);
+        out.extend_from_slice(&dense::SLMV_VERSION_V3.to_le_bytes());
+        out.extend_from_slice(&(n_r as u32).to_le_bytes());
+        out.extend_from_slice(&(dim as u32).to_le_bytes());
+        out.extend_from_slice(b"v4hash123456");
+        let mut qbytes = Vec::new();
+        for row in &rows {
+            let max_a = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let sc = if max_a > 1e-12 { max_a / 31.0 } else { 1.0 };
+            out.extend_from_slice(&sc.to_le_bytes());
+            for &v in row {
+                let q = (v / sc).round().clamp(-31.0, 31.0) as i8;
+                qbytes.push(q as u8);
+            }
+        }
+        out.extend_from_slice(&qbytes);
+
+        // Trailer header
+        out.extend_from_slice(&dense::SLMV_FLAG_V41_SETTX.to_le_bytes());
+        out.extend_from_slice(&(h_cnt as u32).to_le_bytes());
+        out.extend_from_slice(&(p_hid as u32).to_le_bytes());
+        out.extend_from_slice(&(s_hid as u32).to_le_bytes());
+        out.extend_from_slice(&(n_tx_layers as u32).to_le_bytes());
+        out.extend_from_slice(&(n_tx_heads as u32).to_le_bytes());
+        out.extend_from_slice(&(partner_hid as u32).to_le_bytes());
+        let alpha_scale = 1.5f32 / 127.0;
+        out.extend_from_slice(&alpha_scale.to_le_bytes());
+        out.extend_from_slice(&(-2.0f32).to_le_bytes()); // raw_head_tau
+        out.extend_from_slice(&2.0f32.to_le_bytes());    // head_mix_logit
+
+        // alpha_in_i8 + is_bg_bits (card 1 is a Background!)
+        for i in 0..n_r {
+            let a = (i as f32) * 0.1 - 0.2;
+            out.push(((a / alpha_scale).round().clamp(-127.0, 127.0) as i8) as u8);
+        }
+        out.push(0b0000_0010u8); // bit 1 set -> card 1 is Background
+
+        // f32 small vectors & biases
+        for j in 0..dim { out.extend_from_slice(&(0.05 * (j as f32 + 1.0)).to_le_bytes()); } // null_vis
+        for j in 0..dim { out.extend_from_slice(&(-0.04 * (j as f32 + 1.0)).to_le_bytes()); } // null_cmdr
+        for r in 0..3 {
+            for j in 0..dim {
+                out.extend_from_slice(&(0.03 * ((r + 1) as f32) * ((j + 1) as f32)).to_le_bytes());
+            }
+        }
+        // state_w0 [s_hid, 8], state_b0 [s_hid], state_w1 [s_hid], state_b1 [1]
+        for k in 0..(s_hid * 8) { out.extend_from_slice(&(0.05 * ((k % 5) as f32 - 2.0)).to_le_bytes()); }
+        for _ in 0..s_hid { out.extend_from_slice(&0.02f32.to_le_bytes()); }
+        for _ in 0..s_hid { out.extend_from_slice(&0.15f32.to_le_bytes()); }
+        out.extend_from_slice(&(-0.1f32).to_le_bytes());
+        // head_proto_b0 [p_hid], head_proto_b1 [h_cnt * dim]
+        for _ in 0..p_hid { out.extend_from_slice(&0.01f32.to_le_bytes()); }
+        for idx in 0..(h_cnt * dim) {
+            let v = if idx % dim == (idx / dim) % dim { 0.5f32 } else { 0.05 };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        // partner_attn_b0 [partner_hid], partner_attn_w1 [partner_hid], partner_attn_b1 [1]
+        for _ in 0..partner_hid { out.extend_from_slice(&0.02f32.to_le_bytes()); }
+        for h in 0..partner_hid { out.extend_from_slice(&(0.1 * ((h as f32) - 1.0)).to_le_bytes()); }
+        out.extend_from_slice(&0.0f32.to_le_bytes());
+
+        // f16 dense matrices: wc_res, wd_res, head_key_w, head_wd, head_proto_w0, head_proto_w1, partner_attn_w0, partner_inter_w
+        fn push_f16(out: &mut Vec<u8>, n: usize, scale: f32) {
+            for k in 0..n {
+                let v = scale * ((((k * 7 + 3) % 11) as f32) - 5.0);
+                out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+            }
+        }
+        push_f16(&mut out, dim * dim, 0.02); // wc_res
+        push_f16(&mut out, dim * dim, 0.02); // wd_res
+        for r in 0..dim {
+            for c in 0..dim {
+                out.extend_from_slice(&f32_to_f16_bits(if r == c { 1.0 } else { 0.05 }).to_le_bytes());
+            }
+        }
+        push_f16(&mut out, h_cnt * dim * dim, 0.02); // head_wd
+        push_f16(&mut out, p_hid * 2 * dim, 0.05);   // head_proto_w0
+        push_f16(&mut out, h_cnt * dim * p_hid, 0.05); // head_proto_w1
+        push_f16(&mut out, partner_hid * 3 * dim, 0.05); // partner_attn_w0
+        push_f16(&mut out, dim * dim, 0.04); // partner_inter_w
+
+        // 2 SetTx layers
+        for _ in 0..n_tx_layers {
+            for _ in 0..dim { out.extend_from_slice(&1.0f32.to_le_bytes()); } // norm1_w
+            for _ in 0..d_h { out.extend_from_slice(&1.0f32.to_le_bytes()); } // q_norm_w
+            for _ in 0..d_h { out.extend_from_slice(&1.0f32.to_le_bytes()); } // k_norm_w
+            for _ in 0..n_tx_heads { out.extend_from_slice(&(-1.5f32).to_le_bytes()); } // attn_bias
+            for _ in 0..dim { out.extend_from_slice(&0.02f32.to_le_bytes()); } // ls1
+            for _ in 0..dim { out.extend_from_slice(&1.0f32.to_le_bytes()); } // norm2_w
+            for _ in 0..(2 * dim) { out.extend_from_slice(&0.01f32.to_le_bytes()); } // ff1_b
+            for _ in 0..dim { out.extend_from_slice(&0.01f32.to_le_bytes()); } // ff2_b
+            for _ in 0..dim { out.extend_from_slice(&0.02f32.to_le_bytes()); } // ls2
+            push_f16(&mut out, 3 * dim * dim, 0.04); // qkv_w
+            push_f16(&mut out, dim * dim, 0.04);     // out_w
+            push_f16(&mut out, 2 * dim * dim, 0.04); // ff1_w
+            push_f16(&mut out, dim * dim, 0.04);     // ff2_w
+        }
+
+        let m = QuantizedMatrix::from_slmv_owned(out, Some(n_r), Some("v4hash123456")).expect("parse SLMV v3");
+        assert!(m.has_v41());
+        assert!(!m.has_b2());
+
+        // 1. Partner permutation invariance: [0, 1] === [1, 0] to < 1e-5!
+        let s_ab = m.score_deck_synergy(&[0, 1], &[2, 3, 4], 0b00111, None, 8.0, 0.0);
+        let s_ba = m.score_deck_synergy(&[1, 0], &[2, 3, 4], 0b00111, None, 8.0, 0.0);
+        for i in 0..n_r {
+            assert!(s_ab[i].is_finite());
+            assert!((s_ab[i] - s_ba[i]).abs() < 1e-5, "partner asymmetry at {i}: {} vs {}", s_ab[i], s_ba[i]);
+        }
+
+        // 2. Cold commander (empty cmdrs, non-empty 99): zero NaN & non-zero scores!
+        let s_cold = m.score_deck_synergy(&[], &[2, 3, 4], 0b00111, None, 8.0, 0.0);
+        assert!(s_cold.iter().all(|v| v.is_finite()));
+        assert!(s_cold.iter().any(|v| v.abs() > 0.1));
+
+        // 3. Commander-only (k=0): zero NaN & non-zero scores!
+        let s_cmdr = m.score_deck_synergy(&[0], &[], 0b00001, None, 8.0, 0.0);
+        assert!(s_cmdr.iter().all(|v| v.is_finite()));
+        assert!(s_cmdr.iter().any(|v| v.abs() > 0.1));
+
+        // 4. Exact Commander-CFG Tactical Steering identity: s_cfg == s_full + gamma * (s_99 - s_cmdr)!
+        let gamma = 0.35f32;
+        let s_full = m.score_deck_synergy(&[0], &[2, 3, 4], 0b00111, None, 8.0, 0.0);
+        let s_cfg = m.score_deck_synergy(&[0], &[2, 3, 4], 0b00111, None, 8.0, gamma);
+        let s_cm_only = m.score_deck_synergy(&[0], &[], 0b00111, None, 8.0, 0.0);
+        for i in 0..n_r {
+            let expected = s_full[i] + gamma * (s_cold[i] - s_cm_only[i]);
+            assert!((s_cfg[i] - expected).abs() < 1e-5, "CFG mismatch at {i}: {} vs {}", s_cfg[i], expected);
+        }
     }
 
     #[test]

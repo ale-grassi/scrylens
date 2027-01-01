@@ -310,6 +310,7 @@ export function buildOpenApiSchema(origin: string): Record<string, unknown> {
                     exclude_lands: { type: "boolean" },
                     exclude_two_card_combos: { type: "boolean" },
                     new_only: { type: "boolean" },
+                    tactical_steer: { type: "number", minimum: -0.35, maximum: 0.75, default: 0, description: "Commander-CFG tactical steering (-0.20 commander staples, 0 balanced, +0.25 your 99 first, +0.50 deep 99 tactical)" },
                     strict_structured: { type: "boolean", default: true },
                     sort: { type: "string", enum: ["rrf", "agreement", "sleeper", "newest", "mv"] },
                     top: { type: "integer", minimum: 1, maximum: MAX_TOP, default: DEFAULT_TOP },
@@ -646,8 +647,18 @@ export async function handleHttpApiRequest(
           card_types: asStringArray(body.card_types),
           not_types: asStringArray(body.not_types),
           no_gc: Boolean(body.no_gc),
+          max_gc: typeof body.max_gc === "number" && Number.isFinite(body.max_gc) ? Math.max(0, Math.floor(body.max_gc)) : undefined,
           exclude_lands: body.exclude_lands === undefined ? undefined : Boolean(body.exclude_lands),
           exclude_two_card_combos: Boolean(body.exclude_two_card_combos),
+          exclude_all_combos: Boolean(body.exclude_all_combos),
+          previously_cut: asStringArray(body.previously_cut, 200),
+          apply_deck_guardrails: body.apply_deck_guardrails === undefined ? true : Boolean(body.apply_deck_guardrails),
+          synergy_cfg_gamma:
+            typeof body.tactical_steer === "number" && Number.isFinite(body.tactical_steer)
+              ? Math.max(-0.35, Math.min(0.75, body.tactical_steer))
+              : typeof body.synergy_cfg_gamma === "number" && Number.isFinite(body.synergy_cfg_gamma)
+                ? Math.max(-0.35, Math.min(0.75, body.synergy_cfg_gamma))
+                : undefined,
           new_only: Boolean(body.new_only),
           strict_structured: body.strict_structured === undefined ? true : Boolean(body.strict_structured),
           sort: typeof body.sort === "string" ? body.sort : "rrf",

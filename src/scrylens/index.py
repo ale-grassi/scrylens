@@ -290,6 +290,7 @@ class CardSearchIndex:
         self.emb_svd: np.ndarray | None = None
         self.emb_synergy: np.ndarray | None = None
         self.synergy_b2: dict[str, Any] | None = None
+        self.synergy_v4: dict[str, Any] | None = None
         self.synergy_beta_k: float = synergy_mod.DEFAULT_SYNERGY_BETA_K
         self._potion_model = None
         self.bge_map: dict[str, np.ndarray] = {}
@@ -624,7 +625,14 @@ class CardSearchIndex:
                 if arr.ndim != 2 or arr.shape[0] != self.n_cards or arr.shape[1] == 0:
                     return False
                 b2_loaded: dict[str, Any] | None = None
-                if bool(sm.get("has_b2")):
+                v4_loaded: dict[str, Any] | None = None
+                if bool(sm.get("has_v4")):
+                    v4_loaded = synergy_mod.load_v4_adapters_npz(
+                        self.paths.synergy_v4_cache, self.n_cards, int(arr.shape[1])
+                    )
+                    if v4_loaded is None:
+                        return False
+                elif bool(sm.get("has_b2")):
                     b2_loaded = synergy_mod.load_b2_adapters_npz(
                         self.paths.synergy_b2_cache, self.n_cards, int(arr.shape[1])
                     )
@@ -632,6 +640,7 @@ class CardSearchIndex:
                         return False
                 self.emb_synergy = arr
                 self.synergy_b2 = b2_loaded
+                self.synergy_v4 = v4_loaded
                 self.synergy_beta_k = float(sm.get("beta_k", synergy_mod.DEFAULT_SYNERGY_BETA_K))
                 return True
             except Exception:
@@ -960,14 +969,15 @@ class CardSearchIndex:
         valid_mask: np.ndarray | None = None,
         beta_k: float | None = None,
         deck_ci_bits: int | None = None,
+        cfg_gamma: float = 0.0,
     ) -> np.ndarray:
-        """Score cards by commander-weighted Synergy deck completion (`B2_attn4` v3 or v1 fallback)."""
+        """Score cards by commander-weighted Synergy deck completion (ScryLens v4, v3, or v1 fallback)."""
         if self.emb_synergy is None or self.n_cards == 0:
             return np.zeros(self.n_cards, dtype=np.float32)
         mat = self.emb_synergy
         bk = float(self.synergy_beta_k if beta_k is None else beta_k)
 
-        if self.synergy_b2 is not None:
+        if self.synergy_v4 is not None or self.synergy_b2 is not None:
             if deck_ci_bits is None:
                 ci_b = 0
                 src = cmdr_idxs if cmdr_idxs else nonland_idxs
@@ -976,6 +986,18 @@ class CardSearchIndex:
                         ci_b |= int(self._ci_bits[idx])
             else:
                 ci_b = int(deck_ci_bits) & 31
+            if self.synergy_v4 is not None:
+                return synergy_mod.score_deck_synergy_v4(
+                    mat,
+                    self.synergy_v4,
+                    cmdr_idxs,
+                    nonland_idxs,
+                    deck_ci_bits=ci_b,
+                    valid_mask=valid_mask,
+                    beta_k=bk,
+                    cfg_gamma=cfg_gamma,
+                )
+            assert self.synergy_b2 is not None
             return synergy_mod.score_deck_synergy_b2(
                 mat,
                 self.synergy_b2,

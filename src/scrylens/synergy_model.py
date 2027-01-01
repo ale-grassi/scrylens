@@ -1,16 +1,17 @@
-"""Commander Synergy-192 v3 runtime loader, 3-family Transformer cold-start sidecar/ONNX projector, and `±31` SLMV exporter.
+"""ScryLens v4 runtime loader, 2-family Transformer cold-start sidecar/ONNX projector, and `SLMV` v3 exporter.
 
-Loads the pinned `synergy-v3.npz` warm collaborative matrix (`allow_pickle=False`, SHA-256 verified,
-192d embeddings + `B2_attn4` multi-theme attention query adapter), aligns warm card embeddings by
-`oracle_id` (untouched), and resolves brand-new or low-support nonland cards in strict priority order:
-  1. Precomputed `cold-synergy-v3.npz` (~715 KB, 3-family GTE-large + BGE-large + Harrier-0.6B ensemble
-     with epistemic confidence gains; pure NumPy, zero ML runtime dependencies). Base installs match by
+Loads the pinned `synergy-v4.npz` warm collaborative matrix (`allow_pickle=False`, SHA-256 verified,
+192d embeddings + 2-layer Set Transformer, Partner/Background attention, cold-commander support, and
+Commander-CFG tactical steering), aligns warm card embeddings by `oracle_id` (untouched), and resolves
+brand-new or low-support nonland cards in strict priority order:
+  1. Precomputed `cold-synergy-v4.npz` (~262 KB, 2-family GTE-large + BGE-large ensemble with
+     epistemic confidence gains; pure NumPy, zero ML runtime dependencies). Base installs match by
      `oracle_id`; when the optional `scrylens[cold]` ONNX bundle is present, exact `input_hash`
      verification detects card errata or new oracle tags and re-encodes changed/new cards automatically.
-  2. Optional local `cold-encoder-v3-onnx` (`scrylens[cold]`: `onnxruntime` + `tokenizers`, weight-only
+  2. Optional local `cold-encoder-v4-onnx` (`scrylens[cold]`: `onnxruntime` + `tokenizers`, weight-only
      INT8 `GTE-large-en-v1.5` with `0.9995` parity and a 2-layer incremental `h_text` cache so only
      newly spoiled or changed cards run the Transformer).
-  3. Built-in pure-NumPy Residual MLP / Ridge projector inside `synergy-v3.npz` (automatic offline fallback).
+  3. Built-in pure-NumPy Residual MLP / Ridge projector inside `synergy-v4.npz` (automatic offline fallback).
 """
 from __future__ import annotations
 
@@ -53,28 +54,67 @@ from .find import front_stat
 from .gaps import card_role_bitmask, card_trigger_bitmask
 from .tags import OracleTagIndex, load_oracle_tags
 
-SYNERGY_RELEASE_TAG = "synergy-v3"
+SYNERGY_RELEASE_TAG = "synergy-v4"
 SYNERGY_RELEASE_URL = (
-    "https://github.com/ale-grassi/scrylens/releases/download/synergy-v3/synergy-v3.npz"
+    "https://github.com/ale-grassi/scrylens/releases/download/synergy-v4/synergy-v4.npz"
 )
-SYNERGY_RELEASE_SHA256 = "b42d69924dc73e79a72d2fed50d6a8fd4c4782fe827cbeb9a2acaae8db447ced"
+SYNERGY_RELEASE_SHA256 = "b084a85529405f6807d3339e98940f50c7781484190a394eb341255d5e5c1645"
 
-COLD_SIDECAR_RELEASE_TAG = "synergy-v3"
+COLD_SIDECAR_RELEASE_TAG = "synergy-v4"
 COLD_SIDECAR_RELEASE_URL = (
-    "https://github.com/ale-grassi/scrylens/releases/download/synergy-v3/cold-synergy-v3.npz"
+    "https://github.com/ale-grassi/scrylens/releases/download/synergy-v4/cold-synergy-v4.npz"
 )
-COLD_SIDECAR_RELEASE_SHA256 = "b85ef0fba5559f39b3c12294107765ef114f40892b7531d1cb8760e6700b0023"
+COLD_SIDECAR_RELEASE_SHA256 = "2d53cac0879df319de5bd481289262fd321ef829130282b919f31bc60fd180a7"
 
 COLD_ONNX_RELEASE_URL = (
-    "https://github.com/ale-grassi/scrylens/releases/download/synergy-v3/cold-encoder-v3-onnx.tar.gz"
+    "https://github.com/ale-grassi/scrylens/releases/download/synergy-v4/cold-encoder-v4-onnx.tar.gz"
 )
-COLD_ONNX_RELEASE_SHA256 = "1d3f95e2341370c156bc20067fce819d0ad9f97f0d2e2f80c1bc8cb51e14b011"
+COLD_ONNX_RELEASE_SHA256 = "19118d3c5bb8df9ce5f8eb05674d67f81bc8bda5d6d760fd996537f9a4f46b19"
 
-SYNERGY_CODE_VERSION = 3
+SYNERGY_CODE_VERSION = 4
 DEFAULT_SYNERGY_BETA_K = 8.0
-SUPPORTED_SYNERGY_FORMATS = frozenset({"scrylens-synergy-v1", "scrylens-synergy-v3"})
-SUPPORTED_COLD_SIDECAR_FORMATS = frozenset({"scrylens-cold-sidecar-v2", "scrylens-cold-sidecar-v3"})
-SUPPORTED_COLD_ONNX_FORMATS = frozenset({"scrylens-cold-encoder-v2", "scrylens-cold-encoder-v3"})
+SUPPORTED_SYNERGY_FORMATS = frozenset({"scrylens-synergy-v1", "scrylens-synergy-v3", "scrylens-synergy-v4"})
+SUPPORTED_COLD_SIDECAR_FORMATS = frozenset({"scrylens-cold-sidecar-v2", "scrylens-cold-sidecar-v3", "scrylens-cold-sidecar-v4"})
+SUPPORTED_COLD_ONNX_FORMATS = frozenset({"scrylens-cold-encoder-v2", "scrylens-cold-encoder-v3", "scrylens-cold-encoder-v4"})
+V4_ADAPTER_REQUIRED_KEYS = frozenset({
+    "warm_alpha_in",
+    "warm_is_bg",
+    "v4_wc_res",
+    "v4_wd_res",
+    "v4_null_vis",
+    "v4_null_cmdr",
+    "v4_role_emb",
+    "v4_state_w0",
+    "v4_state_b0",
+    "v4_state_w1",
+    "v4_state_b1",
+    "v4_head_proto_w0",
+    "v4_head_proto_b0",
+    "v4_head_proto_w1",
+    "v4_head_proto_b1",
+    "v4_head_key_w",
+    "v4_head_wd",
+    "v4_raw_head_tau",
+    "v4_head_mix_logit",
+    "v4_partner_attn_w0",
+    "v4_partner_attn_b0",
+    "v4_partner_attn_w1",
+    "v4_partner_attn_b1",
+    "v4_partner_inter_w",
+    "v4_tx_norm1_w",
+    "v4_tx_qkv_w",
+    "v4_tx_q_norm_w",
+    "v4_tx_k_norm_w",
+    "v4_tx_attn_bias",
+    "v4_tx_out_w",
+    "v4_tx_ls1",
+    "v4_tx_norm2_w",
+    "v4_tx_ff1_w",
+    "v4_tx_ff1_b",
+    "v4_tx_ff2_w",
+    "v4_tx_ff2_b",
+    "v4_tx_ls2",
+})
 B2_ADAPTER_REQUIRED_KEYS = frozenset({
     "warm_alpha_in",
     "b2_wc_res",
@@ -223,6 +263,10 @@ def validate_synergy_npz(path: Path, *, expected_sha256: str | None = None) -> t
             missing_b2 = B2_ADAPTER_REQUIRED_KEYS - set(z.files)
             if missing_b2:
                 raise ValueError(f"Synergy v3 B2 model {path} missing B2 arrays: {sorted(missing_b2)}")
+        elif meta.get("model_kind") == "set_tx_v41":
+            missing_v4 = V4_ADAPTER_REQUIRED_KEYS - set(z.files)
+            if missing_v4:
+                raise ValueError(f"ScryLens v4 model {path} missing v4 arrays: {sorted(missing_v4)}")
     return meta, sha
 
 
@@ -708,6 +752,7 @@ def align_synergy_matrix(
         if meta.get("format") not in SUPPORTED_SYNERGY_FORMATS:
             raise ValueError(f"Unsupported synergy format: {meta.get('format')!r}")
         has_b2 = B2_ADAPTER_REQUIRED_KEYS.issubset(set(z.files))
+        has_v4 = V4_ADAPTER_REQUIRED_KEYS.issubset(set(z.files))
         warm_oids = [str(x) for x in z["warm_oracle_ids"]]
         warm_q = z["warm_vec_i8"].astype(np.float32)
         warm_sc = z["warm_vec_scale"].astype(np.float32)
@@ -1074,7 +1119,12 @@ def align_synergy_matrix(
                 sidecar_model_id = str(json.loads(sz_m["meta_json"].tobytes().decode("utf-8")).get("model_id", ""))
         except Exception:
             sidecar_model_id = ""
-    proj_prefix = "v3-ens3" if "v3" in sidecar_model_id or meta.get("format") == "scrylens-synergy-v3" else "bge-large-v2"
+    if "v4" in sidecar_model_id or meta.get("format") == "scrylens-synergy-v4":
+        proj_prefix = "v4-ens2"
+    elif "v3" in sidecar_model_id or meta.get("format") == "scrylens-synergy-v3":
+        proj_prefix = "v3-ens3"
+    else:
+        proj_prefix = "bge-large-v2"
     if n_cold_onnx > 0 and n_cold_sidecar > 0:
         cold_proj_label = f"{proj_prefix}-sidecar+onnx"
     elif n_cold_sidecar > 0:
@@ -1088,6 +1138,7 @@ def align_synergy_matrix(
         "format": str(meta.get("format", "scrylens-synergy-v1")),
         "model_kind": str(meta.get("model_kind", "infonce")),
         "has_b2": has_b2,
+        "has_v4": has_v4,
         "dim": dim,
         "beta_k": float(meta.get("beta_k", DEFAULT_SYNERGY_BETA_K)),
         "blend_tau": tau,
@@ -1168,6 +1219,7 @@ def build_synergy_cache(
                 old_m.get("onnx_sig") == onnx_sig and not (onnx_sig != "none" and old_m.get("onnx_failed"))
             )
             b2_ok = (not bool(old_m.get("has_b2"))) or paths.synergy_b2_cache.exists()
+            v4_ok = (not bool(old_m.get("has_v4"))) or paths.synergy_v4_cache.exists()
             if (
                 old_m.get("card_keys_sha12") == card_keys_sha12
                 and old_m.get("artifact_sha256") == artifact_sha
@@ -1175,6 +1227,7 @@ def build_synergy_cache(
                 and old_m.get("sidecar_sig") == sidecar_sig
                 and onnx_ok
                 and b2_ok
+                and v4_ok
                 and bool(old_m.get("has_potion")) == has_pot
                 and int(old_m.get("code_version", 0)) == SYNERGY_CODE_VERSION
             ):
@@ -1195,13 +1248,22 @@ def build_synergy_cache(
         onnx_dir=ox_dir if onnx_sig != "none" else None,
         encoder_cache_path=paths.synergy_cold_encoder_cache,
     )
-    b2_adapters = extract_b2_adapters(cards, npz_path=src_npz)
-    if b2_adapters is not None:
-        _atomic_save_npz(paths.synergy_b2_cache, **b2_adapters)
-        summary["has_b2"] = True
-    else:
+    v4_adapters = extract_v4_adapters(cards, npz_path=src_npz)
+    if v4_adapters is not None:
+        _atomic_save_npz(paths.synergy_v4_cache, **v4_adapters)
         paths.synergy_b2_cache.unlink(missing_ok=True)
+        summary["has_v4"] = True
         summary["has_b2"] = False
+    else:
+        paths.synergy_v4_cache.unlink(missing_ok=True)
+        summary["has_v4"] = False
+        b2_adapters = extract_b2_adapters(cards, npz_path=src_npz)
+        if b2_adapters is not None:
+            _atomic_save_npz(paths.synergy_b2_cache, **b2_adapters)
+            summary["has_b2"] = True
+        else:
+            paths.synergy_b2_cache.unlink(missing_ok=True)
+            summary["has_b2"] = False
 
     meta_out = {
         **summary,
@@ -1492,3 +1554,445 @@ def score_deck_synergy_b2(
             out[v_idx] = _score_rows(mat[v_idx])
         return out
     return _score_rows(mat)
+
+
+_V4_CACHE_KEYS = frozenset({
+    "alpha_in",
+    "is_bg",
+    "wc_res",
+    "wd_res",
+    "null_vis",
+    "null_cmdr",
+    "role_emb",
+    "state_w0",
+    "state_b0",
+    "state_w1",
+    "state_b1",
+    "head_proto_w0",
+    "head_proto_b0",
+    "head_proto_w1",
+    "head_proto_b1",
+    "head_key_w",
+    "head_wd",
+    "raw_head_tau",
+    "head_mix_logit",
+    "partner_attn_w0",
+    "partner_attn_b0",
+    "partner_attn_w1",
+    "partner_attn_b1",
+    "partner_inter_w",
+    "tx_norm1_w",
+    "tx_qkv_w",
+    "tx_q_norm_w",
+    "tx_k_norm_w",
+    "tx_attn_bias",
+    "tx_out_w",
+    "tx_ls1",
+    "tx_norm2_w",
+    "tx_ff1_w",
+    "tx_ff1_b",
+    "tx_ff2_w",
+    "tx_ff2_b",
+    "tx_ls2",
+})
+
+
+def _validate_v4_adapter_dict(d: dict[str, Any], expected_n_cards: int, expected_dim: int) -> bool:
+    """Validate exact shapes and finiteness of all ScryLens v4 (`set_tx_v41`) adapter tensors."""
+    try:
+        if expected_dim <= 0 or expected_n_cards < 0:
+            return False
+        if not _V4_CACHE_KEYS.issubset(set(d.keys())):
+            return False
+        if np.asarray(d["alpha_in"]).shape != (expected_n_cards,):
+            return False
+        if np.asarray(d["is_bg"]).shape != (expected_n_cards,):
+            return False
+        if np.asarray(d["wc_res"]).shape != (expected_dim, expected_dim):
+            return False
+        if np.asarray(d["wd_res"]).shape != (expected_dim, expected_dim):
+            return False
+        if np.asarray(d["null_vis"]).reshape(-1).shape != (expected_dim,):
+            return False
+        if np.asarray(d["null_cmdr"]).reshape(-1).shape != (expected_dim,):
+            return False
+        if np.asarray(d["role_emb"]).shape != (3, expected_dim):
+            return False
+        if np.asarray(d["head_key_w"]).shape != (expected_dim, expected_dim):
+            return False
+        head_wd = np.asarray(d["head_wd"])
+        if head_wd.ndim != 3 or head_wd.shape[1:] != (expected_dim, expected_dim) or not (1 <= head_wd.shape[0] <= 16):
+            return False
+        h_cnt = int(head_wd.shape[0])
+        proto_w0 = np.asarray(d["head_proto_w0"])
+        if proto_w0.ndim != 2 or proto_w0.shape[1] != 2 * expected_dim or proto_w0.shape[0] <= 0:
+            return False
+        p_hid = int(proto_w0.shape[0])
+        if np.asarray(d["head_proto_b0"]).shape != (p_hid,):
+            return False
+        if np.asarray(d["head_proto_w1"]).shape != (h_cnt * expected_dim, p_hid):
+            return False
+        if np.asarray(d["head_proto_b1"]).shape != (h_cnt * expected_dim,):
+            return False
+        state_w0 = np.asarray(d["state_w0"])
+        if state_w0.ndim != 2 or state_w0.shape[1] != 8 or state_w0.shape[0] <= 0:
+            return False
+        s_hid = int(state_w0.shape[0])
+        if np.asarray(d["state_b0"]).shape != (s_hid,) or np.asarray(d["state_w1"]).reshape(-1).shape != (s_hid,):
+            return False
+        if np.asarray(d["state_b1"]).size != 1:
+            return False
+        if np.asarray(d["raw_head_tau"]).size != 1 or np.asarray(d["head_mix_logit"]).size != 1:
+            return False
+        pw0 = np.asarray(d["partner_attn_w0"])
+        if pw0.ndim != 2 or pw0.shape[1] != 3 * expected_dim or pw0.shape[0] <= 0:
+            return False
+        par_hid = int(pw0.shape[0])
+        if np.asarray(d["partner_attn_b0"]).shape != (par_hid,):
+            return False
+        if np.asarray(d["partner_attn_w1"]).reshape(-1).shape != (par_hid,):
+            return False
+        if np.asarray(d["partner_attn_b1"]).size != 1:
+            return False
+        if np.asarray(d["partner_inter_w"]).shape != (expected_dim, expected_dim):
+            return False
+        qkv = np.asarray(d["tx_qkv_w"])
+        if qkv.ndim != 3 or qkv.shape[1:] != (3 * expected_dim, expected_dim) or not (1 <= qkv.shape[0] <= 8):
+            return False
+        n_l = int(qkv.shape[0])
+        ab = np.asarray(d["tx_attn_bias"])
+        if ab.ndim != 2 or ab.shape[0] != n_l or ab.shape[1] <= 0 or (expected_dim % ab.shape[1]) != 0:
+            return False
+        d_h = expected_dim // int(ab.shape[1])
+        if np.asarray(d["tx_norm1_w"]).shape != (n_l, expected_dim):
+            return False
+        if np.asarray(d["tx_q_norm_w"]).shape != (n_l, d_h) or np.asarray(d["tx_k_norm_w"]).shape != (n_l, d_h):
+            return False
+        if np.asarray(d["tx_out_w"]).shape != (n_l, expected_dim, expected_dim):
+            return False
+        if np.asarray(d["tx_ls1"]).shape != (n_l, expected_dim) or np.asarray(d["tx_ls2"]).shape != (n_l, expected_dim):
+            return False
+        if np.asarray(d["tx_norm2_w"]).shape != (n_l, expected_dim):
+            return False
+        if np.asarray(d["tx_ff1_w"]).shape != (n_l, 2 * expected_dim, expected_dim):
+            return False
+        if np.asarray(d["tx_ff1_b"]).shape != (n_l, 2 * expected_dim):
+            return False
+        if np.asarray(d["tx_ff2_w"]).shape != (n_l, expected_dim, expected_dim):
+            return False
+        if np.asarray(d["tx_ff2_b"]).shape != (n_l, expected_dim):
+            return False
+        return all(bool(np.all(np.isfinite(np.asarray(v, dtype=np.float32)))) for v in d.values())
+    except Exception:
+        return False
+
+
+def extract_v4_adapters(cards: list[dict[str, Any]], *, npz_path: Path) -> dict[str, np.ndarray] | None:
+    """Extract and align `ScryLens v4` (`set_tx_v41`) query encoder arrays from `synergy-v4.npz`."""
+    with np.load(npz_path, allow_pickle=False) as z:
+        if not V4_ADAPTER_REQUIRED_KEYS.issubset(set(z.files)):
+            return None
+        warm_oids = [str(x) for x in z["warm_oracle_ids"]]
+        warm_alpha = np.clip(z["warm_alpha_in"].astype(np.float32), -1.5, 1.5)
+        warm_bg = z["warm_is_bg"].astype(np.uint8)
+        oid_to_warm = {oid: wi for wi, oid in enumerate(warm_oids)}
+
+        alpha_in = np.zeros(len(cards), dtype=np.float32)
+        is_bg = np.zeros(len(cards), dtype=np.uint8)
+        for i, c in enumerate(cards):
+            tl = str(c.get("type_line") or "").split(" // ")[0].lower()
+            if "land" in tl:
+                continue
+            oid = str(c.get("oracle_id") or c["name"])
+            wi = oid_to_warm.get(oid)
+            if wi is not None:
+                alpha_in[i] = warm_alpha[wi]
+                is_bg[i] = warm_bg[wi]
+            elif "legendary" in tl and "background" in tl:
+                is_bg[i] = 1
+
+        v4_out: dict[str, np.ndarray] = {
+            "alpha_in": alpha_in,
+            "is_bg": is_bg,
+            "wc_res": z["v4_wc_res"].astype(np.float16),
+            "wd_res": z["v4_wd_res"].astype(np.float16),
+            "null_vis": z["v4_null_vis"].reshape(-1).astype(np.float32),
+            "null_cmdr": z["v4_null_cmdr"].reshape(-1).astype(np.float32),
+            "role_emb": z["v4_role_emb"].astype(np.float32),
+            "state_w0": z["v4_state_w0"].astype(np.float32),
+            "state_b0": z["v4_state_b0"].astype(np.float32),
+            "state_w1": z["v4_state_w1"].astype(np.float32).reshape(-1),
+            "state_b1": z["v4_state_b1"].astype(np.float32).reshape(1),
+            "head_proto_w0": z["v4_head_proto_w0"].astype(np.float16),
+            "head_proto_b0": z["v4_head_proto_b0"].astype(np.float32),
+            "head_proto_w1": z["v4_head_proto_w1"].astype(np.float16),
+            "head_proto_b1": z["v4_head_proto_b1"].astype(np.float32),
+            "head_key_w": z["v4_head_key_w"].astype(np.float16),
+            "head_wd": z["v4_head_wd"].astype(np.float16),
+            "raw_head_tau": np.asarray([float(np.asarray(z["v4_raw_head_tau"]).reshape(-1)[0])], dtype=np.float32),
+            "head_mix_logit": np.asarray([float(np.asarray(z["v4_head_mix_logit"]).reshape(-1)[0])], dtype=np.float32),
+            "partner_attn_w0": z["v4_partner_attn_w0"].astype(np.float16),
+            "partner_attn_b0": z["v4_partner_attn_b0"].astype(np.float32),
+            "partner_attn_w1": z["v4_partner_attn_w1"].astype(np.float32).reshape(-1),
+            "partner_attn_b1": z["v4_partner_attn_b1"].astype(np.float32).reshape(1),
+            "partner_inter_w": z["v4_partner_inter_w"].astype(np.float16),
+            "tx_norm1_w": z["v4_tx_norm1_w"].astype(np.float32),
+            "tx_qkv_w": z["v4_tx_qkv_w"].astype(np.float16),
+            "tx_q_norm_w": z["v4_tx_q_norm_w"].astype(np.float32),
+            "tx_k_norm_w": z["v4_tx_k_norm_w"].astype(np.float32),
+            "tx_attn_bias": z["v4_tx_attn_bias"].astype(np.float32),
+            "tx_out_w": z["v4_tx_out_w"].astype(np.float16),
+            "tx_ls1": z["v4_tx_ls1"].astype(np.float32),
+            "tx_norm2_w": z["v4_tx_norm2_w"].astype(np.float32),
+            "tx_ff1_w": z["v4_tx_ff1_w"].astype(np.float16),
+            "tx_ff1_b": z["v4_tx_ff1_b"].astype(np.float32),
+            "tx_ff2_w": z["v4_tx_ff2_w"].astype(np.float16),
+            "tx_ff2_b": z["v4_tx_ff2_b"].astype(np.float32),
+            "tx_ls2": z["v4_tx_ls2"].astype(np.float32),
+        }
+        dim = int(v4_out["wc_res"].shape[0])
+        if not _validate_v4_adapter_dict(v4_out, len(cards), dim):
+            raise ValueError("Invalid or non-finite ScryLens v4 adapter tensors in synergy artifact")
+        return v4_out
+
+
+def load_v4_adapters_npz(path: Path, expected_n_cards: int, expected_dim: int) -> dict[str, Any] | None:
+    """Load cached `emb_synergy_v4.npz` adapters for fast pure-NumPy `ScryLens v4` scoring."""
+    if not path.exists():
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            if not _V4_CACHE_KEYS.issubset(set(z.files)):
+                return None
+            out: dict[str, Any] = {
+                k: (z[k].astype(np.uint8) if k == "is_bg" else z[k].astype(np.float32))
+                for k in _V4_CACHE_KEYS
+            }
+            out["alpha_in"] = np.clip(out["alpha_in"], -1.5, 1.5)
+            out["state_w1"] = out["state_w1"].reshape(-1)
+            out["state_b1"] = out["state_b1"].reshape(1)
+            out["partner_attn_w1"] = out["partner_attn_w1"].reshape(-1)
+            out["partner_attn_b1"] = out["partner_attn_b1"].reshape(1)
+            out["raw_head_tau"] = float(out["raw_head_tau"].reshape(-1)[0])
+            out["head_mix_logit"] = float(out["head_mix_logit"].reshape(-1)[0])
+            if not _validate_v4_adapter_dict(out, expected_n_cards, expected_dim):
+                return None
+            return out
+    except Exception:
+        return None
+
+
+def score_deck_synergy_v4(
+    mat: np.ndarray,
+    v4: dict[str, Any],
+    cmdr_idxs: list[int],
+    nonland_idxs: list[int],
+    *,
+    deck_ci_bits: int,
+    valid_mask: np.ndarray | None = None,
+    beta_k: float = DEFAULT_SYNERGY_BETA_K,
+    cfg_gamma: float = 0.0,
+) -> np.ndarray:
+    """Exact pure-NumPy `ScryLens v4` (`set_tx_v41`) scorer with 1:1 parity to PyTorch & Rust WASM."""
+    n_cards, dim = mat.shape
+    if n_cards == 0 or dim == 0:
+        return np.zeros(n_cards, dtype=np.float32)
+
+    def _gelu(x: np.ndarray) -> np.ndarray:
+        return (0.5 * x * (1.0 + erf(x / math.sqrt(2.0)))).astype(np.float32)
+
+    def _sigmoid(x: np.ndarray) -> np.ndarray:
+        return (1.0 / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))).astype(np.float32)
+
+    def _silu(x: np.ndarray) -> np.ndarray:
+        return (x * _sigmoid(x)).astype(np.float32)
+
+    def _softplus(x: float) -> float:
+        return x + math.log1p(math.exp(-x)) if x > 0.0 else math.log1p(math.exp(x))
+
+    def _l2(x: np.ndarray, axis: int = -1) -> np.ndarray:
+        return (x / np.maximum(1e-8, np.linalg.norm(x, axis=axis, keepdims=True))).astype(np.float32)
+
+    def _rms(x: np.ndarray, w: np.ndarray) -> np.ndarray:
+        return ((x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + 1e-5)) * w).astype(np.float32)
+
+    def _softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
+        e = np.exp(x - np.max(x, axis=axis, keepdims=True))
+        return (e / np.maximum(1e-12, np.sum(e, axis=axis, keepdims=True))).astype(np.float32)
+
+    def _unit_rows(idxs: list[int], max_n: int | None = None) -> tuple[np.ndarray, list[int]]:
+        if not idxs:
+            return np.zeros((0, dim), dtype=np.float32), []
+        valid_i = [i for i in idxs if 0 <= i < n_cards]
+        if not valid_i:
+            return np.zeros((0, dim), dtype=np.float32), []
+        rows = mat[valid_i].astype(np.float64, copy=False)
+        norms = np.linalg.norm(rows, axis=1)
+        ok = norms > 1e-8
+        if not np.any(ok):
+            return np.zeros((0, dim), dtype=np.float32), []
+        kept = [valid_i[pos] for pos, flag in enumerate(ok) if flag]
+        units = (rows[ok] / norms[ok, None]).astype(np.float32)
+        if max_n is not None and len(kept) > max_n:
+            kept = kept[:max_n]
+            units = units[:max_n]
+        return units, kept
+
+    c_units_full, c_kept_full = _unit_rows(cmdr_idxs, max_n=2)
+    v_units_full, v_kept_full = _unit_rows(nonland_idxs)
+    if len(c_kept_full) == 0 and len(v_kept_full) == 0:
+        return np.zeros(n_cards, dtype=np.float32)
+
+    eye = np.eye(dim, dtype=np.float32)
+    wc = eye + v4["wc_res"].astype(np.float32, copy=False)
+    wd = eye + v4["wd_res"].astype(np.float32, copy=False)
+    head_wd = v4["head_wd"].astype(np.float32, copy=False)
+    n_extra_heads = int(head_wd.shape[0])
+    n_tx_layers = int(v4["tx_qkv_w"].shape[0])
+    n_tx_heads = int(v4["tx_attn_bias"].shape[1])
+    d_h = dim // n_tx_heads
+    role_emb = v4["role_emb"].astype(np.float32, copy=False)
+    is_bg_arr = v4["is_bg"]
+    alpha_all = v4["alpha_in"].astype(np.float32, copy=False)
+
+    def _run_settx(c_kept: list[int], c_u: np.ndarray, v_u: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        n_c, n_v = len(c_kept), len(v_u)
+        n_tot = n_c + n_v
+        if n_tot == 0:
+            return c_u, v_u
+        c_roles = role_emb[1 + is_bg_arr[c_kept].astype(np.int64)] if n_c > 0 else np.zeros((0, dim), dtype=np.float32)
+        v_roles = np.broadcast_to(role_emb[0], (n_v, dim)) if n_v > 0 else np.zeros((0, dim), dtype=np.float32)
+        if n_c > 0 and n_v > 0:
+            raw_toks = np.vstack([c_u, v_u]).astype(np.float32)
+            role = np.vstack([c_roles, v_roles]).astype(np.float32)
+        elif n_c > 0:
+            raw_toks = c_u.astype(np.float32, copy=True)
+            role = c_roles.astype(np.float32, copy=True)
+        else:
+            raw_toks = v_u.astype(np.float32, copy=True)
+            role = v_roles.astype(np.float32, copy=True)
+        toks_init = raw_toks + role
+        toks = toks_init.copy()
+        scale = d_h**-0.5
+        denom = math.sqrt(float(max(n_tot, 1)))
+        for li in range(n_tx_layers):
+            h = _rms(toks, v4["tx_norm1_w"][li])
+            qkv = (h @ v4["tx_qkv_w"][li].T).reshape(n_tot, 3, n_tx_heads, d_h)
+            q = _rms(qkv[:, 0], v4["tx_q_norm_w"][li]).transpose(1, 0, 2)
+            k = _rms(qkv[:, 1], v4["tx_k_norm_w"][li]).transpose(1, 0, 2)
+            v = qkv[:, 2].transpose(1, 0, 2)
+            attn_logits = (q @ k.transpose(0, 2, 1)) * scale + v4["tx_attn_bias"][li][:, None, None]
+            attn_w = _sigmoid(attn_logits) / denom
+            ctx = (attn_w @ v).transpose(1, 0, 2).reshape(n_tot, dim)
+            toks = toks + v4["tx_ls1"][li] * (ctx @ v4["tx_out_w"][li].T)
+            h2 = _rms(toks, v4["tx_norm2_w"][li])
+            ff1_out = h2 @ v4["tx_ff1_w"][li].T + v4["tx_ff1_b"][li]
+            ff_hid = _silu(ff1_out[:, :dim]) * ff1_out[:, dim:]
+            toks = toks + v4["tx_ls2"][li] * (ff_hid @ v4["tx_ff2_w"][li].T + v4["tx_ff2_b"][li])
+        out_toks = raw_toks + (toks - toks_init)
+        return out_toks[:n_c], out_toks[n_c:]
+
+    def _encode(c_kept: list[int], c_u: np.ndarray, v_kept: list[int], v_u: np.ndarray) -> tuple[np.ndarray, bool]:
+        n_c, n_v = len(c_kept), len(v_kept)
+        has_vis = n_v > 0
+        has_cmdr = n_c > 0
+        c_vecs, v_vecs = _run_settx(c_kept, c_u, v_u)
+        if has_vis:
+            vis_al = np.clip(alpha_all[v_kept], -1.5, 1.5)
+            w_in = np.exp(vis_al)
+            vv_w = ((v_vecs * w_in[:, None]).sum(axis=0) / max(1e-6, float(w_in.sum()))).astype(np.float32)
+        else:
+            vis_al = np.zeros(0, dtype=np.float32)
+            vv_w = v4["null_vis"].reshape(dim).astype(np.float32)
+
+        if n_c == 0:
+            vc = np.zeros(dim, dtype=np.float32)
+            vc_for_proto = v4["null_cmdr"].reshape(dim).astype(np.float32)
+        elif n_c == 1:
+            vc = c_vecs[0]
+            vc_for_proto = vc
+        else:
+            vv_ctx = np.broadcast_to(vv_w[None, :], (2, dim))
+            p_in = np.concatenate([c_vecs, c_vecs * vv_ctx, vv_ctx], axis=-1)
+            p_h = _gelu(p_in @ v4["partner_attn_w0"].T + v4["partner_attn_b0"])
+            p_logits = (p_h @ v4["partner_attn_w1"] + float(v4["partner_attn_b1"][0])).ravel()
+            p_w = _softmax(p_logits, axis=0)
+            vc = (p_w[0] * c_vecs[0] + p_w[1] * c_vecs[1]) + (c_vecs[0] * c_vecs[1]) @ v4["partner_inter_w"].T
+            vc_for_proto = vc
+
+        vc_t = (vc @ wc).astype(np.float32) if has_cmdr else np.zeros(dim, dtype=np.float32)
+        vv_t = (vv_w @ wd).astype(np.float32)
+        if not has_cmdr:
+            beta = 0.0
+        elif has_vis:
+            st_feat = np.array(
+                [
+                    math.log1p(float(n_v)) / 4.0,
+                    1.0 if n_c >= 2 else 0.0,
+                    1.0,
+                    float((deck_ci_bits >> 0) & 1),
+                    float((deck_ci_bits >> 1) & 1),
+                    float((deck_ci_bits >> 2) & 1),
+                    float((deck_ci_bits >> 3) & 1),
+                    float((deck_ci_bits >> 4) & 1),
+                ],
+                dtype=np.float32,
+            )
+            h_st = _gelu(st_feat @ v4["state_w0"].T + v4["state_b0"])
+            delta_beta = float(np.dot(h_st, v4["state_w1"]) + float(v4["state_b1"][0]))
+            bk = max(0.0, float(beta_k))
+            base_beta = max(1e-4, min(1.0 - 1e-4, bk / (bk + float(n_v))))
+            base_logit = math.log(base_beta / (1.0 - base_beta))
+            beta = float(_sigmoid(np.array(base_logit + delta_beta, dtype=np.float64)))
+        else:
+            beta = 1.0
+        omb = 1.0 - beta
+        q0 = _l2(beta * vc_t + omb * vv_t, axis=0)
+        if not has_vis:
+            return q0[None, :], False
+
+        hp_in = np.concatenate([vc_for_proto, vv_w], axis=0)
+        hp = _gelu(hp_in @ v4["head_proto_w0"].T + v4["head_proto_b0"])
+        protos = _l2((hp @ v4["head_proto_w1"].T + v4["head_proto_b1"]).reshape(n_extra_heads, dim), axis=1)
+        keys = _l2(v_vecs @ v4["head_key_w"].T, axis=1)
+        attn_logits = (protos @ keys.T) * (float(dim) ** 0.25) + 0.5 * vis_al[None, :]
+        attn_w = _softmax(attn_logits, axis=1)
+        pooled_h = attn_w @ v_vecs
+        q_list = [q0]
+        for h in range(n_extra_heads):
+            pooled_ht = pooled_h[h] @ (eye + head_wd[h])
+            q_list.append(_l2(beta * vc_t + omb * pooled_ht, axis=0))
+        return np.stack(q_list, axis=0).astype(np.float32), True
+
+    tau_h = 0.04 + _softplus(float(np.asarray(v4["raw_head_tau"]).reshape(-1)[0]))
+    mix = float(_sigmoid(np.array(float(np.asarray(v4["head_mix_logit"]).reshape(-1)[0]), dtype=np.float64)))
+    log_m = math.log(float(1 + n_extra_heads))
+
+    def _score_with(sub_mat: np.ndarray, q_all: np.ndarray, has_vis: bool) -> np.ndarray:
+        if not has_vis or q_all.shape[0] == 1:
+            return (sub_mat @ q_all[0]).astype(np.float32)
+        sh = (sub_mat @ q_all.T).astype(np.float32)
+        m_max = sh.max(axis=1, keepdims=True)
+        lse = m_max[:, 0] + tau_h * (np.log(np.exp((sh - m_max) / tau_h).sum(axis=1)) - log_m)
+        return ((1.0 - mix) * sh[:, 0] + mix * lse).astype(np.float32)
+
+    q_full, hv_full = _encode(c_kept_full, c_units_full, v_kept_full, v_units_full)
+    gamma = float(max(-0.35, min(0.75, cfg_gamma))) if math.isfinite(cfg_gamma) else 0.0
+    use_cfg = abs(gamma) > 1e-4 and len(c_kept_full) > 0 and len(v_kept_full) > 0
+    if use_cfg:
+        q_99, hv_99 = _encode([], np.zeros((0, dim), dtype=np.float32), v_kept_full, v_units_full)
+        q_cm, hv_cm = _encode(c_kept_full, c_units_full, [], np.zeros((0, dim), dtype=np.float32))
+
+    def _eval_sub(sub_mat: np.ndarray) -> np.ndarray:
+        s_f = _score_with(sub_mat, q_full, hv_full)
+        if not use_cfg:
+            return s_f
+        return (s_f + gamma * (_score_with(sub_mat, q_99, hv_99) - _score_with(sub_mat, q_cm, hv_cm))).astype(np.float32)
+
+    if valid_mask is not None:
+        out = np.zeros(n_cards, dtype=np.float32)
+        v_idx = np.where(valid_mask)[0]
+        if len(v_idx) > 0:
+            out[v_idx] = _eval_sub(mat[v_idx])
+        return out
+    return _eval_sub(mat)

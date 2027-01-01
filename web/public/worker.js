@@ -1,5 +1,5 @@
 // Web Worker running the `scrylens_wasm` linear-memory engine, Cache API pack loader,
-// built-in custom Synergy-192 v3 deck synergy loader, and lazy local Spellbook combo loader.
+// built-in custom ScryLens v4 deck synergy loader, and lazy local Spellbook combo loader.
 const PACK_CACHE_NAME = "scrylens-packs-v1";
 const MODEL_CACHE_NAME = "scrylens-models-v1";
 const COMBO_CACHE_NAME = "scrylens-combos-v1";

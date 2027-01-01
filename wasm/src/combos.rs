@@ -14,6 +14,41 @@ pub const FLAG_HAS_NOTABLE_PREREQ: u8 = 1 << 1;
 pub const FLAG_HAS_MUST_CMDR: u8 = 1 << 2;
 pub const FLAG_HAS_QTY_GT1: u8 = 1 << 3;
 
+const ONE_SHOT_BURST_CARDS: &[&str] = &[
+    "windfall",
+    "wheel of fortune",
+    "wheel of misfortune",
+    "wheel and deal",
+    "peer into the abyss",
+    "whispering madness",
+    "echo of eons",
+    "timetwister",
+    "time spiral",
+    "dark deal",
+    "day's undoing",
+    "teferi's ageless insight",
+    "enter the infinite",
+];
+
+/// Classify a Spellbook result into `infinite_loop`, `near_infinite_loop`, `finite_burst`, `win_or_lock`, or `synergy`.
+pub fn classify_combo_kind(result: &str, card_names: &[String]) -> &'static str {
+    let rl = result.trim().to_ascii_lowercase();
+    if rl.contains("win the game") || rl.contains("loses the game") || rl.contains("lock") {
+        return "win_or_lock";
+    }
+    if rl.contains("near-infinite") {
+        let has_burst = card_names.iter().any(|n| {
+            let base = n.split(" // ").next().unwrap_or(n).trim().to_ascii_lowercase();
+            ONE_SHOT_BURST_CARDS.contains(&base.as_str())
+        });
+        return if has_burst { "finite_burst" } else { "near_infinite_loop" };
+    }
+    if rl.contains("infinite") {
+        return "infinite_loop";
+    }
+    "synergy"
+}
+
 fn bracket_str(code: u8) -> &'static str {
     match code {
         1 => "R",
@@ -52,6 +87,7 @@ pub struct ComboHitOut {
     pub cards: Vec<String>,
     pub n_cards: usize,
     pub result: String,
+    pub combo_kind: &'static str,
     pub bracket_tag: String,
     pub popularity: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -317,6 +353,75 @@ impl ComboIndex {
         (completers, partners)
     }
 
+    /// Return ALL exact 1-card-away Spellbook combo completers (2+ card) against the full deck.
+    pub fn all_one_away_completers_for_deck(
+        &self,
+        pack: &Pack,
+        deck_idxs: &HashSet<usize>,
+        cmdr_idxs: &HashSet<usize>,
+    ) -> (HashSet<usize>, HashMap<usize, Vec<String>>) {
+        let byte_len = (self.n_cards + 7) >> 3;
+        let mut deck_bits = vec![0u8; byte_len];
+        let mut cmdr_bits = vec![0u8; byte_len];
+        for &i in deck_idxs {
+            if i < self.n_cards {
+                deck_bits[i >> 3] |= 1u8 << (i & 7);
+            }
+        }
+        for &i in cmdr_idxs {
+            if i < self.n_cards {
+                cmdr_bits[i >> 3] |= 1u8 << (i & 7);
+            }
+        }
+        let has_bit = |bits: &[u8], idx: usize| -> bool { (bits[idx >> 3] & (1u8 << (idx & 7))) != 0 };
+
+        let mut completers: HashSet<usize> = HashSet::new();
+        let mut partners: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut pos = 0usize;
+        for i in 0..self.n_variants {
+            let k = self.n_pieces[i] as usize;
+            let pieces = &self.piece_cards[pos..pos + k];
+            pos += k;
+            let fl = self.flags[i];
+            if (fl & (FLAG_HAS_TEMPLATE | FLAG_HAS_QTY_GT1)) != 0 {
+                continue;
+            }
+            let cm = self.cmdr_bits[i];
+            let mut missing = 0usize;
+            let mut miss_idx = 0usize;
+            let mut miss_needs_cmdr = false;
+            for (j, &c_u16) in pieces.iter().enumerate() {
+                let c = c_u16 as usize;
+                let needs_cmdr = (cm & (1u8 << j)) != 0;
+                let ok = if needs_cmdr { has_bit(&cmdr_bits, c) } else { has_bit(&deck_bits, c) };
+                if !ok {
+                    missing += 1;
+                    miss_idx = c;
+                    miss_needs_cmdr = needs_cmdr;
+                    if missing > 1 {
+                        break;
+                    }
+                }
+            }
+            if missing != 1 || miss_needs_cmdr {
+                continue;
+            }
+            completers.insert(miss_idx);
+            let list = partners.entry(miss_idx).or_default();
+            let other: Vec<&str> = pieces
+                .iter()
+                .map(|&c| c as usize)
+                .filter(|&c| c != miss_idx)
+                .map(|c| pack.names.get(c))
+                .collect();
+            let label = other.join(" + ");
+            if list.len() < 3 && !list.iter().any(|x| x == &label) {
+                list.push(label);
+            }
+        }
+        (completers, partners)
+    }
+
     pub fn scan_deck_text(&self, pack: &Pack, deck_text: &str, limit: usize) -> Result<DeckCombosReport, String> {
         let parsed = parse_decklist_text(deck_text)?;
         let mut deck_idxs: HashSet<usize> = HashSet::new();
@@ -411,12 +516,19 @@ impl ComboIndex {
                     format!("https://commanderspellbook.com/combo/{vid}/")
                 };
                 let sx = self.salts_x100[i];
+                let card_list: Vec<String> = pieces
+                    .iter()
+                    .map(|&ci| pack.names.get(ci as usize).to_string())
+                    .collect();
+                let res_str = self.results[self.rids[i] as usize].clone();
+                let combo_kind = classify_combo_kind(&res_str, &card_list);
                 ComboHitOut {
                     id: vid,
                     url,
-                    cards: pieces.iter().map(|&ci| pack.names.get(ci as usize).to_string()).collect(),
+                    cards: card_list,
                     n_cards: k,
-                    result: self.results[self.rids[i] as usize].clone(),
+                    result: res_str,
+                    combo_kind,
                     bracket_tag: bracket_str((fl >> 4) & 0x0F).to_string(),
                     popularity: self.pops[i],
                     salt: if sx > 0 { Some((sx as f64) / 100.0) } else { None },

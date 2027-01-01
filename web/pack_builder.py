@@ -43,7 +43,9 @@ SLMV_MAGIC = b"SLMV"
 SLPT_MAGIC = b"SLPT"
 MODEL_VERSION = 1
 SLMV_VERSION_V2 = 2
+SLMV_VERSION_V3 = 3
 SLMV_FLAG_B2_ATTN4 = 1
+SLMV_FLAG_V41_SETTX = 2
 
 SECTION_META = 1
 SECTION_FIXED = 2
@@ -538,6 +540,148 @@ def pack_slmv_v2_bytes(
     return header + scales.tobytes() + q.tobytes() + trailer
 
 
+def pack_slmv_v3_bytes(
+    mat: np.ndarray,
+    v4_adapters: dict[str, np.ndarray],
+    *,
+    card_keys_sha12: str = "",
+    max_q: int = 31,
+) -> bytes:
+    """Pack a 2D float matrix + `ScryLens v4` (`set_tx_v41`) query encoder trailer into `SLMV` v3 binary format."""
+    q, scales = quantize_per_row_i8(mat, max_q=max_q)
+    n_rows, dim = q.shape
+    kh = card_keys_sha12.encode("ascii")[:12].ljust(12, b"\x00")
+    header = struct.pack("<4sIII12s", SLMV_MAGIC, SLMV_VERSION_V3, n_rows, dim, kh)
+
+    alpha_in = np.asarray(v4_adapters["alpha_in"], dtype=np.float32).reshape(n_rows)
+    is_bg = np.asarray(v4_adapters["is_bg"], dtype=np.uint8).reshape(n_rows)
+    bg_bytes = bytearray((n_rows + 7) // 8)
+    for i in np.where(is_bg != 0)[0]:
+        bg_bytes[int(i) >> 3] |= 1 << (int(i) & 7)
+
+    null_vis = np.asarray(v4_adapters["null_vis"], dtype="<f4").reshape(dim)
+    null_cmdr = np.asarray(v4_adapters["null_cmdr"], dtype="<f4").reshape(dim)
+    role_emb = np.asarray(v4_adapters["role_emb"], dtype="<f4").reshape(3, dim)
+
+    state_w0 = np.asarray(v4_adapters["state_w0"], dtype="<f4")
+    state_hidden = int(state_w0.shape[0])
+    if state_w0.shape != (state_hidden, 8):
+        raise ValueError(f"Invalid v4 state_w0 shape {state_w0.shape}")
+    state_b0 = np.asarray(v4_adapters["state_b0"], dtype="<f4").reshape(state_hidden)
+    state_w1 = np.asarray(v4_adapters["state_w1"], dtype="<f4").reshape(state_hidden)
+    state_b1 = np.asarray(v4_adapters["state_b1"], dtype="<f4").reshape(1)
+
+    head_wd = np.asarray(v4_adapters["head_wd"], dtype="<f2")
+    n_extra_heads = int(head_wd.shape[0])
+    if head_wd.shape != (n_extra_heads, dim, dim):
+        raise ValueError(f"Invalid v4 head_wd shape {head_wd.shape}")
+    head_proto_w0 = np.asarray(v4_adapters["head_proto_w0"], dtype="<f2")
+    proto_hidden = int(head_proto_w0.shape[0])
+    if head_proto_w0.shape != (proto_hidden, 2 * dim):
+        raise ValueError(f"Invalid v4 head_proto_w0 shape {head_proto_w0.shape}")
+    head_proto_b0 = np.asarray(v4_adapters["head_proto_b0"], dtype="<f4").reshape(proto_hidden)
+    head_proto_w1 = np.asarray(v4_adapters["head_proto_w1"], dtype="<f2").reshape(n_extra_heads * dim, proto_hidden)
+    head_proto_b1 = np.asarray(v4_adapters["head_proto_b1"], dtype="<f4").reshape(n_extra_heads * dim)
+
+    wc_res = np.asarray(v4_adapters["wc_res"], dtype="<f2").reshape(dim, dim)
+    wd_res = np.asarray(v4_adapters["wd_res"], dtype="<f2").reshape(dim, dim)
+    head_key_w = np.asarray(v4_adapters["head_key_w"], dtype="<f2").reshape(dim, dim)
+
+    partner_attn_w0 = np.asarray(v4_adapters["partner_attn_w0"], dtype="<f2")
+    partner_hidden = int(partner_attn_w0.shape[0])
+    if partner_attn_w0.shape != (partner_hidden, 3 * dim):
+        raise ValueError(f"Invalid v4 partner_attn_w0 shape {partner_attn_w0.shape}")
+    partner_attn_b0 = np.asarray(v4_adapters["partner_attn_b0"], dtype="<f4").reshape(partner_hidden)
+    partner_attn_w1 = np.asarray(v4_adapters["partner_attn_w1"], dtype="<f4").reshape(partner_hidden)
+    partner_attn_b1 = np.asarray(v4_adapters["partner_attn_b1"], dtype="<f4").reshape(1)
+    partner_inter_w = np.asarray(v4_adapters["partner_inter_w"], dtype="<f2").reshape(dim, dim)
+
+    tx_qkv_w = np.asarray(v4_adapters["tx_qkv_w"], dtype="<f2")
+    n_tx_layers = int(tx_qkv_w.shape[0])
+    tx_attn_bias = np.asarray(v4_adapters["tx_attn_bias"], dtype="<f4")
+    n_tx_heads = int(tx_attn_bias.shape[1])
+    d_h = dim // n_tx_heads
+
+    tx_norm1_w = np.asarray(v4_adapters["tx_norm1_w"], dtype="<f4").reshape(n_tx_layers, dim)
+    tx_q_norm_w = np.asarray(v4_adapters["tx_q_norm_w"], dtype="<f4").reshape(n_tx_layers, d_h)
+    tx_k_norm_w = np.asarray(v4_adapters["tx_k_norm_w"], dtype="<f4").reshape(n_tx_layers, d_h)
+    tx_attn_bias = tx_attn_bias.reshape(n_tx_layers, n_tx_heads)
+    tx_ls1 = np.asarray(v4_adapters["tx_ls1"], dtype="<f4").reshape(n_tx_layers, dim)
+    tx_norm2_w = np.asarray(v4_adapters["tx_norm2_w"], dtype="<f4").reshape(n_tx_layers, dim)
+    tx_ff1_b = np.asarray(v4_adapters["tx_ff1_b"], dtype="<f4").reshape(n_tx_layers, 2 * dim)
+    tx_ff2_b = np.asarray(v4_adapters["tx_ff2_b"], dtype="<f4").reshape(n_tx_layers, dim)
+    tx_ls2 = np.asarray(v4_adapters["tx_ls2"], dtype="<f4").reshape(n_tx_layers, dim)
+    tx_qkv_w = tx_qkv_w.reshape(n_tx_layers, 3 * dim, dim)
+    tx_out_w = np.asarray(v4_adapters["tx_out_w"], dtype="<f2").reshape(n_tx_layers, dim, dim)
+    tx_ff1_w = np.asarray(v4_adapters["tx_ff1_w"], dtype="<f2").reshape(n_tx_layers, 2 * dim, dim)
+    tx_ff2_w = np.asarray(v4_adapters["tx_ff2_w"], dtype="<f2").reshape(n_tx_layers, dim, dim)
+
+    alpha_scale = 1.5 / 127.0
+    alpha_i8 = np.clip(np.rint(np.clip(alpha_in, -1.5, 1.5) / alpha_scale), -127, 127).astype(np.int8)
+    raw_head_tau = float(np.asarray(v4_adapters["raw_head_tau"]).reshape(-1)[0])
+    head_mix_logit = float(np.asarray(v4_adapters["head_mix_logit"]).reshape(-1)[0])
+    if not (math.isfinite(raw_head_tau) and math.isfinite(head_mix_logit)):
+        raise ValueError("SLMV v3 adapter scalar raw_head_tau / head_mix_logit is non-finite")
+
+    trailer_hdr = struct.pack(
+        "<IIIIIIIfff",
+        SLMV_FLAG_V41_SETTX,
+        n_extra_heads,
+        proto_hidden,
+        state_hidden,
+        n_tx_layers,
+        n_tx_heads,
+        partner_hidden,
+        float(alpha_scale),
+        raw_head_tau,
+        head_mix_logit,
+    )
+    parts = [
+        trailer_hdr,
+        alpha_i8.tobytes(),
+        bytes(bg_bytes),
+        null_vis.tobytes(),
+        null_cmdr.tobytes(),
+        role_emb.tobytes(),
+        state_w0.tobytes(),
+        state_b0.tobytes(),
+        state_w1.tobytes(),
+        state_b1.tobytes(),
+        head_proto_b0.tobytes(),
+        head_proto_b1.tobytes(),
+        partner_attn_b0.tobytes(),
+        partner_attn_w1.tobytes(),
+        partner_attn_b1.tobytes(),
+        wc_res.tobytes(),
+        wd_res.tobytes(),
+        head_key_w.tobytes(),
+        head_wd.tobytes(),
+        head_proto_w0.tobytes(),
+        head_proto_w1.tobytes(),
+        partner_attn_w0.tobytes(),
+        partner_inter_w.tobytes(),
+    ]
+    for li in range(n_tx_layers):
+        parts.extend(
+            [
+                tx_norm1_w[li].tobytes(),
+                tx_q_norm_w[li].tobytes(),
+                tx_k_norm_w[li].tobytes(),
+                tx_attn_bias[li].tobytes(),
+                tx_ls1[li].tobytes(),
+                tx_norm2_w[li].tobytes(),
+                tx_ff1_b[li].tobytes(),
+                tx_ff2_b[li].tobytes(),
+                tx_ls2[li].tobytes(),
+                tx_qkv_w[li].tobytes(),
+                tx_out_w[li].tobytes(),
+                tx_ff1_w[li].tobytes(),
+                tx_ff2_w[li].tobytes(),
+            ]
+        )
+    return header + scales.tobytes() + q.tobytes() + b"".join(parts)
+
+
 def pack_slpt_bytes(vocab_list: list[str], tok_mat: np.ndarray, *, unk_id: int) -> bytes:
     """Pack a WordPiece vocab + `SLMV` v1 token embedding table into `SLPT` v1 binary format."""
     if len(vocab_list) != tok_mat.shape[0]:
@@ -594,15 +738,21 @@ def build_optional_model_files(
 
     models_meta: dict[str, Any] = {}
 
-    # 0. Synergy model (per-row ±31 int8 SLMV v2 with B2_attn4 trailer if available, else SLMV v1)
+    # 0. Synergy model (per-row ±31 int8 SLMV v3 ScryLens v4 if available, else SLMV v2 v3, else SLMV v1)
     if paths.synergy_cache.exists() and paths.synergy_meta_cache.exists():
         try:
             smeta = json.loads(paths.synergy_meta_cache.read_text(encoding="utf-8"))
             if smeta.get("card_keys_sha12") == card_keys_sha12:
                 syn_mat = np.load(paths.synergy_cache, allow_pickle=False)
                 if syn_mat.ndim == 2 and syn_mat.shape[0] == n_cards and syn_mat.shape[1] > 0:
+                    has_v4 = False
                     has_b2 = False
-                    if bool(smeta.get("has_b2")) and paths.synergy_b2_cache.exists():
+                    if bool(smeta.get("has_v4")) and paths.synergy_v4_cache.exists():
+                        with np.load(paths.synergy_v4_cache, allow_pickle=False) as vz:
+                            v4_dict = {k: vz[k] for k in vz.files}
+                        syn_raw = pack_slmv_v3_bytes(syn_mat, v4_dict, card_keys_sha12=card_keys_sha12, max_q=31)
+                        has_v4 = True
+                    elif bool(smeta.get("has_b2")) and paths.synergy_b2_cache.exists():
                         with np.load(paths.synergy_b2_cache, allow_pickle=False) as bz:
                             b2_dict = {k: bz[k] for k in bz.files}
                         syn_raw = pack_slmv_v2_bytes(syn_mat, b2_dict, card_keys_sha12=card_keys_sha12, max_q=31)
@@ -619,7 +769,8 @@ def build_optional_model_files(
                         "gzip_bytes": len(syn_gz),
                         "sha256_12": syn_sha,
                         "dim": int(syn_mat.shape[1]),
-                        "version": 2 if has_b2 else 1,
+                        "version": 3 if has_v4 else (2 if has_b2 else 1),
+                        "set_tx_v4": has_v4,
                         "b2_attn4": has_b2,
                         "beta_k": float(smeta.get("beta_k", 8.0)),
                         "card_keys_sha12": card_keys_sha12,

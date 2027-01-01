@@ -3,6 +3,7 @@
 use crate::combos::ComboIndex;
 use crate::dense::DenseModels;
 use crate::gaps::parse_decklist_text;
+use crate::guardrails::{evaluate_card_guardrails, DeckGuardrailProfile};
 use crate::index::{
     quality_tiebreak_order_pack, rrf_fuse, top_indices, SearchIndex, DEFAULT_POP_TIEBREAK_WEIGHT, DEFAULT_RRF_K,
 };
@@ -68,9 +69,13 @@ pub struct QueryRequest {
     pub released_after: Option<String>,
     pub new_only: Option<bool>,
     pub no_gc: Option<bool>,
+    pub max_gc: Option<usize>,
     pub exclude_lands: Option<bool>,
     pub exclude_two_card_combos: Option<bool>,
+    pub exclude_all_combos: Option<bool>,
     pub exclude_names: Option<Vec<String>>,
+    pub previously_cut: Option<Vec<String>>,
+    pub apply_deck_guardrails: Option<bool>,
     pub strict_structured: Option<bool>,
     pub no_pop_tiebreak: Option<bool>,
     pub sort: Option<String>,
@@ -79,6 +84,7 @@ pub struct QueryRequest {
     pub use_js_mask: Option<bool>,
     pub potion_token_ids: Option<Vec<u32>>,
     pub synergy_beta_k: Option<f32>,
+    pub synergy_cfg_gamma: Option<f32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -130,6 +136,8 @@ pub struct CardHitOut {
     pub edhrec_pages: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub two_card_combo_with: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guardrail_warnings: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -625,6 +633,7 @@ pub fn format_hit(pack: &Pack, idx_opt: Option<&SearchIndex>, i: usize) -> CardH
         edhrec_num_decks: None,
         edhrec_pages: None,
         two_card_combo_with: None,
+        guardrail_warnings: None,
     }
 }
 
@@ -1160,6 +1169,14 @@ pub fn run_discover(
     let mut deck_cmdr_idxs: HashSet<usize> = HashSet::new();
     let mut ci_auto: Option<u8> = None;
 
+    if let Some(prev) = &req.previously_cut {
+        for nm in prev {
+            if let Some(i) = pack.lookup_card(nm).or_else(|| pack.lookup_card(base_name(nm))) {
+                excl_set.insert(i);
+            }
+        }
+    }
+
     if let Some(dtext) = req.for_deck_text.as_deref().filter(|s| !s.trim().is_empty()) {
         let parsed = parse_decklist_text(dtext)?;
         let mut cmdr_idxs = Vec::new();
@@ -1222,11 +1239,16 @@ pub fn run_discover(
             }
         }
         if !deck_all_idxs.is_empty() {
-            let (completers, pmap) = cidx.two_card_completers_for_deck(pack, &deck_all_idxs, &deck_cmdr_idxs);
-            if req.exclude_two_card_combos.unwrap_or(false) {
+            if req.exclude_all_combos.unwrap_or(false) {
+                let (completers, _) = cidx.all_one_away_completers_for_deck(pack, &deck_all_idxs, &deck_cmdr_idxs);
                 excl_set.extend(completers);
             } else {
-                two_card_partners = pmap;
+                let (completers, pmap) = cidx.two_card_completers_for_deck(pack, &deck_all_idxs, &deck_cmdr_idxs);
+                if req.exclude_two_card_combos.unwrap_or(false) {
+                    excl_set.extend(completers);
+                } else {
+                    two_card_partners = pmap;
+                }
             }
         }
     }
@@ -1260,6 +1282,25 @@ pub fn run_discover(
     let mut adj_req = req.clone();
     adj_req.for_deck_text = None;
     adj_req.exclude_lands = eff_req_excl_lands;
+
+    let guardrail_profile: Option<DeckGuardrailProfile> = if !deck_all_idxs.is_empty() {
+        let deck_ci_bits = ci_auto.unwrap_or_else(|| {
+            let mut bits = 0u8;
+            for &idx in &deck_nonlands_vec {
+                bits |= pack.ci_bits[idx];
+            }
+            bits
+        });
+        let prof = DeckGuardrailProfile::from_deck(pack, &deck_cmdr_vec, &deck_nonlands_vec, deck_ci_bits);
+        if let Some(cap) = req.max_gc {
+            if prof.deck_gc_count >= cap {
+                adj_req.no_gc = Some(true);
+            }
+        }
+        Some(prof)
+    } else {
+        None
+    };
 
     let has_structured = adj_req.tags.as_ref().is_some_and(|v| !v.is_empty())
         || adj_req.any_tags.as_ref().is_some_and(|v| !v.is_empty())
@@ -1403,6 +1444,7 @@ pub fn run_discover(
             add_active_model(&m);
         }
         let syn_beta_k = adj_req.synergy_beta_k.unwrap_or(8.0);
+        let syn_cfg_gamma = adj_req.synergy_cfg_gamma.unwrap_or(0.0);
         let deck_ci_bits = ci_auto.unwrap_or_else(|| {
             let mut bits = 0u8;
             for &idx in &deck_nonlands_vec {
@@ -1416,6 +1458,7 @@ pub fn run_discover(
             deck_ci_bits,
             Some(&vmask),
             syn_beta_k,
+            syn_cfg_gamma,
         );
         if let Some(ref s_syn) = s_syn_opt {
             add_active_model("synergy");
@@ -1611,6 +1654,29 @@ pub fn run_discover(
     }
 
     let mut fused = rrf_fuse(&channels, DEFAULT_RRF_K);
+    let mut guardrail_warnings_map: HashMap<usize, Vec<String>> = HashMap::new();
+    if req.apply_deck_guardrails.unwrap_or(true) {
+        if let Some(ref prof) = guardrail_profile {
+            let has_mv_filt = adj_req.mv_min.is_some() || adj_req.mv_max.is_some();
+            for (i, sc, _) in &mut fused {
+                let (mult, warns) = evaluate_card_guardrails(pack, *i, prof, has_mv_filt);
+                if !warns.is_empty() {
+                    guardrail_warnings_map.insert(*i, warns);
+                }
+                *sc *= mult;
+            }
+            fused.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| b.2.len().cmp(&a.2.len()))
+                    .then_with(|| {
+                        let min_a = a.2.values().copied().min().unwrap_or(usize::MAX);
+                        let min_b = b.2.values().copied().min().unwrap_or(usize::MAX);
+                        min_a.cmp(&min_b)
+                    })
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        }
+    }
     if let Some(pol) = inferred_polarity {
         for (idx, sc, _) in &mut fused {
             let tb = pack.trig_bits[*idx];
@@ -1746,6 +1812,9 @@ pub fn run_discover(
             }
             if let Some(cp) = two_card_partners.get(&i) {
                 hit.two_card_combo_with = Some(cp.clone());
+            }
+            if let Some(gw) = guardrail_warnings_map.get(&i) {
+                hit.guardrail_warnings = Some(gw.clone());
             }
             hit
         })

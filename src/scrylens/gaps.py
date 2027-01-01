@@ -14,6 +14,7 @@ from .cards import (
     card_oracle_text,
     load_oracle,
 )
+from .guardrails import card_hand_colors, compute_pitch_color_counts
 from .deck_sources import Deck, resolve_deck
 from .decklist import validate_commander_pairing
 from .find import matches_trigger_subject
@@ -269,7 +270,7 @@ def analyze_deck_gaps(
             creatures += 1
         else:
             noncreatures += 1
-        for col in card_colors(c):
+        for col in card_hand_colors(c):
             color_counts[col] += 1
 
     roles: dict[str, list[str]] = {
@@ -692,6 +693,7 @@ def analyze_deck_gaps(
             "noncreatures": noncreatures,
             "effective_four_drops": effective_four_drops,
             "color_counts": {k: color_counts.get(k, 0) for k in ("W", "U", "B", "R", "G")},
+            "pitch_color_counts": compute_pitch_color_counts([c for _, c in main_cards]),
             "avg_mv_nonland": round(sum(nonland_mvs) / len(nonland_mvs), 2) if nonland_mvs else 0.0,
             "curve": {k: mv_buckets.get(k, 0) for k in ("0-1", "2", "3", "4", "5", "6+")},
             "game_changers_count": len(gcs),

@@ -10,6 +10,7 @@ import numpy as np
 
 from . import combos as combos_mod
 from . import find as find_mod
+from . import guardrails as guardrails_mod
 from . import lexicon as lex_mod
 from . import screen as scr
 from .cards import base_name, card_oracle_text, parse_color_identity
@@ -164,9 +165,13 @@ def run_discovery(
     # Hard constraints (applied to ALL channels)
     ci: str | None = None,
     no_gc: bool = False,
+    max_gc: int | None = None,
     exclude_lands: bool = False,
     exclude_two_card_combos: bool = False,
+    exclude_all_combos: bool = False,
     exclude_names: set[str] | None = None,
+    previously_cut: set[str] | None = None,
+    apply_deck_guardrails: bool = True,
     mv_min: float | None = None,
     mv_max: float | None = None,
     power_min: float | None = None,
@@ -193,6 +198,7 @@ def run_discovery(
     like_cards: list[str] | None = None,
     for_deck: Deck | str | Path | None = None,
     for_deck_staple_rank: int = 250,
+    synergy_cfg_gamma: float = 0.0,
     refresh_deck: bool = False,
     # Channel 4: EDHREC pages
     edhrec_pages: list[str] | None = None,
@@ -212,12 +218,17 @@ def run_discovery(
 ) -> dict[str, Any]:
     """Run multi-channel RRF card discovery and return structured results + exit status."""
     excl_all: set[str] = set(exclude_names or set())
+    for cut_nm in previously_cut or set():
+        if cut_nm and cut_nm.strip():
+            excl_all.add(cut_nm.strip())
+            excl_all.add(base_name(cut_nm.strip()))
     deck_seed_idxs: list[int] = []
     d_cmdr_idxs: list[int] = []
     d_nonlands: list[int] = []
     deck_all_idxs: set[int] = set()
     deck_cmdr_idxs: set[int] = set()
     unresolved_deck_cards: list[str] = []
+    guardrail_profile: guardrails_mod.DeckGuardrailProfile | None = None
     if for_deck:
         resolved_d = resolve_deck(for_deck, cache_dir=sidx.cache_dir, refresh=refresh_deck)
         d_cmdrs, d_main = resolved_d.commanders, resolved_d.mainboard
@@ -273,6 +284,13 @@ def run_discovery(
         deck_seed_idxs = d_cmdr_idxs + (non_staples if len(non_staples) >= 5 else d_nonlands)
         if not (card_types and any(t.strip().lower() == "land" for t in card_types)):
             exclude_lands = True
+        guardrail_profile = guardrails_mod.build_deck_guardrail_profile(
+            [sidx.cards[i] for i in d_cmdr_idxs],
+            [sidx.cards[i] for i in deck_all_idxs if i not in deck_cmdr_idxs],
+            deck_ci=d_ci_set or (parse_color_identity(ci) if ci else None),
+        )
+        if max_gc is not None and guardrail_profile.deck_gc_count >= max_gc:
+            no_gc = True
 
     vmask = sidx.build_valid_mask(
         ci=ci,
@@ -321,14 +339,21 @@ def run_discovery(
         if local_cidx is not None:
             card_names = [c["name"] for c in sidx.cards]
             completers, pmap = local_cidx.two_card_completers_for_deck(deck_all_idxs, deck_cmdr_idxs, card_names)
-            if exclude_two_card_combos:
+            if exclude_all_combos:
+                all_comp, _ = local_cidx.all_one_away_completers_for_deck(
+                    deck_all_idxs, deck_cmdr_idxs, card_names, infinite_only=False
+                )
+                for ci_i in all_comp:
+                    vmask[ci_i] = False
+                    excl_all.add(card_names[ci_i])
+            elif exclude_two_card_combos:
                 for ci_i in completers:
                     vmask[ci_i] = False
                     excl_all.add(card_names[ci_i])
             else:
                 two_card_partners = pmap
-    elif exclude_two_card_combos:
-        raise ValueError("--no-two-card-combos requires --for-deck or --spellbook <decklist>.")
+    elif exclude_two_card_combos or exclude_all_combos:
+        raise ValueError("--no-two-card-combos / --no-combos requires --for-deck or --spellbook <decklist>.")
 
     neg_oracle_res = [re.compile(pat, re.IGNORECASE) for pat in (not_oracle_regexes or [])]
     if power_min is not None or power_max is not None or toughness_min is not None or keywords or neg_oracle_res:
@@ -483,7 +508,9 @@ def run_discovery(
         s_dblend = sidx.score_seed_blend(deck_seed_idxs)
         top_d = sidx.top_indices(s_dblend, vmask, limit=max(per_channel_k, 200), exclude_idxs=seed_set)
         if sidx.emb_synergy is not None:
-            s_syn = sidx.score_deck_synergy(d_cmdr_idxs, d_nonlands, valid_mask=vmask)
+            s_syn = sidx.score_deck_synergy(
+                d_cmdr_idxs, d_nonlands, valid_mask=vmask, cfg_gamma=synergy_cfg_gamma
+            )
             d_max = max(1e-6, float(np.maximum(0.0, s_dblend[vmask]).max())) if np.any(vmask) else 1.0
             syn_max = max(1e-6, float(np.maximum(0.0, s_syn[vmask]).max())) if np.any(vmask) else 1.0
             rel_score += 0.35 * (np.maximum(0.0, s_dblend) / d_max) + 0.65 * (np.maximum(0.0, s_syn) / syn_max)
@@ -613,6 +640,21 @@ def run_discovery(
             channel_weights["playability_tiebreak"] = pop_tiebreak_weight
 
     fused = rrf_fuse(ranked_channels, weights=channel_weights, k=rrf_k)
+    guardrail_warnings_map: dict[int, list[str]] = {}
+    if apply_deck_guardrails and guardrail_profile is not None and fused:
+        has_mv_filt = mv_min is not None or mv_max is not None
+        adj_g: list[tuple[int, float, dict[str, int]]] = []
+        for ci_i, sc, ch_ranks in fused:
+            g_mult, g_warns = guardrails_mod.evaluate_card_guardrails(
+                sidx.cards[ci_i],
+                guardrail_profile,
+                has_explicit_mv_filter=has_mv_filt,
+            )
+            if g_warns:
+                guardrail_warnings_map[ci_i] = g_warns
+            adj_g.append((ci_i, sc * g_mult, ch_ranks))
+        adj_g.sort(key=lambda x: (-x[1], -len(x[2]), min(x[2].values()), x[0]))
+        fused = adj_g
     if inferred_polarity:
         # Softly demote opposite-subject-ONLY trigger cards (never drops dual-trigger or static cards!)
         adj_fused: list[tuple[int, float, dict[str, int]]] = []
@@ -673,6 +715,8 @@ def run_discovery(
             extra.update(edhrec_meta[ci_i])
         if ci_i in two_card_partners:
             extra["two_card_combo_with"] = two_card_partners[ci_i]
+        if ci_i in guardrail_warnings_map:
+            extra["guardrail_warnings"] = guardrail_warnings_map[ci_i]
         row = sidx.format_card_row(ci_i, extra=extra, include_tags=True)
         cname = row["name"]
         bn = base_name(cname)

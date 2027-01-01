@@ -44,7 +44,7 @@ const PROMPT_PRESETS: Array<{
     id: "cuts",
     label: "Find Cuts",
     instruction:
-      "Identify the 8-10 weakest, slowest, or most off-plan cards in this 99. Group them by why they underperform and note which roles need reinforcement.",
+      "Identify the 8-10 least typical or potentially cuttable flex slots in this 99. Explicitly distinguish justified spice/meta tech (burst fixing, asymmetric wipes, modal answers) from genuine weak links, and note which roles need reinforcement.",
   },
   {
     id: "bracket",

@@ -53,6 +53,42 @@ def _pack_string_column(values: list[str]) -> bytes:
     return struct.pack(f"<II{len(offsets)}I", len(values), len(buf), *offsets) + bytes(buf)
 
 
+_ONE_SHOT_BURST_CARDS = frozenset({
+    "windfall",
+    "wheel of fortune",
+    "wheel of misfortune",
+    "wheel and deal",
+    "peer into the abyss",
+    "whispering madness",
+    "echo of eons",
+    "timetwister",
+    "time spiral",
+    "dark deal",
+    "day's undoing",
+    "teferi's ageless insight",
+    "enter the infinite",
+})
+
+
+def classify_combo_kind(result: str, card_names: list[str] | tuple[str, ...] = ()) -> str:
+    """Classify a Spellbook combo result into `infinite_loop`, `near_infinite_loop`, `finite_burst`, `win_or_lock`, or `synergy`.
+
+    Distinguishes repeatable infinite loops from bounded one-shot bursts (e.g. Teferi's Ageless Insight +
+    Windfall + Psychosis Crawler + Scrawling Crawler = finite 3N life loss, not a recursive loop).
+    """
+    rl = (result or "").strip().lower()
+    if any(k in rl for k in ("win the game", "loses the game", "lock")):
+        return "win_or_lock"
+    if "near-infinite" in rl:
+        lower_names = {n.split(" // ")[0].strip().lower() for n in card_names}
+        if lower_names & _ONE_SHOT_BURST_CARDS:
+            return "finite_burst"
+        return "near_infinite_loop"
+    if "infinite" in rl:
+        return "infinite_loop"
+    return "synergy"
+
+
 def _pick_primary_result(produces: list[dict[str, Any]]) -> str:
     names = [str((p.get("feature") or {}).get("name") or "").strip() for p in produces]
     names = [n for n in names if n]
@@ -363,6 +399,52 @@ class LocalComboIndex:
                     plist.append(card_names[c1])
         return completers, partners
 
+    def all_one_away_completers_for_deck(
+        self,
+        deck_idxs: set[int],
+        cmdr_idxs: set[int],
+        card_names: list[str],
+        *,
+        infinite_only: bool = False,
+    ) -> tuple[set[int], dict[int, list[str]]]:
+        """Return ALL exact 1-card-away Spellbook combo completers (2+ card) against the full deck."""
+        completers: set[int] = set()
+        partners: dict[int, list[str]] = {}
+        pos = 0
+        for i in range(self.n_variants):
+            k = self.n_pieces[i]
+            pieces = self.piece_cards[pos : pos + k]
+            pos += k
+            fl = self.flags[i]
+            if fl & (FLAG_HAS_TEMPLATE | FLAG_HAS_QTY_GT1):
+                continue
+            cm = self.cmdr_bits[i]
+            missing = 0
+            miss_idx = -1
+            miss_needs_cmdr = False
+            for j in range(k):
+                c = pieces[j]
+                needs_cmdr = bool(cm & (1 << j))
+                in_ok = (c in cmdr_idxs) if needs_cmdr else (c in deck_idxs)
+                if not in_ok:
+                    missing += 1
+                    miss_idx = c
+                    miss_needs_cmdr = needs_cmdr
+                    if missing > 1:
+                        break
+            if missing != 1 or miss_needs_cmdr:
+                continue
+            res_str = self.results[self.rids[i]]
+            p_names = [card_names[c] for c in pieces]
+            if infinite_only and classify_combo_kind(res_str, p_names) not in ("infinite_loop", "near_infinite_loop", "win_or_lock"):
+                continue
+            completers.add(miss_idx)
+            plist = partners.setdefault(miss_idx, [])
+            other = " + ".join(card_names[c] for c in pieces if c != miss_idx)
+            if len(plist) < 3 and other not in plist:
+                plist.append(other)
+        return completers, partners
+
     def scan_deck(
         self,
         deck_idxs: set[int],
@@ -419,12 +501,15 @@ class LocalComboIndex:
             btag = _CODE_TO_BRACKET.get((fl >> 4) & 0x0F, "")
             vid = self.variant_id(pieces, self.t0s[i], self.t1s[i])
             sx100 = self.salts_x100[i]
+            p_names = [card_names[c] for c in pieces]
+            res_str = self.results[self.rids[i]]
             item = {
                 "id": vid,
                 "url": f"https://commanderspellbook.com/combo/{vid}/" if vid else "",
-                "cards": [card_names[c] for c in pieces],
+                "cards": p_names,
                 "n_cards": k,
-                "result": self.results[self.rids[i]],
+                "result": res_str,
+                "combo_kind": classify_combo_kind(res_str, p_names),
                 "bracket_tag": btag,
                 "popularity": self.pops[i],
                 "salt": round(sx100 / 100.0, 2) if sx100 > 0 else None,

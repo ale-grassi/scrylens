@@ -280,9 +280,120 @@ function loadSavedTheme(): "dark" | "light" {
   }
 }
 
-function formatModelLabel(id: string): string {
-  if (id === "synergy") return "ScryLens AI";
+function formatModelLabel(id: string, isV4 = false): string {
+  if (id === "synergy") return isV4 ? "ScryLens v4" : "ScryLens AI";
   return id;
+}
+
+const TACTICAL_FOCUS_PRESETS: { value: number; label: string; short: string; desc: string }[] = [
+  { value: -0.2, label: "Commander Core", short: "Commander Core", desc: "More proven commander staples" },
+  { value: 0, label: "Balanced", short: "Balanced", desc: "Natural balance of commander + your 99" },
+  { value: 0.25, label: "Your 99 First", short: "Your 99 First", desc: "Lean into your deck's unique sub-themes" },
+  { value: 0.5, label: "Deep 99 Tactical", short: "Deep 99", desc: "Max synergy with your 99, minimal generic staples" },
+];
+
+function formatTacticalFocusLabel(gamma: number): string {
+  const exact = TACTICAL_FOCUS_PRESETS.find((p) => Math.abs(p.value - gamma) < 0.015);
+  if (exact) return exact.short;
+  const sign = gamma > 0 ? "+" : "";
+  return `Custom (${sign}${gamma.toFixed(2)})`;
+}
+
+/** Sleek shadcn popover for ScryLens v4 Commander-CFG tactical focus steering (zero latency re-ranking). */
+function TacticalFocusPopover({
+  value,
+  onChange,
+}: {
+  value: number;
+  onChange: (next: number) => void;
+}) {
+  const isCustom = Math.abs(value) >= 0.01;
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant={isCustom ? "secondary" : "outline"}
+          size="xs"
+          title="Steer ScryLens v4 between Commander staples and your specific 99's synergies"
+          className={cn(
+            "h-6 gap-1 rounded-full px-2 text-[11px]",
+            isCustom
+              ? "border-emerald-500/50 bg-emerald-500/15 font-medium text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+              : "font-normal text-muted-foreground hover:text-foreground"
+          )}
+        >
+          <Sparkles className="size-3" />
+          <span>Focus: {formatTacticalFocusLabel(value)}</span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-72 space-y-3 p-3.5 text-xs">
+        <div className="space-y-0.5">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-foreground">ScryLens v4 Tactical Focus</span>
+            {isCustom && (
+              <button
+                type="button"
+                onClick={() => onChange(0)}
+                className="text-[11px] text-primary hover:underline"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            Dial recommendations between proven commander staples and your exact 99&apos;s sub-themes.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          {TACTICAL_FOCUS_PRESETS.map((p) => {
+            const active = Math.abs(p.value - value) < 0.015;
+            return (
+              <Button
+                key={p.label}
+                type="button"
+                variant={active ? "secondary" : "outline"}
+                size="sm"
+                aria-pressed={active}
+                onClick={() => onChange(p.value)}
+                title={p.desc}
+                className={cn(
+                  "h-auto flex-col items-start gap-0.5 px-2.5 py-1.5 text-left",
+                  active && "border-primary/50"
+                )}
+              >
+                <span className="text-[11px] font-medium text-foreground">{p.label}</span>
+                <span className="line-clamp-1 text-[10px] font-normal text-muted-foreground">
+                  {p.value > 0 ? `+${p.value.toFixed(2)}` : p.value.toFixed(2)}
+                </span>
+              </Button>
+            );
+          })}
+        </div>
+
+        <div className="space-y-1.5 border-t pt-2.5">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="text-muted-foreground">Commander Core</span>
+            <span className="font-mono font-medium text-foreground">
+              {value > 0 ? `+${value.toFixed(2)}` : value.toFixed(2)}
+            </span>
+            <span className="text-muted-foreground">Deep 99</span>
+          </div>
+          <input
+            type="range"
+            min={-0.35}
+            max={0.75}
+            step={0.05}
+            value={value}
+            aria-label="ScryLens v4 tactical focus slider"
+            onChange={(e) => onChange(Math.round(Number(e.target.value) * 100) / 100)}
+            className="h-1.5 w-full cursor-pointer accent-primary"
+          />
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
 }
 
 /** Centralized EDHREC blend toggle + AI-vs-EDHREC info popover (reused across mobile & desktop toolbars). */
@@ -659,6 +770,9 @@ export function App() {
       const tMinVal = parseFiniteNumber(st.toughMin);
 
       const effectiveExcludeLands = st.type === "land" ? null : st.noLands ? true : null;
+      const rejectedInDeck = useDeck
+        ? triage.items.filter((it) => it.decision === "reject").map((it) => it.name)
+        : [];
 
       const payload = {
         concept: st.q || null,
@@ -669,6 +783,7 @@ export function App() {
         for_deck_text: useDeck ? activeDeck.text : null,
         combo_deck_text: activeDeck.text,
         exclude_two_card_combos: Boolean(st.no2c),
+        previously_cut: rejectedInDeck.length ? rejectedInDeck : null,
         edhrec: fetchedEdhrec.length ? fetchedEdhrec : null,
         edhrec_top: 60,
         oracle_regex: st.rx || null,
@@ -699,6 +814,7 @@ export function App() {
         new_only: st.newOnly,
         no_pop_tiebreak: st.noPop,
         strict_structured: !st.boost,
+        synergy_cfg_gamma: Math.abs(st.cfgGamma) >= 0.01 ? st.cfgGamma : null,
         sort: hasRankChannel ? st.sort : st.sort === "rrf" ? "edhrec" : st.sort,
         top: limit,
       };
@@ -919,7 +1035,7 @@ export function App() {
           lastAppliedHashRef.current = "";
         }
         runDeckCombos(finalText);
-        // Load Synergy-192 v3 & pre-warm deck-matched Find Upgrades immediately so switching tabs is instant!
+        // Load ScryLens v4 & pre-warm deck-matched Find Upgrades immediately so switching tabs is instant!
         engine.loadSynergyBackground();
         if (!fromHash) {
           const bracketLevel = rep.bracket?.level ?? 2;
@@ -1031,7 +1147,7 @@ export function App() {
             clearError: !(hashRes.attempted && !hashRes.ok),
             deckOverride: restoredDeck,
           });
-          // Silently load our custom built-in Synergy-192 v3 model in the background
+          // Silently load our custom built-in ScryLens v4 model in the background
           engine.loadSynergyBackground();
         }
       } finally {
@@ -1047,7 +1163,7 @@ export function App() {
     }
   };
 
-  // Flush any search queued while the WASM worker was restarting (and reload Synergy-192 v3)
+  // Flush any search queued while the WASM worker was restarting (and reload ScryLens v4)
   useEffect(() => {
     if (engine.readyCount <= 1 || !initialBootDoneRef.current) return;
     engine.loadSynergyBackground();
@@ -2008,10 +2124,17 @@ export function App() {
   // Compact pills ONLY for non-text ranking preferences (all query filters — including -t:land — live in the Scryfall search bar!)
   const activePills = useMemo(() => {
     const list: { key: string; label: string; clear: () => void }[] = [];
+    if (Math.abs(search.cfgGamma) >= 0.01) {
+      list.push({
+        key: "steer",
+        label: `AI Focus: ${formatTacticalFocusLabel(search.cfgGamma)}`,
+        clear: () => updateSearch({ cfgGamma: 0 }),
+      });
+    }
     if (search.noPop) list.push({ key: "nopop", label: "Ignore popularity", clear: () => updateSearch({ noPop: false }) });
     if (search.boost) list.push({ key: "boost", label: "Soft tag ranking", clear: () => updateSearch({ boost: false }) });
     return list;
-  }, [search.noPop, search.boost, updateSearch]);
+  }, [search.cfgGamma, search.noPop, search.boost, updateSearch]);
 
   const advancedCount =
     search.tags.length +
@@ -2034,6 +2157,7 @@ export function App() {
     (search.trig ? 1 : 0) +
     (search.releasedAfter ? 1 : 0) +
     (search.newOnly ? 1 : 0) +
+    (Math.abs(search.cfgGamma) >= 0.01 ? 1 : 0) +
     (search.noPop ? 1 : 0) +
     (search.boost ? 1 : 0);
 
@@ -2380,7 +2504,7 @@ export function App() {
           </div>
         )}
 
-        {/* Compact Active Deck Context Strip on Find Upgrades (always locked to your deck's colors & Synergy-192!) */}
+        {/* Compact Active Deck Context Strip on Find Upgrades (always locked to your deck's colors & ScryLens v4!) */}
         {committedDeck && activeTab === "upgrades" && (
           <div id="active-deck-bar" className="border-b bg-secondary/40 px-3 py-2 text-xs sm:px-6 lg:px-8">
             <div className="flex w-full flex-wrap items-center justify-between gap-2">
@@ -2540,7 +2664,7 @@ export function App() {
             )
           )}
 
-          {/* FIND UPGRADES TAB (Always deck-matched with Synergy-192, commander colors locked, current cards hidden!) */}
+          {/* FIND UPGRADES TAB (Always deck-matched with ScryLens v4, commander colors locked, current cards hidden!) */}
           {committedDeck && activeTab === "upgrades" && (
             <div className="space-y-4">
               <Card className="p-3.5 sm:p-4">
@@ -3188,6 +3312,40 @@ export function App() {
                               </SelectContent>
                             </Select>
                           </div>
+                          {engine.manifest?.models?.synergy?.set_tx_v4 && (
+                            <div className="space-y-1">
+                              <Label className="text-xs text-muted-foreground">ScryLens v4 tactical focus</Label>
+                              <Select
+                                value={
+                                  TACTICAL_FOCUS_PRESETS.some((p) => Math.abs(p.value - search.cfgGamma) < 0.015)
+                                    ? String(
+                                        TACTICAL_FOCUS_PRESETS.find((p) => Math.abs(p.value - search.cfgGamma) < 0.015)!
+                                          .value
+                                      )
+                                    : "__custom__"
+                                }
+                                onValueChange={(v) => {
+                                  if (v !== "__custom__") updateSearch({ cfgGamma: Number(v) });
+                                }}
+                              >
+                                <SelectTrigger className="h-8 text-xs" aria-label="ScryLens v4 tactical focus">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {TACTICAL_FOCUS_PRESETS.map((p) => (
+                                    <SelectItem key={p.label} value={String(p.value)}>
+                                      {p.label} — {p.desc}
+                                    </SelectItem>
+                                  ))}
+                                  {!TACTICAL_FOCUS_PRESETS.some((p) => Math.abs(p.value - search.cfgGamma) < 0.015) && (
+                                    <SelectItem value="__custom__">
+                                      {formatTacticalFocusLabel(search.cfgGamma)}
+                                    </SelectItem>
+                                  )}
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          )}
                           <label
                             className={cn(
                               "flex items-center gap-2 pt-1 text-xs",
@@ -3337,9 +3495,20 @@ export function App() {
                           title="ScryLens AI reads all 100 cards in your deck and scores all 32,654 Commander-legal cards — not just generic commander staples."
                           className="font-medium text-emerald-700 dark:text-emerald-400"
                         >
-                          · {discoverMeta.activeModels.map(formatModelLabel).join(" + ")} (your 99)
+                          ·{" "}
+                          {discoverMeta.activeModels
+                            .map((m) => formatModelLabel(m, Boolean(engine.manifest?.models?.synergy?.set_tx_v4)))
+                            .join(" + ")}{" "}
+                          (your 99)
                         </span>
                       )}
+                      {engine.manifest?.models?.synergy?.set_tx_v4 &&
+                        discoverMeta.activeModels.includes("synergy") && (
+                          <TacticalFocusPopover
+                            value={search.cfgGamma}
+                            onChange={(nextGamma) => updateSearch({ cfgGamma: nextGamma })}
+                          />
+                        )}
                       {search.sort === "sleeper" ? (
                         <span className="font-medium text-sky-700 dark:text-sky-400">
                           · Prioritizing rare gems (EDHREC #3,500+ or unranked)
