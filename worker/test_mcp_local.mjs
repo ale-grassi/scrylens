@@ -274,4 +274,85 @@ assert.equal(badImport1.status, 400, "SSRF URL on /api/import-deck must return 4
 const badImport2 = await callApi("GET", "/api/import-deck?url=https%3A%2F%2Fmoxfield.com%2Fdecks%2Fabc123");
 assert.equal(badImport2.status, 400, "Unsupported Moxfield URL on /api/import-deck must return 400");
 
-console.log("ALL WORKER MCP + HTTP + MEMORY + BRACKET + STRICT-FILTER + OPUS-AUDIT TESTS PASSED!");
+// 11. MCP Apps (`io.modelcontextprotocol/ui`) interactive card widgets & `scrylens_show_swaps`
+const initRes = await (
+  await postMcp({ jsonrpc: "2.0", id: 100, method: "initialize", params: { protocolVersion: "2026-01-26" } })
+).json();
+assert.equal(initRes.result.protocolVersion, "2026-01-26");
+assert.ok(initRes.result.capabilities.resources, "Expected resources capability");
+assert.deepEqual(
+  initRes.result.capabilities.extensions["io.modelcontextprotocol/ui"].mimeTypes,
+  ["text/html;profile=mcp-app"]
+);
+
+const resList = await (await postMcp({ jsonrpc: "2.0", id: 101, method: "resources/list" })).json();
+const uris = resList.result.resources.map((r) => r.uri);
+for (const expectedUri of [
+  "ui://scrylens/cards.html",
+  "ui://scrylens/swaps.html",
+  "ui://scrylens/card.html",
+  "ui://scrylens/deck-audit.html",
+]) {
+  assert.ok(uris.includes(expectedUri), `Missing MCP App resource ${expectedUri}`);
+  const readRes = await (
+    await postMcp({ jsonrpc: "2.0", id: 102, method: "resources/read", params: { uri: expectedUri } })
+  ).json();
+  const content = readRes.result.contents[0];
+  assert.equal(content.mimeType, "text/html;profile=mcp-app");
+  assert.ok(content.text.includes("<!DOCTYPE html>") && content.text.includes("ui/initialize"));
+  assert.deepEqual(content._meta.ui.csp.resourceDomains, ["https://cards.scryfall.io"]);
+}
+const missingRes = await (
+  await postMcp({ jsonrpc: "2.0", id: 103, method: "resources/read", params: { uri: "ui://scrylens/nope.html" } })
+).json();
+assert.equal(missingRes.error.code, -32002);
+
+const toolsList = await (await postMcp({ jsonrpc: "2.0", id: 104, method: "tools/list" })).json();
+const swapsTool = toolsList.result.tools.find((t) => t.name === "scrylens_show_swaps");
+assert.ok(swapsTool, "Missing scrylens_show_swaps tool");
+assert.equal(swapsTool._meta.ui.resourceUri, "ui://scrylens/swaps.html");
+assert.equal(swapsTool._meta["ui/resourceUri"], "ui://scrylens/swaps.html");
+
+const swapsCall = await (
+  await postMcp({
+    jsonrpc: "2.0",
+    id: 105,
+    method: "tools/call",
+    params: {
+      name: "scrylens_show_swaps",
+      arguments: {
+        title: "Second Doctor Upgrades",
+        swaps: [
+          {
+            cut: "Howling Mine",
+            add: "Folio of Fancies",
+            category: "Draw Engine",
+            reason: "Removes max hand size while letting you hold up instant-speed card draw.",
+          },
+        ],
+      },
+    },
+  })
+).json();
+assert.equal(swapsCall.result.isError, false);
+const swapsUi = swapsCall.result._meta.scrylens_ui;
+assert.equal(swapsUi.swaps.length, 1);
+assert.equal(swapsUi.swaps[0].cut.name, "Howling Mine");
+assert.equal(swapsUi.swaps[0].add.name, "Folio of Fancies");
+assert.ok(swapsUi.swaps[0].add.image_url.startsWith("https://cards.scryfall.io/"));
+const swapsLlmText = swapsCall.result.content[0].text;
+assert.ok(!swapsLlmText.includes("cards.scryfall.io"), "LLM text content must stay lean without image URLs");
+
+const discCall = await (
+  await postMcp({
+    jsonrpc: "2.0",
+    id: 106,
+    method: "tools/call",
+    params: { name: "scrylens_discover", arguments: { for_deck: sampleDeck, top: 6 } },
+  })
+).json();
+assert.equal(discCall.result.isError, false);
+assert.ok(discCall.result._meta.scrylens_ui.top[0].image_url.startsWith("https://cards.scryfall.io/"));
+assert.ok(!discCall.result.content[0].text.includes("cards.scryfall.io"));
+
+console.log("ALL WORKER MCP + MCP-APPS + HTTP + MEMORY + BRACKET + STRICT-FILTER + OPUS-AUDIT TESTS PASSED!");

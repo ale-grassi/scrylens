@@ -6,19 +6,31 @@
 
 import { resolveDeckInput } from "./deckUrl.ts";
 import { EngineError, type ScrylensWasmEngine } from "./engine.ts";
+import {
+  MCP_APP_MIME,
+  MCP_UI_EXTENSION_ID,
+  MCP_UI_RESOURCES,
+  readMcpUiResource,
+  UI_URI_CARD,
+  UI_URI_CARDS,
+  UI_URI_DECK_AUDIT,
+  UI_URI_SWAPS,
+  uiToolMeta,
+} from "./mcpApps.ts";
 
-const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2026-01-26", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const SERVER_INFO = {
   name: "scrylens",
   title: "ScryLens — MTG Commander Search, Synergy & Combos",
-  version: "0.3.0",
+  version: "0.4.0",
 };
 const SERVER_INSTRUCTIONS =
   "Zero-install Magic: The Gathering Commander search engine over daily Scryfall Oracle Cards, Scryfall Functional Tags, " +
-  "custom Synergy whole-deck embeddings, December 2026 Commander Bracket estimation, and 130k+ Commander Spellbook combos. " +
+  "ScryLens v4 whole-deck embeddings, December 2026 Commander Bracket estimation, and 130k+ Commander Spellbook combos. " +
   "Prefer scrylens_discover for concept + whole-deck synergy searches, scrylens_gaps and scrylens_combos for deck audits, " +
-  "and scrylens_card_detail to verify full oracle text. Color identities accept guild/shard/wedge names like 'esper', 'mardu', 'sultai', 'colorless'.";
+  "scrylens_card_detail to verify full oracle text, and scrylens_show_swaps whenever presenting concrete Cut -> Add deck replacements " +
+  "so interactive visual cards render directly in MCP Apps hosts. Color identities accept guild/shard/wedge names like 'esper', 'mardu', 'sultai', 'colorless'.";
 
 export const MAX_TOP = 50;
 export const DEFAULT_TOP = 15;
@@ -91,9 +103,10 @@ export const MCP_TOOLS = [
   {
     name: "scrylens_discover",
     description:
-      "Multi-channel RRF Commander card discovery fusing free-text concepts, Scryfall Oracle Tags, seed cards, and whole-deck Synergy collaborative fit. " +
+      "Multi-channel RRF Commander card discovery fusing free-text concepts, Scryfall Oracle Tags, seed cards, and whole-deck ScryLens v4 collaborative fit. " +
       "Structured filters (tags, ci, mv_max, types) are strictly enforced by default. Use sort='sleeper' for hidden gems or sort='newest' for recent printings.",
     annotations: READ_ONLY_NET_ANNOTATIONS,
+    _meta: uiToolMeta(UI_URI_CARDS),
     inputSchema: {
       type: "object",
       properties: {
@@ -129,6 +142,7 @@ export const MCP_TOOLS = [
     description:
       "Deterministic structured search over Scryfall Oracle Tags, trigger subjects ('you', 'opponent', 'any'), safe oracle regexes, mana value, and card types.",
     annotations: READ_ONLY_ANNOTATIONS,
+    _meta: uiToolMeta(UI_URI_CARDS),
     inputSchema: {
       type: "object",
       properties: {
@@ -156,6 +170,7 @@ export const MCP_TOOLS = [
     name: "scrylens_similar",
     description: "Find mechanical and functional-tag cousins of one or more seed cards.",
     annotations: READ_ONLY_ANNOTATIONS,
+    _meta: uiToolMeta(UI_URI_CARDS),
     inputSchema: {
       type: "object",
       properties: {
@@ -175,6 +190,7 @@ export const MCP_TOOLS = [
     description:
       "Analyze a Commander decklist (pasted text or public Archidekt URL) for CR 702.124 legality, December 2026 Commander Bracket estimate (including Permanent Fast Mana Game Changers, MLD, and untruncated Spellbook 2-card combos), mana curve, lands + MDFCs, functional roles, and detected deck gaps.",
     annotations: READ_ONLY_NET_ANNOTATIONS,
+    _meta: uiToolMeta(UI_URI_DECK_AUDIT),
     inputSchema: {
       type: "object",
       properties: {
@@ -189,6 +205,7 @@ export const MCP_TOOLS = [
     description:
       "Scan a Commander decklist against 130,000+ Commander Spellbook combos to report exact in-deck combos, conditional combos, and 1-card-away combos with bracket tags, popularity, and salt.",
     annotations: READ_ONLY_NET_ANNOTATIONS,
+    _meta: uiToolMeta(UI_URI_DECK_AUDIT),
     inputSchema: {
       type: "object",
       properties: {
@@ -217,12 +234,45 @@ export const MCP_TOOLS = [
     name: "scrylens_card_detail",
     description: "Verify full Scryfall oracle text, mana cost, color identity, type line, stats, EDHREC rank, Game Changer flag, and functional tags for a Commander-legal card.",
     annotations: READ_ONLY_ANNOTATIONS,
+    _meta: uiToolMeta(UI_URI_CARD),
     inputSchema: {
       type: "object",
       properties: {
         card: { type: "string", maxLength: 140, description: "Exact card name (or front face name for double-faced cards)." },
       },
       required: ["card"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "scrylens_show_swaps",
+    description:
+      "Render an interactive side-by-side Cut -> Add replacement card widget inside MCP Apps hosts (Claude, ChatGPT, VS Code, etc.) with real Scryfall artwork, mana/price deltas, oracle text, and Accept / Skip / Find Alternative actions. Call this whenever presenting concrete card replacements for a Commander deck.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    _meta: uiToolMeta(UI_URI_SWAPS),
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", maxLength: 140, description: "Short heading (e.g. 'Recommended Swaps for Kaalia of the Vast')." },
+        swaps: {
+          type: "array",
+          minItems: 1,
+          maxItems: 12,
+          description: "Ordered list of concrete Cut -> Add card swaps.",
+          items: {
+            type: "object",
+            properties: {
+              cut: { type: "string", maxLength: 140, description: "Exact name of the card to cut." },
+              add: { type: "string", maxLength: 140, description: "Exact name of the card to add." },
+              reason: { type: "string", maxLength: 320, description: "Concise tactical reason for this replacement." },
+              category: { type: "string", maxLength: 48, description: "Optional role label (e.g. 'Card Draw', 'Ramp', 'Finisher')." },
+            },
+            required: ["cut", "add", "reason"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["swaps"],
       additionalProperties: false,
     },
   },
@@ -389,22 +439,66 @@ function mcpHeaders(origin: string | null): Record<string, string> {
   return hdrs;
 }
 
+export function uiHit(raw: Record<string, unknown>): Record<string, unknown> {
+  const base = slimHit(raw, true);
+  if (typeof raw.image_url === "string" && raw.image_url) base.image_url = raw.image_url;
+  if (typeof raw.back_image_url === "string" && raw.back_image_url) base.back_image_url = raw.back_image_url;
+  if (typeof raw.price_eur === "number" && Number.isFinite(raw.price_eur)) base.price_eur = raw.price_eur;
+  if (typeof raw.price_usd === "number" && Number.isFinite(raw.price_usd)) base.price_usd = raw.price_usd;
+  if (typeof raw.set === "string" && raw.set) base.set = raw.set;
+  return base;
+}
+
+async function resolveArtMap(
+  engine: ScrylensWasmEngine,
+  cardNames: string[],
+  waitUntil?: (p: Promise<unknown>) => void,
+  maxCards = 18
+): Promise<Record<string, string>> {
+  const art: Record<string, string> = {};
+  const seen = new Set<string>();
+  for (const rawName of cardNames) {
+    const nm = String(rawName || "").trim();
+    if (!nm || seen.has(nm.toLowerCase())) continue;
+    seen.add(nm.toLowerCase());
+    if (Object.keys(art).length >= maxCards) break;
+    try {
+      const det = await engine.cardDetail(nm, waitUntil);
+      if (typeof det.image_url === "string" && det.image_url) {
+        art[nm] = det.image_url;
+      }
+    } catch {
+      // Skip unindexed or custom card names
+    }
+  }
+  return art;
+}
+
+interface ExecutedToolPayload {
+  llm: Record<string, unknown>;
+  ui?: Record<string, unknown>;
+}
+
 async function executeTool(
   engine: ScrylensWasmEngine,
   name: string,
   args: Record<string, unknown>,
   waitUntil?: (p: Promise<unknown>) => void
-): Promise<Record<string, unknown>> {
+): Promise<ExecutedToolPayload> {
   switch (name) {
     case "scrylens_status": {
       await engine.ensureReady(waitUntil);
-      return engine.getStatus();
+      return { llm: engine.getStatus() };
     }
 
     case "scrylens_discover": {
       const forDeckRaw = typeof args.for_deck === "string" ? args.for_deck : undefined;
       const forDeckText = forDeckRaw ? await resolveDeckInput(forDeckRaw, "for_deck") : undefined;
       const like = asStringArray(args.like, MAX_SIMILAR_SEEDS);
+      const steerVal =
+        typeof args.tactical_steer === "number" && Number.isFinite(args.tactical_steer)
+          ? Math.max(-0.35, Math.min(0.75, args.tactical_steer))
+          : undefined;
       const res = await engine.discover(
         {
           concept: normalizeConcept(args.concept),
@@ -425,10 +519,7 @@ async function executeTool(
           exclude_all_combos: Boolean(args.exclude_all_combos),
           previously_cut: asStringArray(args.previously_cut, 200),
           apply_deck_guardrails: args.apply_deck_guardrails === undefined ? true : Boolean(args.apply_deck_guardrails),
-          synergy_cfg_gamma:
-            typeof args.tactical_steer === "number" && Number.isFinite(args.tactical_steer)
-              ? Math.max(-0.35, Math.min(0.75, args.tactical_steer))
-              : undefined,
+          synergy_cfg_gamma: steerVal,
           new_only: Boolean(args.new_only),
           strict_structured: args.strict_structured === undefined ? true : Boolean(args.strict_structured),
           sort: typeof args.sort === "string" ? args.sort : "rrf",
@@ -437,13 +528,21 @@ async function executeTool(
         waitUntil
       );
       const topArr = Array.isArray(res.top) ? (res.top as Record<string, unknown>[]) : [];
-      return {
+      const base = {
         total_matches: res.total_matches,
         shown: topArr.length,
         channel_groups: res.channel_groups,
         inferred_tags: res.inferred_tags,
         active_models: res.active_models,
-        top: topArr.map((h) => slimHit(h, false)),
+      };
+      const uiTitle = normalizeConcept(args.concept)
+        ? `ScryLens v4 · "${normalizeConcept(args.concept)}"`
+        : forDeckRaw
+          ? "ScryLens v4 Deck Upgrades"
+          : "ScryLens v4 Card Discovery";
+      return {
+        llm: { ...base, top: topArr.map((h) => slimHit(h, false)) },
+        ui: { ...base, ui_kind: "discover", ui_title: uiTitle, top: topArr.map((h) => uiHit(h)) },
       };
     }
 
@@ -471,9 +570,18 @@ async function executeTool(
       );
       const topArr = Array.isArray(res.top) ? (res.top as Record<string, unknown>[]) : [];
       return {
-        total_matches: res.total_matches,
-        shown: topArr.length,
-        top: topArr.map((h) => slimHit(h, false)),
+        llm: {
+          total_matches: res.total_matches,
+          shown: topArr.length,
+          top: topArr.map((h) => slimHit(h, false)),
+        },
+        ui: {
+          ui_kind: "find",
+          ui_title: "ScryLens Structured Search",
+          total_matches: res.total_matches,
+          shown: topArr.length,
+          top: topArr.map((h) => uiHit(h)),
+        },
       };
     }
 
@@ -495,38 +603,114 @@ async function executeTool(
       );
       const topArr = Array.isArray(res.top) ? (res.top as Record<string, unknown>[]) : [];
       return {
-        seeds: cards,
-        shown: topArr.length,
-        active_models: res.active_models,
-        top: topArr.map((h) => slimHit(h, false)),
+        llm: {
+          seeds: cards,
+          shown: topArr.length,
+          active_models: res.active_models,
+          top: topArr.map((h) => slimHit(h, false)),
+        },
+        ui: {
+          ui_kind: "similar",
+          ui_title: `Similar to ${cards.join(", ")}`,
+          seeds: cards,
+          shown: topArr.length,
+          active_models: res.active_models,
+          top: topArr.map((h) => uiHit(h)),
+        },
       };
     }
 
     case "scrylens_gaps": {
       const deckRaw = typeof args.deck === "string" ? args.deck : "";
       const deckText = await resolveDeckInput(deckRaw, "deck");
-      return await engine.gaps(deckText, waitUntil);
+      const raw = await engine.gaps(deckText, waitUntil);
+      const cmdrs = Array.isArray(raw.commanders) ? raw.commanders.map(String) : [];
+      const ui_card_art = await resolveArtMap(engine, cmdrs, waitUntil, 6);
+      return {
+        llm: raw,
+        ui: { ...raw, ui_kind: "gaps", ui_card_art },
+      };
     }
 
     case "scrylens_combos": {
       const deckRaw = typeof args.deck === "string" ? args.deck : "";
       const deckText = await resolveDeckInput(deckRaw, "deck");
       const limit = clampInt(args.limit, 25, 1, 60);
-      return await engine.checkCombos(deckText, limit, waitUntil);
+      const raw = await engine.checkCombos(deckText, limit, waitUntil);
+      const comboCardNames: string[] = [];
+      for (const listKey of ["present", "conditional", "one_card_away"] as const) {
+        const arr = Array.isArray(raw[listKey]) ? (raw[listKey] as Record<string, unknown>[]) : [];
+        for (const item of arr.slice(0, 6)) {
+          if (Array.isArray(item.cards)) {
+            for (const cn of item.cards) comboCardNames.push(String(cn));
+          }
+        }
+      }
+      const ui_card_art = await resolveArtMap(engine, comboCardNames, waitUntil, 18);
+      return {
+        llm: raw,
+        ui: { ...raw, ui_kind: "combos", ui_card_art },
+      };
     }
 
     case "scrylens_tags": {
       const query = typeof args.query === "string" ? args.query.slice(0, 100) : "";
       const limit = clampInt(args.limit, 20, 1, 50);
       const list = await engine.tags(query, limit, waitUntil);
-      return { query, tags: list };
+      return { llm: { query, tags: list } };
     }
 
     case "scrylens_card_detail": {
       const card = typeof args.card === "string" ? args.card.trim().slice(0, 140) : "";
       if (!card) throw new InvalidParamsError("`card` must be a non-empty card name.");
       const raw = await engine.cardDetail(card, waitUntil);
-      return slimHit(raw, true);
+      return { llm: slimHit(raw, true), ui: uiHit(raw) };
+    }
+
+    case "scrylens_show_swaps": {
+      const rawSwaps = Array.isArray(args.swaps) ? args.swaps : [];
+      if (rawSwaps.length === 0 || rawSwaps.length > 12) {
+        throw new InvalidParamsError("`swaps` must contain between 1 and 12 { cut, add, reason } entries.");
+      }
+      const title =
+        typeof args.title === "string" && args.title.trim()
+          ? args.title.trim().slice(0, 140)
+          : "Recommended Commander Deck Swaps";
+
+      const resolvedUi: Record<string, unknown>[] = [];
+      const resolvedLlm: Record<string, unknown>[] = [];
+      for (const item of rawSwaps) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          throw new InvalidParamsError("Each swap entry must be an object with cut, add, and reason.");
+        }
+        const rec = item as Record<string, unknown>;
+        const cutName = typeof rec.cut === "string" ? rec.cut.trim().slice(0, 140) : "";
+        const addName = typeof rec.add === "string" ? rec.add.trim().slice(0, 140) : "";
+        const reason = typeof rec.reason === "string" ? rec.reason.trim().slice(0, 320) : "";
+        const category = typeof rec.category === "string" ? rec.category.trim().slice(0, 48) : "";
+        if (!cutName || !addName || !reason) {
+          throw new InvalidParamsError("Each swap requires non-empty `cut`, `add`, and `reason` strings.");
+        }
+        const [cutRaw, addRaw] = await Promise.all([
+          engine.cardDetail(cutName, waitUntil),
+          engine.cardDetail(addName, waitUntil),
+        ]);
+        const cutUi = uiHit(cutRaw);
+        const addUi = uiHit(addRaw);
+        resolvedUi.push({ cut: cutUi, add: addUi, reason, ...(category ? { category } : {}) });
+        resolvedLlm.push({
+          cut: cutUi.name,
+          cut_mv: cutUi.cmc,
+          add: addUi.name,
+          add_mv: addUi.cmc,
+          ...(category ? { category } : {}),
+          reason,
+        });
+      }
+      return {
+        llm: { title, swap_count: resolvedLlm.length, swaps: resolvedLlm },
+        ui: { title, swaps: resolvedUi },
+      };
     }
 
     default:
@@ -584,6 +768,12 @@ async function handleJsonRpcMessage(
           protocolVersion,
           capabilities: {
             tools: { listChanged: false },
+            resources: { subscribe: false, listChanged: false },
+            extensions: {
+              [MCP_UI_EXTENSION_ID]: {
+                mimeTypes: [MCP_APP_MIME],
+              },
+            },
           },
           serverInfo: SERVER_INFO,
           instructions: SERVER_INSTRUCTIONS,
@@ -600,6 +790,31 @@ async function handleJsonRpcMessage(
         jsonrpc: "2.0",
         id,
         result: { tools: MCP_TOOLS },
+      };
+    }
+
+    case "resources/list": {
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: { resources: MCP_UI_RESOURCES },
+      };
+    }
+
+    case "resources/read": {
+      const uri = typeof msg.params?.uri === "string" ? msg.params.uri.trim() : "";
+      const res = uri ? readMcpUiResource(uri) : null;
+      if (!res) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32002, message: `Resource not found: ${uri || "(empty)"}` },
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: { contents: [res] },
       };
     }
 
@@ -622,13 +837,14 @@ async function handleJsonRpcMessage(
       }
       const toolArgs = (rawArgs as Record<string, unknown> | undefined) ?? {};
       try {
-        const result = await executeTool(engine, toolName, toolArgs, waitUntil);
-        // Compact single-line JSON (avoids sending duplicated pretty-printed + structuredContent blobs! U7)
+        const { llm, ui } = await executeTool(engine, toolName, toolArgs, waitUntil);
+        // Lean JSON in `content` for LLM token efficiency; full artwork/price payload in `_meta.scrylens_ui` for MCP Apps iframes!
         return {
           jsonrpc: "2.0",
           id,
           result: {
-            content: [{ type: "text", text: JSON.stringify(result) }],
+            content: [{ type: "text", text: JSON.stringify(llm) }],
+            ...(ui ? { _meta: { scrylens_ui: ui } } : {}),
             isError: false,
           },
         };
