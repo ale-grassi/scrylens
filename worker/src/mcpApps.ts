@@ -87,7 +87,10 @@ export const MCP_UI_RESOURCES: readonly McpUiResourceSpec[] = [
 
 export function uiToolMeta(resourceUri: string): Record<string, unknown> {
   return {
-    ui: { resourceUri },
+    ui: {
+      resourceUri,
+      visibility: ["model", "app"],
+    },
     "ui/resourceUri": resourceUri,
   };
 }
@@ -338,8 +341,8 @@ const mcpBridge = (() => {
 
   function extractPayload(result) {
     if (!result || typeof result !== "object") return null;
+    if (result.structuredContent && typeof result.structuredContent === "object") return result.structuredContent;
     if (result._meta && result._meta.scrylens_ui) return result._meta.scrylens_ui;
-    if (result.structuredContent) return result.structuredContent;
     if (Array.isArray(result.content)) {
       const txt = result.content.find((x) => x && x.type === "text" && typeof x.text === "string");
       if (txt) {
@@ -350,8 +353,8 @@ const mcpBridge = (() => {
   }
 
   function notifySize() {
-    const h = Math.ceil(document.documentElement.scrollHeight || document.body.scrollHeight || 320);
-    const w = Math.ceil(document.documentElement.scrollWidth || document.body.scrollWidth || 640);
+    const h = Math.max(120, Math.ceil(document.documentElement.scrollHeight || document.body.scrollHeight || 320));
+    const w = Math.max(280, Math.ceil(document.documentElement.scrollWidth || document.body.scrollWidth || 640));
     post({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { width: w, height: h } });
   }
 
@@ -373,6 +376,7 @@ const mcpBridge = (() => {
       const payload = extractPayload(msg.params);
       if (payload && onDataCb) onDataCb(payload, lastToolInput);
       requestAnimationFrame(notifySize);
+      setTimeout(notifySize, 150);
     }
   });
 
@@ -384,20 +388,19 @@ const mcpBridge = (() => {
   return {
     init(onData) {
       onDataCb = onData;
-      // Handshake with MCP Apps host (Claude, ChatGPT, VS Code, Goose, or our preview harness)
+      // Handshake with MCP Apps host (Antigravity App, Claude, ChatGPT, VS Code, Goose)
       if (window.parent && window.parent !== window) {
         request("ui/initialize", {
-          appInfo: { name: "scrylens-mcp-app", version: "0.4.0" },
-          appCapabilities: {},
+          appInfo: { name: "scrylens-mcp-app", version: "0.4.1" },
+          appCapabilities: { availableDisplayModes: ["inline"] },
           protocolVersion: "2026-01-26",
         })
           .then((res) => {
             if (res && res.hostContext) applyTheme(res.hostContext);
-            post({ jsonrpc: "2.0", method: "ui/notifications/initialized" });
+            post({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
             notifySize();
           })
           .catch(() => {
-            // Standalone / non-handshake host
             notifySize();
           });
       }
@@ -413,7 +416,7 @@ const mcpBridge = (() => {
     },
     async sendMessage(text) {
       try {
-        await request("ui/message", { role: "user", content: [{ type: "text", text }] });
+        await request("ui/message", { role: "user", content: { type: "text", text } });
         showToast("Sent to AI chat");
       } catch {
         if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -721,7 +724,8 @@ const SWAPS_BODY = `<div class="shell" id="root"><div class="empty">Waiting for 
 const SWAPS_JS = `
 let state = { data: null, decisions: {}, expanded: {}, flipped: {} };
 
-function renderSide(kind, card, idx) {
+function renderSide(kind, rawCard, idx) {
+  const card = typeof rawCard === "string" ? { name: rawCard } : (rawCard || { name: "" });
   const key = idx + ":" + kind;
   const isBack = Boolean(state.flipped[key] && card.back_image_url);
   const img = safeImg(isBack ? card.back_image_url : card.image_url);

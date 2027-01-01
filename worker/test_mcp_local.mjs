@@ -335,7 +335,8 @@ const swapsCall = await (
   })
 ).json();
 assert.equal(swapsCall.result.isError, false);
-const swapsUi = swapsCall.result._meta.scrylens_ui;
+const swapsUi = swapsCall.result.structuredContent;
+assert.ok(swapsUi, "Expected structuredContent on MCP App tool result");
 assert.equal(swapsUi.swaps.length, 1);
 assert.equal(swapsUi.swaps[0].cut.name, "Howling Mine");
 assert.equal(swapsUi.swaps[0].add.name, "Folio of Fancies");
@@ -352,7 +353,7 @@ const discCall = await (
   })
 ).json();
 assert.equal(discCall.result.isError, false);
-assert.ok(discCall.result._meta.scrylens_ui.top[0].image_url.startsWith("https://cards.scryfall.io/"));
+assert.ok(discCall.result.structuredContent.top[0].image_url.startsWith("https://cards.scryfall.io/"));
 assert.ok(!discCall.result.content[0].text.includes("cards.scryfall.io"));
 
 console.log("ALL WORKER MCP + MCP-APPS + HTTP + MEMORY + BRACKET + STRICT-FILTER + OPUS-AUDIT TESTS PASSED!");

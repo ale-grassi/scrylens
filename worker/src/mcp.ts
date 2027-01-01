@@ -42,6 +42,7 @@ const MAX_MCP_BATCH = 8;
 const DEFAULT_ALLOWED_MCP_ORIGINS = new Set([
   "https://scrylens.agras.si",
   "https://ale-grassi.github.io",
+  "https://antigravity.google",
   "https://claude.ai",
   "https://chatgpt.com",
   "https://gemini.google.com",
@@ -838,13 +839,13 @@ async function handleJsonRpcMessage(
       const toolArgs = (rawArgs as Record<string, unknown> | undefined) ?? {};
       try {
         const { llm, ui } = await executeTool(engine, toolName, toolArgs, waitUntil);
-        // Lean JSON in `content` for LLM token efficiency; full artwork/price payload in `_meta.scrylens_ui` for MCP Apps iframes!
+        // Lean JSON in `content` for model context; full artwork/price payload in `structuredContent` (per MCP Apps 2026-01-26) + `_meta.scrylens_ui`!
         return {
           jsonrpc: "2.0",
           id,
           result: {
             content: [{ type: "text", text: JSON.stringify(llm) }],
-            ...(ui ? { _meta: { scrylens_ui: ui } } : {}),
+            ...(ui ? { structuredContent: ui, _meta: { scrylens_ui: ui } } : {}),
             isError: false,
           },
         };
