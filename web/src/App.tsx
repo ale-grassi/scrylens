@@ -4,6 +4,7 @@ import {
   Bookmark,
   Bot,
   Check,
+  ChevronDown,
   Compass,
   Download,
   ExternalLink,
@@ -337,14 +338,17 @@ function TacticalFocusPopover({
           size="xs"
           title="Choose whether ScryLens prioritizes commander staples or your specific 99"
           className={cn(
-            "h-6 gap-1 rounded-full px-2 text-[11px]",
+            "h-7 w-[208px] shrink-0 justify-between gap-1.5 rounded-md px-2.5 text-[11px]",
             isCustom
               ? "border-emerald-500/50 bg-emerald-500/15 font-medium text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
               : "font-normal text-muted-foreground hover:text-foreground"
           )}
         >
-          <Sparkles className="size-3" />
-          <span>Match: {formatTacticalFocusLabel(value)}</span>
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Sparkles className="size-3 shrink-0" />
+            <span className="truncate">Match: {formatTacticalFocusLabel(value)}</span>
+          </span>
+          <ChevronDown className="size-3 shrink-0 opacity-65" />
         </Button>
       </PopoverTrigger>
       <PopoverContent align="start" className="w-80 space-y-2.5 p-3 text-xs">
@@ -551,8 +555,17 @@ export function App() {
   } | null>(null);
   const [discoverLimit, setDiscoverLimit] = useState(DISCOVER_PAGE_SIZE);
   const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [showDiscoverBusy, setShowDiscoverBusy] = useState(false);
   const [discoverLoadingMore, setDiscoverLoadingMore] = useState(false);
   const [discoverLoadingLabel, setDiscoverLoadingLabel] = useState("");
+  useEffect(() => {
+    if (!discoverLoading) {
+      setShowDiscoverBusy(false);
+      return;
+    }
+    const id = window.setTimeout(() => setShowDiscoverBusy(true), 140);
+    return () => window.clearTimeout(id);
+  }, [discoverLoading]);
   const [discoverError, setDiscoverError] = useState("");
   const [edhrecWarning, setEdhrecWarning] = useState("");
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
@@ -2140,20 +2153,13 @@ export function App() {
     }
   };
 
-  // Compact pills ONLY for non-text ranking preferences (all query filters — including -t:land — live in the Scryfall search bar!)
+  // Compact pills ONLY for non-text ranking preferences without a dedicated toolbar control
   const activePills = useMemo(() => {
     const list: { key: string; label: string; clear: () => void }[] = [];
-    if (Math.abs(search.cfgGamma) >= 0.01) {
-      list.push({
-        key: "steer",
-        label: `Match: ${formatTacticalFocusLabel(search.cfgGamma)}`,
-        clear: () => updateSearch({ cfgGamma: 0 }),
-      });
-    }
     if (search.noPop) list.push({ key: "nopop", label: "Ignore popularity", clear: () => updateSearch({ noPop: false }) });
     if (search.boost) list.push({ key: "boost", label: "Soft tag ranking", clear: () => updateSearch({ boost: false }) });
     return list;
-  }, [search.cfgGamma, search.noPop, search.boost, updateSearch]);
+  }, [search.noPop, search.boost, updateSearch]);
 
   const advancedCount =
     search.tags.length +
@@ -2176,7 +2182,6 @@ export function App() {
     (search.trig ? 1 : 0) +
     (search.releasedAfter ? 1 : 0) +
     (search.newOnly ? 1 : 0) +
-    (Math.abs(search.cfgGamma) >= 0.01 ? 1 : 0) +
     (search.noPop ? 1 : 0) +
     (search.boost ? 1 : 0);
 
@@ -3490,32 +3495,25 @@ export function App() {
                 </div>
               )}
 
-              {/* Results toolbar */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div id="discover-meta" aria-live="polite" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                  {discoverLoading && (
-                    <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                      <Loader2 className="size-3.5 animate-spin" />
-                      {discoverLoadingLabel || "Searching…"}
-                    </span>
-                  )}
-                  {discoverMeta && (
+              {/* Results toolbar (fixed slot widths & positions to prevent layout flicker during re-ranks) */}
+              <div className="flex min-h-8 flex-wrap items-center justify-between gap-2">
+                <div
+                  id="discover-meta"
+                  aria-live="polite"
+                  className="flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"
+                >
+                  {discoverMeta ? (
                     <>
-                      <span>
+                      <span className="inline-block w-[168px] shrink-0 tabular-nums whitespace-nowrap">
                         {discoverMeta.boost
                           ? `Top ${discoverMeta.shown.toLocaleString()} cards`
                           : `Showing ${discoverMeta.shown.toLocaleString()} of ${discoverMeta.total.toLocaleString()} cards`}
                       </span>
-                      {discoverMeta.edhrecPages.length > 0 && (
-                        <span className="font-medium text-violet-700 dark:text-violet-400">
-                          · Blended with EDHREC
-                        </span>
-                      )}
                       {discoverMeta.activeModels.length > 0 && (
                         <span
                           id="discover-active-models"
                           title="ScryLens AI reads all 100 cards in your deck and scores all 32,654 Commander-legal cards — not just generic commander staples."
-                          className="font-medium text-emerald-700 dark:text-emerald-400"
+                          className="inline-block w-[148px] shrink-0 whitespace-nowrap font-medium text-emerald-700 dark:text-emerald-400"
                         >
                           ·{" "}
                           {discoverMeta.activeModels
@@ -3532,33 +3530,61 @@ export function App() {
                           />
                         )}
                       {search.sort === "sleeper" ? (
-                        <span className="font-medium text-sky-700 dark:text-sky-400">
-                          · Prioritizing rare gems (EDHREC #3,500+ or unranked)
+                        <span className="inline-block w-[228px] shrink-0 whitespace-nowrap font-medium text-sky-700 dark:text-sky-400">
+                          · Prioritizing rare gems (EDHREC #3,500+)
                         </span>
-                      ) : sleeperResultCount > 0 ? (
+                      ) : (
                         <span
-                          title="Cards in these results ranked #3,500+ or unranked on EDHREC, surfaced by ScryLens AI from your full 99."
-                          className="font-medium text-sky-700 dark:text-sky-400"
+                          title={
+                            sleeperResultCount > 0
+                              ? "Cards in these results ranked #3,500+ or unranked on EDHREC, surfaced by ScryLens AI from your full 99."
+                              : undefined
+                          }
+                          className={cn(
+                            "inline-block w-[228px] shrink-0 tabular-nums whitespace-nowrap font-medium text-sky-700 dark:text-sky-400",
+                            sleeperResultCount === 0 && "invisible"
+                          )}
                         >
                           · {sleeperResultCount} rare {sleeperResultCount === 1 ? "gem" : "gems"} (EDHREC #3,500+)
                         </span>
-                      ) : null}
+                      )}
+                      {discoverMeta.edhrecPages.length > 0 && (
+                        <span className="shrink-0 whitespace-nowrap font-medium text-violet-700 dark:text-violet-400">
+                          · Blended with EDHREC
+                        </span>
+                      )}
                     </>
-                  )}
+                  ) : showDiscoverBusy ? (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                      <Loader2 className="size-3.5 animate-spin" />
+                      {discoverLoadingLabel || "Searching…"}
+                    </span>
+                  ) : null}
                 </div>
 
-                <ViewModeToggle
-                  value={viewMode}
-                  onChange={handleViewModeChange}
-                  ariaLabel="Result view layout"
-                />
+                <div className="flex shrink-0 items-center gap-2">
+                  <span
+                    className="inline-flex size-5 items-center justify-center"
+                    title={showDiscoverBusy ? discoverLoadingLabel || "Searching…" : undefined}
+                    aria-hidden={!showDiscoverBusy}
+                  >
+                    {showDiscoverBusy && discoverMeta && (
+                      <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+                    )}
+                  </span>
+                  <ViewModeToggle
+                    value={viewMode}
+                    onChange={handleViewModeChange}
+                    ariaLabel="Result view layout"
+                  />
+                </div>
               </div>
 
               {/* Results Grid / List / Skeletons */}
               <div
                 id="discover-grid"
                 aria-busy={discoverLoading}
-                className={cn(discoverLoading && hasSearchedOnce && "opacity-60 transition-opacity")}
+                className={cn(showDiscoverBusy && hasSearchedOnce && "opacity-60 transition-opacity")}
               >
                 {!hasSearchedOnce ? (
                   <div className="space-y-3">
