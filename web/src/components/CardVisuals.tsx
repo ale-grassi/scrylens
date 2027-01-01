@@ -1112,7 +1112,7 @@ export function FlipCardArt({
     return (
       <div
         data-card-key={dataCardKey}
-        className={cn("@container group relative inline-flex max-h-full max-w-full items-center justify-center", className)}
+        className={cn("group relative inline-flex max-h-full max-w-full items-center justify-center", className)}
       >
         {frontUrl && (
           <img

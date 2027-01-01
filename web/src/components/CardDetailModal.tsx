@@ -357,7 +357,12 @@ export function CardDetailModal({
             {/* Left column: responsive crisp high-res card art with animated 3D flip + Prints picker + external links */}
             <div className="flex min-h-0 flex-col items-center justify-center gap-3 border-b bg-muted/20 p-4 md:border-r md:border-b-0 md:p-5">
               {frontImgSrc && (
-                <div className="flex min-h-0 w-full max-w-[340px] flex-1 items-center justify-center md:max-w-[385px]">
+                <div
+                  className={cn(
+                    "flex min-h-0 w-full flex-1 items-center justify-center transition-[max-width] duration-200",
+                    printsOpen ? "max-w-[300px] md:max-w-[340px]" : "max-w-[340px] md:max-w-[385px]"
+                  )}
+                >
                   <FlipCardArt
                     key={`${card.name}-${activePrint?.id || "default"}`}
                     name={card.name}
