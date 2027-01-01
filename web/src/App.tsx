@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Bookmark,
   Bot,
+  Check,
   Compass,
   Download,
   ExternalLink,
@@ -286,20 +287,39 @@ function formatModelLabel(id: string, isV4 = false): string {
 }
 
 const TACTICAL_FOCUS_PRESETS: { value: number; label: string; short: string; desc: string }[] = [
-  { value: -0.2, label: "Commander Core", short: "Commander Core", desc: "More proven commander staples" },
-  { value: 0, label: "Balanced", short: "Balanced", desc: "Natural balance of commander + your 99" },
-  { value: 0.25, label: "Your 99 First", short: "Your 99 First", desc: "Lean into your deck's unique sub-themes" },
-  { value: 0.5, label: "Deep 99 Tactical", short: "Deep 99", desc: "Max synergy with your 99, minimal generic staples" },
+  {
+    value: -0.2,
+    label: "Commander staples",
+    short: "Commander staples",
+    desc: "Lean toward proven payoffs most players run with this commander.",
+  },
+  {
+    value: 0,
+    label: "Balanced",
+    short: "Balanced",
+    desc: "Mix your commander's staples with synergies from the rest of your deck.",
+  },
+  {
+    value: 0.25,
+    label: "My deck's strategy",
+    short: "My deck's strategy",
+    desc: "Favor cards that fit your specific 99 and sub-themes over generic staples.",
+  },
+  {
+    value: 0.5,
+    label: "Deep deck synergy",
+    short: "Deep deck synergy",
+    desc: "Strongly prioritize your 99's unique packages and downplay generic staples.",
+  },
 ];
 
 function formatTacticalFocusLabel(gamma: number): string {
   const exact = TACTICAL_FOCUS_PRESETS.find((p) => Math.abs(p.value - gamma) < 0.015);
   if (exact) return exact.short;
-  const sign = gamma > 0 ? "+" : "";
-  return `Custom (${sign}${gamma.toFixed(2)})`;
+  return gamma > 0 ? "Custom (deck-focused)" : "Custom (commander-focused)";
 }
 
-/** Sleek shadcn popover for ScryLens v4 Commander-CFG tactical focus steering (zero latency re-ranking). */
+/** Plain-English recommendation focus popover for ScryLens v4 (commander staples vs. your 99's synergies). */
 function TacticalFocusPopover({
   value,
   onChange,
@@ -315,7 +335,7 @@ function TacticalFocusPopover({
           type="button"
           variant={isCustom ? "secondary" : "outline"}
           size="xs"
-          title="Steer ScryLens v4 between Commander staples and your specific 99's synergies"
+          title="Choose whether ScryLens prioritizes commander staples or your specific 99"
           className={cn(
             "h-6 gap-1 rounded-full px-2 text-[11px]",
             isCustom
@@ -324,13 +344,13 @@ function TacticalFocusPopover({
           )}
         >
           <Sparkles className="size-3" />
-          <span>Focus: {formatTacticalFocusLabel(value)}</span>
+          <span>Match: {formatTacticalFocusLabel(value)}</span>
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-72 space-y-3 p-3.5 text-xs">
-        <div className="space-y-0.5">
+      <PopoverContent align="start" className="w-80 space-y-2.5 p-3 text-xs">
+        <div className="space-y-1">
           <div className="flex items-center justify-between">
-            <span className="font-semibold text-foreground">ScryLens v4 Tactical Focus</span>
+            <span className="font-semibold text-foreground">What should ScryLens match?</span>
             {isCustom && (
               <button
                 type="button"
@@ -341,55 +361,54 @@ function TacticalFocusPopover({
               </button>
             )}
           </div>
-          <p className="text-[11px] text-muted-foreground">
-            Dial recommendations between proven commander staples and your exact 99&apos;s sub-themes.
+          <p className="text-[11px] leading-snug text-muted-foreground">
+            Balance classic cards for your commander against synergies tailored to the rest of your deck.
           </p>
         </div>
 
-        <div className="grid grid-cols-2 gap-1.5">
+        <div className="space-y-1.5" role="radiogroup" aria-label="Recommendation focus">
           {TACTICAL_FOCUS_PRESETS.map((p) => {
             const active = Math.abs(p.value - value) < 0.015;
             return (
-              <Button
+              <button
                 key={p.label}
                 type="button"
-                variant={active ? "secondary" : "outline"}
-                size="sm"
-                aria-pressed={active}
+                role="radio"
+                aria-checked={active}
                 onClick={() => onChange(p.value)}
-                title={p.desc}
                 className={cn(
-                  "h-auto flex-col items-start gap-0.5 px-2.5 py-1.5 text-left",
-                  active && "border-primary/50"
+                  "flex w-full items-start gap-2 rounded-md border px-2.5 py-2 text-left transition-colors",
+                  active
+                    ? "border-primary/50 bg-accent/70"
+                    : "border-border/70 bg-background hover:bg-accent/40"
                 )}
               >
-                <span className="text-[11px] font-medium text-foreground">{p.label}</span>
-                <span className="line-clamp-1 text-[10px] font-normal text-muted-foreground">
-                  {p.value > 0 ? `+${p.value.toFixed(2)}` : p.value.toFixed(2)}
+                <span
+                  className={cn(
+                    "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border",
+                    active
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-muted-foreground/40"
+                  )}
+                >
+                  {active && <Check className="size-2.5 stroke-[3]" />}
                 </span>
-              </Button>
+                <span className="min-w-0 flex-1 space-y-0.5">
+                  <span className="flex items-center gap-1.5">
+                    <span className="text-xs font-medium text-foreground">{p.label}</span>
+                    {p.value === 0 && (
+                      <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-normal">
+                        Default
+                      </Badge>
+                    )}
+                  </span>
+                  <span className="block text-[11px] leading-snug text-muted-foreground">
+                    {p.desc}
+                  </span>
+                </span>
+              </button>
             );
           })}
-        </div>
-
-        <div className="space-y-1.5 border-t pt-2.5">
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="text-muted-foreground">Commander Core</span>
-            <span className="font-mono font-medium text-foreground">
-              {value > 0 ? `+${value.toFixed(2)}` : value.toFixed(2)}
-            </span>
-            <span className="text-muted-foreground">Deep 99</span>
-          </div>
-          <input
-            type="range"
-            min={-0.35}
-            max={0.75}
-            step={0.05}
-            value={value}
-            aria-label="ScryLens v4 tactical focus slider"
-            onChange={(e) => onChange(Math.round(Number(e.target.value) * 100) / 100)}
-            className="h-1.5 w-full cursor-pointer accent-primary"
-          />
         </div>
       </PopoverContent>
     </Popover>
@@ -2127,7 +2146,7 @@ export function App() {
     if (Math.abs(search.cfgGamma) >= 0.01) {
       list.push({
         key: "steer",
-        label: `AI Focus: ${formatTacticalFocusLabel(search.cfgGamma)}`,
+        label: `Match: ${formatTacticalFocusLabel(search.cfgGamma)}`,
         clear: () => updateSearch({ cfgGamma: 0 }),
       });
     }
@@ -3314,7 +3333,7 @@ export function App() {
                           </div>
                           {engine.manifest?.models?.synergy?.set_tx_v4 && (
                             <div className="space-y-1">
-                              <Label className="text-xs text-muted-foreground">ScryLens v4 tactical focus</Label>
+                              <Label className="text-xs text-muted-foreground">Recommendation focus</Label>
                               <Select
                                 value={
                                   TACTICAL_FOCUS_PRESETS.some((p) => Math.abs(p.value - search.cfgGamma) < 0.015)
@@ -3328,7 +3347,7 @@ export function App() {
                                   if (v !== "__custom__") updateSearch({ cfgGamma: Number(v) });
                                 }}
                               >
-                                <SelectTrigger className="h-8 text-xs" aria-label="ScryLens v4 tactical focus">
+                                <SelectTrigger className="h-8 text-xs" aria-label="Recommendation focus">
                                   <SelectValue />
                                 </SelectTrigger>
                                 <SelectContent>
