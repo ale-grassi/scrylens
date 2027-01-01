@@ -10,14 +10,13 @@ from typing import Any
 from .cards import (
     base_name,
     card_cmc,
-    card_colors,
     card_oracle_text,
     load_oracle,
 )
-from .guardrails import card_hand_colors, compute_pitch_color_counts
 from .deck_sources import Deck, resolve_deck
 from .decklist import validate_commander_pairing
 from .find import matches_trigger_subject
+from .guardrails import card_hand_colors, compute_pitch_color_counts
 from .tags import OracleTagIndex, load_oracle_tags
 
 OWN_DRAW_TRIGGER_RE = re.compile(r"\bwhenever\s+you\s+draw\b", re.IGNORECASE)
