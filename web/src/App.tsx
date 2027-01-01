@@ -245,7 +245,7 @@ function loadSavedCurrency(): Currency {
 function getSortOptions(currency: Currency): { value: string; label: string }[] {
   return [
     { value: "rrf", label: "ScryLens AI" },
-    { value: "sleeper", label: "Rare Gems (EDHREC #3,500+)" },
+    { value: "sleeper", label: "Rare Gems (EDHREC)" },
     { value: "newest", label: "Newest Releases" },
     { value: "mv", label: "Lowest Mana Cost" },
     { value: currency === "usd" ? "price_usd" : "price_eur", label: "Cheapest First" },
@@ -442,8 +442,8 @@ function EdhrecControlGroup({
           title="Blend live community picks from EDHREC.com for your commander into these AI results"
           onClick={onToggle}
           className={cn(
-            "h-8 text-xs",
-            compact ? "gap-1 px-2" : "gap-1.5 px-2.5",
+            "h-8 shrink-0 text-xs",
+            compact ? "gap-1 px-2" : "w-[144px] justify-center gap-1.5 px-2.5",
             isActive &&
               "border-violet-500/50 bg-violet-500/15 text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
           )}
@@ -2162,11 +2162,10 @@ export function App() {
   }, [search.noPop, search.boost, updateSearch]);
 
   const advancedCount =
-    search.tags.length +
     search.any.length +
     search.notTags.length +
     search.like.length +
-    search.edhrec.length +
+    search.edhrec.filter((s) => !deckCommanderEdhSpec || !edhrecSpecsMatch(s, deckCommanderEdhSpec)).length +
     (search.rx ? 1 : 0) +
     (search.name ? 1 : 0) +
     (search.mvMin ? 1 : 0) +
@@ -2181,7 +2180,6 @@ export function App() {
     search.notTypes.length +
     (search.trig ? 1 : 0) +
     (search.releasedAfter ? 1 : 0) +
-    (search.newOnly ? 1 : 0) +
     (search.noPop ? 1 : 0) +
     (search.boost ? 1 : 0);
 
@@ -2957,12 +2955,12 @@ export function App() {
                         variant={search.tags.length > 0 ? "secondary" : "outline"}
                         size="sm"
                         onClick={() => setTagsDialogOpen(true)}
-                        className="h-8 gap-1.5 px-2.5 text-xs"
+                        className="h-8 w-[88px] shrink-0 justify-center gap-1.5 px-2 text-xs"
                       >
-                        <Tag className="size-3.5" />
+                        <Tag className="size-3.5 shrink-0" />
                         <span>Tags</span>
                         {search.tags.length > 0 && (
-                          <Badge variant="default" className="h-4 px-1.5 text-[10px]">
+                          <Badge variant="default" className="h-4 px-1 text-[10px] tabular-nums">
                             {search.tags.length}
                           </Badge>
                         )}
@@ -2975,12 +2973,12 @@ export function App() {
                         size="sm"
                         aria-expanded={filtersOpen}
                         onClick={() => setFiltersOpen((o) => !o)}
-                        className="h-8 gap-1.5 px-2.5 text-xs"
+                        className="h-8 w-[128px] shrink-0 justify-center gap-1.5 px-2 text-xs"
                       >
-                        <SlidersHorizontal className="size-3.5" />
+                        <SlidersHorizontal className="size-3.5 shrink-0" />
                         <span>More Filters</span>
                         {advancedCount > 0 && (
-                          <Badge variant="default" className="h-4 px-1.5 text-[10px]">
+                          <Badge variant="default" className="h-4 px-1 text-[10px] tabular-nums">
                             {advancedCount}
                           </Badge>
                         )}
@@ -3025,7 +3023,7 @@ export function App() {
                       <div className="flex items-center gap-1.5">
                         <span className="text-xs font-medium text-muted-foreground">Sort</span>
                         <Select value={search.sort} onValueChange={(v) => updateSearch({ sort: v })}>
-                          <SelectTrigger className="h-8 w-[160px] text-xs" aria-label="Sort order">
+                          <SelectTrigger className="h-8 w-[184px] text-xs" aria-label="Sort order">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -3461,41 +3459,7 @@ export function App() {
                 </div>
               )}
 
-              {/* Clear plain-English banner whenever live EDHREC data is blended */}
-              {discoverMeta && discoverMeta.edhrecPages.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-violet-500/35 bg-violet-500/10 px-3 py-2 text-xs text-violet-900 dark:text-violet-200">
-                  <div className="flex min-w-0 flex-1 items-start gap-2">
-                    <Compass className="mt-0.5 size-3.5 shrink-0 text-violet-500" />
-                    <span>
-                      <strong>Live EDHREC.com blended</strong> ({discoverMeta.edhrecPages.join(", ")}) — mixing popular community cards into your search. Badges like{" "}
-                      <strong>+35% EDHREC</strong> show how much more often players run that card here than in average decks of those colors.
-                    </span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <Button type="button" variant="outline" size="sm" asChild className="h-6 gap-1 px-2 text-[11px]">
-                      <a
-                        href={`https://edhrec.com/${discoverMeta.edhrecPages[0]}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        Open on EDHREC
-                        <ExternalLink className="size-3" />
-                      </a>
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => updateSearch({ edhrec: [] })}
-                      className="h-6 px-2 text-[11px]"
-                    >
-                      Turn off
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-              {/* Results toolbar (fixed slot widths & positions to prevent layout flicker during re-ranks) */}
+              {/* Results toolbar (fixed slot widths & positions on desktop to prevent layout flicker during re-ranks) */}
               <div className="flex min-h-8 flex-wrap items-center justify-between gap-2">
                 <div
                   id="discover-meta"
@@ -3504,7 +3468,7 @@ export function App() {
                 >
                   {discoverMeta ? (
                     <>
-                      <span className="inline-block w-[168px] shrink-0 tabular-nums whitespace-nowrap">
+                      <span className="inline-block shrink-0 tabular-nums whitespace-nowrap sm:w-[168px]">
                         {discoverMeta.boost
                           ? `Top ${discoverMeta.shown.toLocaleString()} cards`
                           : `Showing ${discoverMeta.shown.toLocaleString()} of ${discoverMeta.total.toLocaleString()} cards`}
@@ -3513,7 +3477,7 @@ export function App() {
                         <span
                           id="discover-active-models"
                           title="ScryLens AI reads all 100 cards in your deck and scores all 32,654 Commander-legal cards — not just generic commander staples."
-                          className="inline-block w-[148px] shrink-0 whitespace-nowrap font-medium text-emerald-700 dark:text-emerald-400"
+                          className="inline-block shrink-0 whitespace-nowrap font-medium text-emerald-700 dark:text-emerald-400 sm:w-[148px]"
                         >
                           ·{" "}
                           {discoverMeta.activeModels
@@ -3530,8 +3494,8 @@ export function App() {
                           />
                         )}
                       {search.sort === "sleeper" ? (
-                        <span className="inline-block w-[228px] shrink-0 whitespace-nowrap font-medium text-sky-700 dark:text-sky-400">
-                          · Prioritizing rare gems (EDHREC #3,500+)
+                        <span className="inline-block shrink-0 whitespace-nowrap font-medium text-sky-700 dark:text-sky-400 sm:w-[240px]">
+                          · Rare gems first (EDHREC #3,500+)
                         </span>
                       ) : (
                         <span
@@ -3541,17 +3505,24 @@ export function App() {
                               : undefined
                           }
                           className={cn(
-                            "inline-block w-[228px] shrink-0 tabular-nums whitespace-nowrap font-medium text-sky-700 dark:text-sky-400",
-                            sleeperResultCount === 0 && "invisible"
+                            "inline-block shrink-0 tabular-nums whitespace-nowrap font-medium text-sky-700 dark:text-sky-400 sm:w-[240px]",
+                            sleeperResultCount === 0 && "hidden sm:invisible sm:inline-block"
                           )}
                         >
                           · {sleeperResultCount} rare {sleeperResultCount === 1 ? "gem" : "gems"} (EDHREC #3,500+)
                         </span>
                       )}
                       {discoverMeta.edhrecPages.length > 0 && (
-                        <span className="shrink-0 whitespace-nowrap font-medium text-violet-700 dark:text-violet-400">
-                          · Blended with EDHREC
-                        </span>
+                        <a
+                          href={`https://edhrec.com/${discoverMeta.edhrecPages[0]}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title={`Live EDHREC.com blended (${discoverMeta.edhrecPages.join(", ")}) — click to open on EDHREC`}
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-medium text-violet-700 hover:underline dark:text-violet-400"
+                        >
+                          <span>· EDHREC blended</span>
+                          <ExternalLink className="size-3" />
+                        </a>
                       )}
                     </>
                   ) : showDiscoverBusy ? (

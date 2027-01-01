@@ -34,10 +34,10 @@ export const CARD_SAVED_RING_SUBTLE_CLS = "ring-1 ring-amber-500/70";
  * never leaves the card stuck in hover state after the cursor moves away.
  */
 export const CARD_OVERLAY_BAR_BASE_CLS =
-  "pointer-events-none absolute inset-x-0 bottom-0 z-20 flex translate-y-1 flex-col gap-1.5 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-2 pb-2 pt-10 opacity-0 transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-has-[:focus-visible]:translate-y-0 group-has-[:focus-visible]:opacity-100";
+  "pointer-events-none absolute inset-x-0 bottom-0 z-20 flex min-w-0 translate-y-1 flex-col gap-1.5 bg-gradient-to-t from-black/95 via-black/80 to-transparent px-3 pb-3 pt-10 opacity-0 transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-has-[:focus-visible]:translate-y-0 group-has-[:focus-visible]:opacity-100 sm:px-3.5 sm:pb-3.5";
 
 export const CARD_RESTING_STRIP_CLS =
-  "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end gap-1 bg-gradient-to-t from-black/80 via-black/30 to-transparent px-1.5 pb-1.5 pt-5 transition-opacity duration-150 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0";
+  "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex min-w-0 flex-wrap items-end gap-1 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-3 pb-3 pt-5 transition-opacity duration-150 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0 sm:px-3.5 sm:pb-3.5";
 
 export type SemanticTone = "emerald" | "rose" | "amber" | "orange" | "sky" | "violet" | "fuchsia" | "neutral";
 
@@ -160,9 +160,9 @@ export function ToneBadge({
       variant="outline"
       title={title}
       className={cn(
-        "rounded-md px-1.5 py-0.5 text-[10px] leading-none font-medium",
+        "max-w-full rounded-md px-1.5 py-0.5 text-[10px] leading-none font-medium",
         appearance === "glass"
-          ? cn("shadow-sm backdrop-blur-md", SEMANTIC_GLASS_CLS[tone])
+          ? cn("truncate shadow-sm backdrop-blur-md", SEMANTIC_GLASS_CLS[tone])
           : SEMANTIC_SURFACE_CLS[tone],
         className
       )}
@@ -468,10 +468,10 @@ export function SimilarCardButton({
           if (e.detail > 0) e.currentTarget.blur();
           onSimilar(cardName);
         }}
-        className={cn("h-7 flex-1 gap-1 px-1.5 text-[11px] font-medium", CARD_GLASS_BTN_CLS, className)}
+        className={cn("h-7 min-w-0 shrink-0 gap-1 px-1.5 text-[11px] font-medium @[220px]:flex-1", CARD_GLASS_BTN_CLS, className)}
       >
-        <Sparkles className="size-3" />
-        <span>Similar</span>
+        <Sparkles className="size-3 shrink-0" />
+        <span className="hidden truncate @[220px]:inline">Similar</span>
       </Button>
     );
   }
@@ -558,13 +558,13 @@ export function SaveCardButton({
           onToggleSave(card);
         }}
         className={cn(
-          "h-7 flex-1 gap-1 px-1.5 text-[11px] font-medium",
+          "h-7 min-w-0 shrink-0 gap-1 px-1.5 text-[11px] font-medium @[220px]:flex-1",
           isSaved ? CARD_GLASS_BTN_SAVED_CLS : CARD_GLASS_BTN_CLS,
           className
         )}
       >
-        {isSaved ? <BookmarkCheck className="size-3.5" /> : <Bookmark className="size-3.5" />}
-        <span>{isSaved ? "Saved" : "Save"}</span>
+        {isSaved ? <BookmarkCheck className="size-3.5 shrink-0" /> : <Bookmark className="size-3.5 shrink-0" />}
+        <span className="hidden truncate @[220px]:inline">{isSaved ? "Saved" : "Save"}</span>
       </Button>
     );
   }
@@ -643,10 +643,10 @@ export function DeckToggleButton({
           disabled
           title={`${card.name} is your Commander (change commander in Edit Deck)`}
           aria-label={`${card.name} is your Commander`}
-          className={cn("h-7 flex-1 gap-1 px-1.5 text-[11px] font-medium opacity-75", CARD_GLASS_BTN_CLS, className)}
+          className={cn("h-7 min-w-0 flex-1 gap-1 px-1.5 text-[11px] font-medium opacity-75", CARD_GLASS_BTN_CLS, className)}
         >
-          <Crown className="size-3" />
-          <span>Cmdr</span>
+          <Crown className="size-3 shrink-0" />
+          <span className="truncate">Cmdr</span>
         </Button>
       );
     }
@@ -722,13 +722,13 @@ export function DeckToggleButton({
           else onAddToDeck?.(card);
         }}
         className={cn(
-          "h-7 flex-1 gap-0.5 px-1.5 text-[11px] font-medium",
+          "h-7 min-w-0 flex-1 gap-0.5 px-1.5 text-[11px] font-medium",
           inDeck ? CARD_GLASS_BTN_REMOVE_CLS : CARD_GLASS_BTN_ADD_CLS,
           className
         )}
       >
-        {inDeck ? <Minus className="size-3" /> : <Plus className="size-3" />}
-        <span>{text}</span>
+        {inDeck ? <Minus className="size-3 shrink-0" /> : <Plus className="size-3 shrink-0" />}
+        <span className="truncate">{text}</span>
       </Button>
     );
   }
@@ -1112,7 +1112,7 @@ export function FlipCardArt({
     return (
       <div
         data-card-key={dataCardKey}
-        className={cn("group relative inline-flex max-h-full max-w-full items-center justify-center", className)}
+        className={cn("@container group relative inline-flex max-h-full max-w-full items-center justify-center", className)}
       >
         {frontUrl && (
           <img
@@ -1121,7 +1121,7 @@ export function FlipCardArt({
             width={488}
             height={680}
             aria-hidden="true"
-            className={cn("pointer-events-none block select-none opacity-0", roundedClass, sizerClassName)}
+            className={cn("pointer-events-none block h-auto w-auto select-none object-contain opacity-0", roundedClass, sizerClassName)}
           />
         )}
         <div className="card-flip-scene absolute inset-0">{scene}</div>
@@ -1138,7 +1138,7 @@ export function FlipCardArt({
     <div
       data-card-key={dataCardKey}
       className={cn(
-        "card-flip-scene group relative aspect-[488/680] w-full transition-transform duration-200 hover:-translate-y-1 motion-reduce:hover:translate-y-0",
+        "@container card-flip-scene group relative aspect-[488/680] w-full transition-transform duration-200 hover:-translate-y-1 motion-reduce:hover:translate-y-0",
         className
       )}
     >

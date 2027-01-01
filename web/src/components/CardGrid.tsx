@@ -108,7 +108,7 @@ export function GridCardTile({
       {/* Hover / focus-visible glass overlay (completely hidden at rest!) */}
       <div className={CARD_OVERLAY_BAR_BASE_CLS}>
         {hasSignalBadges && (
-          <div className="pointer-events-auto flex flex-wrap gap-1">
+          <div className="pointer-events-auto flex min-w-0 flex-wrap gap-1">
             <CardSignalBadges
               card={card}
               inDeck={inDeck}
@@ -119,7 +119,7 @@ export function GridCardTile({
             />
           </div>
         )}
-        <div className="pointer-events-auto flex items-center gap-1">
+        <div className="pointer-events-auto flex w-full min-w-0 items-center gap-1">
           <SimilarCardButton cardName={card.name} onSimilar={onSimilar} appearance="glass" />
           <SaveCardButton card={card} isSaved={isSaved} onToggleSave={onToggleSave} appearance="glass" />
           <DeckToggleButton
