@@ -3298,7 +3298,7 @@ export function App() {
                         </div>
 
                         {/* Column 3: Ranking & EDHREC */}
-                        <div className="space-y-3">
+                        <div className="min-w-0 space-y-3">
                           <div className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
                             Ranking & EDHREC Blending
                           </div>
@@ -3322,7 +3322,7 @@ export function App() {
                               value={search.boost ? "boost" : "require"}
                               onValueChange={(v) => updateSearch({ boost: v === "boost" })}
                             >
-                              <SelectTrigger className="h-8 text-xs" aria-label="Structured tags and regex mode">
+                              <SelectTrigger className="h-8 w-full text-xs" aria-label="Structured tags and regex mode">
                                 <SelectValue />
                               </SelectTrigger>
                               <SelectContent>
@@ -3331,40 +3331,43 @@ export function App() {
                               </SelectContent>
                             </Select>
                           </div>
-                          {engine.manifest?.models?.synergy?.set_tx_v4 && (
-                            <div className="space-y-1">
-                              <Label className="text-xs text-muted-foreground">Recommendation focus</Label>
-                              <Select
-                                value={
-                                  TACTICAL_FOCUS_PRESETS.some((p) => Math.abs(p.value - search.cfgGamma) < 0.015)
-                                    ? String(
-                                        TACTICAL_FOCUS_PRESETS.find((p) => Math.abs(p.value - search.cfgGamma) < 0.015)!
-                                          .value
-                                      )
-                                    : "__custom__"
-                                }
-                                onValueChange={(v) => {
-                                  if (v !== "__custom__") updateSearch({ cfgGamma: Number(v) });
-                                }}
-                              >
-                                <SelectTrigger className="h-8 text-xs" aria-label="Recommendation focus">
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  {TACTICAL_FOCUS_PRESETS.map((p) => (
-                                    <SelectItem key={p.label} value={String(p.value)}>
-                                      {p.label} — {p.desc}
-                                    </SelectItem>
-                                  ))}
-                                  {!TACTICAL_FOCUS_PRESETS.some((p) => Math.abs(p.value - search.cfgGamma) < 0.015) && (
-                                    <SelectItem value="__custom__">
-                                      {formatTacticalFocusLabel(search.cfgGamma)}
-                                    </SelectItem>
-                                  )}
-                                </SelectContent>
-                              </Select>
-                            </div>
-                          )}
+                          {engine.manifest?.models?.synergy?.set_tx_v4 && (() => {
+                            const activePreset = TACTICAL_FOCUS_PRESETS.find(
+                              (p) => Math.abs(p.value - search.cfgGamma) < 0.015
+                            );
+                            return (
+                              <div className="space-y-1">
+                                <Label className="text-xs text-muted-foreground">Recommendation focus</Label>
+                                <Select
+                                  value={activePreset ? String(activePreset.value) : "__custom__"}
+                                  onValueChange={(v) => {
+                                    if (v !== "__custom__") updateSearch({ cfgGamma: Number(v) });
+                                  }}
+                                >
+                                  <SelectTrigger className="h-8 w-full text-xs" aria-label="Recommendation focus">
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    {TACTICAL_FOCUS_PRESETS.map((p) => (
+                                      <SelectItem key={p.label} value={String(p.value)}>
+                                        {p.label}{p.value === 0 ? " (Default)" : ""}
+                                      </SelectItem>
+                                    ))}
+                                    {!activePreset && (
+                                      <SelectItem value="__custom__">
+                                        {formatTacticalFocusLabel(search.cfgGamma)}
+                                      </SelectItem>
+                                    )}
+                                  </SelectContent>
+                                </Select>
+                                <p className="text-[11px] text-muted-foreground">
+                                  {activePreset
+                                    ? activePreset.desc
+                                    : "Custom balance between commander staples and your 99."}
+                                </p>
+                              </div>
+                            );
+                          })()}
                           <label
                             className={cn(
                               "flex items-center gap-2 pt-1 text-xs",
