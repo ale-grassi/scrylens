@@ -113,6 +113,17 @@ export const SEARCH_DEFAULTS: SearchState = {
   rarities: [],
   notRarities: [],
   notOracle: [],
+  anyOracle: [],
+  keywords: [],
+  notKeywords: [],
+  sets: [],
+  notSets: [],
+  isCommander: null,
+  isPartner: null,
+  isMdfc: null,
+  isDfc: null,
+  isTransform: null,
+  isReprint: null,
   powerMin: "",
   powerMax: "",
   toughMin: "",
@@ -121,6 +132,7 @@ export const SEARCH_DEFAULTS: SearchState = {
   notTypes: [],
   typeTerms: [],
   notTypeTerms: [],
+  anyTypeTerms: [],
   trig: "",
   releasedAfter: "",
   releasedBefore: "",
@@ -307,6 +319,27 @@ export function readStateFromUrl(): {
   if (params.get("r")) next.rarities = splitList(params.get("r"), ",");
   if (params.get("not_r")) next.notRarities = splitList(params.get("not_r"), ",");
   if (params.get("not_o")) next.notOracle = splitList(params.get("not_o"), ";");
+  if (params.get("any_o")) {
+    next.anyOracle = splitList(params.get("any_o"), ";")
+      .map((g) => splitList(g, "|"))
+      .filter((g) => g.length > 0);
+  }
+  if (params.get("kw")) next.keywords = splitList(params.get("kw"), ",");
+  if (params.get("not_kw")) next.notKeywords = splitList(params.get("not_kw"), ",");
+  if (params.get("set")) next.sets = splitList(params.get("set"), ",");
+  if (params.get("not_set")) next.notSets = splitList(params.get("not_set"), ",");
+  if (params.get("cmdr") === "1") next.isCommander = true;
+  else if (params.get("cmdr") === "0") next.isCommander = false;
+  if (params.get("partner") === "1") next.isPartner = true;
+  else if (params.get("partner") === "0") next.isPartner = false;
+  if (params.get("mdfc") === "1") next.isMdfc = true;
+  else if (params.get("mdfc") === "0") next.isMdfc = false;
+  if (params.get("dfc") === "1") next.isDfc = true;
+  else if (params.get("dfc") === "0") next.isDfc = false;
+  if (params.get("xform") === "1") next.isTransform = true;
+  else if (params.get("xform") === "0") next.isTransform = false;
+  if (params.get("reprint") === "1") next.isReprint = true;
+  else if (params.get("reprint") === "0") next.isReprint = false;
   next.powerMin = sanitizeNumParam(params.get("pmin"));
   next.powerMax = sanitizeNumParam(params.get("pmax"));
   next.toughMin = sanitizeNumParam(params.get("tmin"));
@@ -315,6 +348,11 @@ export function readStateFromUrl(): {
   if (params.get("not_types")) next.notTypes = splitList(params.get("not_types"), ",");
   if (params.get("tterms")) next.typeTerms = splitList(params.get("tterms"), ",");
   if (params.get("not_tterms")) next.notTypeTerms = splitList(params.get("not_tterms"), ",");
+  if (params.get("any_t")) {
+    next.anyTypeTerms = splitList(params.get("any_t"), ";")
+      .map((g) => splitList(g, ","))
+      .filter((g) => g.length > 0);
+  }
   if (params.get("trig")) next.trig = params.get("trig")!;
   next.releasedAfter = sanitizeIsoDate(params.get("after"));
   next.releasedBefore = sanitizeIsoDate(params.get("before"));
@@ -381,6 +419,17 @@ export function writeStateToUrl(
   if (state.rarities.length) params.set("r", state.rarities.join(","));
   if (state.notRarities.length) params.set("not_r", state.notRarities.join(","));
   if (state.notOracle.length) params.set("not_o", state.notOracle.join(";"));
+  if (state.anyOracle.length) params.set("any_o", state.anyOracle.map((g) => g.join("|")).join(";"));
+  if (state.keywords.length) params.set("kw", state.keywords.join(","));
+  if (state.notKeywords.length) params.set("not_kw", state.notKeywords.join(","));
+  if (state.sets.length) params.set("set", state.sets.join(","));
+  if (state.notSets.length) params.set("not_set", state.notSets.join(","));
+  if (state.isCommander !== null) params.set("cmdr", state.isCommander ? "1" : "0");
+  if (state.isPartner !== null) params.set("partner", state.isPartner ? "1" : "0");
+  if (state.isMdfc !== null) params.set("mdfc", state.isMdfc ? "1" : "0");
+  if (state.isDfc !== null) params.set("dfc", state.isDfc ? "1" : "0");
+  if (state.isTransform !== null) params.set("xform", state.isTransform ? "1" : "0");
+  if (state.isReprint !== null) params.set("reprint", state.isReprint ? "1" : "0");
   if (state.powerMin) params.set("pmin", state.powerMin);
   if (state.powerMax) params.set("pmax", state.powerMax);
   if (state.toughMin) params.set("tmin", state.toughMin);
@@ -389,6 +438,9 @@ export function writeStateToUrl(
   if (state.notTypes.length) params.set("not_types", state.notTypes.join(","));
   if (state.typeTerms.length) params.set("tterms", state.typeTerms.join(","));
   if (state.notTypeTerms.length) params.set("not_tterms", state.notTypeTerms.join(","));
+  if (state.anyTypeTerms.length) {
+    params.set("any_t", state.anyTypeTerms.map((g) => g.join(",")).join(";"));
+  }
   if (state.trig) params.set("trig", state.trig);
   if (state.releasedAfter) params.set("after", state.releasedAfter);
   if (state.releasedBefore) params.set("before", state.releasedBefore);

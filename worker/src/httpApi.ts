@@ -707,6 +707,68 @@ export async function handleHttpApiRequest(
       );
     }
 
+    if (path === "/api/combo-detail" && request.method === "GET") {
+      const id = (url.searchParams.get("id") || "").trim();
+      if (!/^[0-9]+(?:--?[0-9]+)*$/.test(id) || id.length > 64) {
+        return jsonResp({ error: "Provide a valid Commander Spellbook variant ?id=<digits-with-dashes>" }, 400);
+      }
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10_000);
+      try {
+        const up = await fetch(`https://backend.commanderspellbook.com/variants/${encodeURIComponent(id)}/`, {
+          headers: { Accept: "application/json", "User-Agent": "scrylens-worker/0.4 (+https://scrylens.agras.si)" },
+          signal: ctrl.signal,
+        });
+        if (!up.ok) {
+          if (up.status === 404) {
+            return jsonResp({ error: "Commander Spellbook variant not found" }, 404, "public, max-age=3600");
+          }
+          return jsonResp({ error: `Commander Spellbook returned HTTP ${up.status}` }, 502);
+        }
+        const raw = (await up.json()) as Record<string, unknown>;
+        const splitLines = (v: unknown): string[] =>
+          typeof v === "string"
+            ? v
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : [];
+        const steps = splitLines(raw.description);
+        const prerequisites = [
+          ...splitLines(raw.notablePrerequisites),
+          ...splitLines(raw.easyPrerequisites),
+          ...splitLines(raw.otherPrerequisites),
+        ];
+        const produces = Array.isArray(raw.produces)
+          ? raw.produces
+              .map((p) => {
+                const feat = (p as Record<string, unknown>)?.feature as Record<string, unknown> | undefined;
+                return feat && typeof feat.name === "string" ? feat.name : "";
+              })
+              .filter(Boolean)
+          : [];
+        return jsonResp(
+          {
+            id,
+            steps,
+            prerequisites,
+            mana_needed: typeof raw.manaNeeded === "string" ? raw.manaNeeded.trim() : "",
+            produces,
+          },
+          200,
+          "public, max-age=86400"
+        );
+      } catch (err) {
+        const isTimeout = err instanceof Error && err.name === "AbortError";
+        return jsonResp(
+          { error: isTimeout ? "Commander Spellbook variant lookup timed out" : "Commander Spellbook upstream request failed" },
+          isTimeout ? 504 : 502
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     if (path === "/api/import-deck" && request.method === "GET") {
       const targetUrl = url.searchParams.get("url") || "";
       const imported = await fetchDeckFromUrl(targetUrl, { moxfieldUserAgent: opts.moxfieldUserAgent });
@@ -915,6 +977,22 @@ export async function handleHttpApiRequest(
           mv_max: typeof body.mv_max === "number" && Number.isFinite(body.mv_max) ? body.mv_max : undefined,
           card_types: asStringArray(body.card_types),
           not_types: asStringArray(body.not_types),
+          type_terms: asStringArray(body.type_terms, 24),
+          not_type_terms: asStringArray(body.not_type_terms, 24),
+          any_type_terms: normalizeAnyTags(body.any_type_terms),
+          any_oracle_contains: normalizeAnyTags(body.any_oracle_contains),
+          not_oracle_contains: asStringArray(body.not_oracle_contains, 24),
+          keywords: asStringArray(body.keywords, 16),
+          not_keywords: asStringArray(body.not_keywords, 16),
+          sets: asStringArray(body.sets, 24),
+          not_sets: asStringArray(body.not_sets, 24),
+          commander_only: body.commander_only === undefined ? undefined : Boolean(body.commander_only),
+          is_commander: typeof body.is_commander === "boolean" ? body.is_commander : undefined,
+          is_partner: typeof body.is_partner === "boolean" ? body.is_partner : undefined,
+          is_mdfc: typeof body.is_mdfc === "boolean" ? body.is_mdfc : undefined,
+          is_dfc: typeof body.is_dfc === "boolean" ? body.is_dfc : undefined,
+          is_transform: typeof body.is_transform === "boolean" ? body.is_transform : undefined,
+          is_reprint: typeof body.is_reprint === "boolean" ? body.is_reprint : undefined,
           no_gc: Boolean(body.no_gc),
           max_gc: typeof body.max_gc === "number" && Number.isFinite(body.max_gc) ? Math.max(0, Math.floor(body.max_gc)) : undefined,
           exclude_lands: body.exclude_lands === undefined ? undefined : Boolean(body.exclude_lands),

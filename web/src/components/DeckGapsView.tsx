@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRightToLine,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -14,9 +15,12 @@ import {
   FileUp,
   Gem,
   GitCompareArrows,
+  GripVertical,
+  Images,
   Layers,
   Link2,
   Loader2,
+  PackageCheck,
   Pencil,
   Plus,
   RotateCcw,
@@ -63,8 +67,16 @@ import {
   ViewModeToggle,
 } from "@/components/CardVisuals";
 import { ManaSymbols } from "@/components/ManaText";
+import {
+  ComboStepsDrawer,
+  CommanderDirectoryCard,
+  DeckSnapshotsAndPrimerCard,
+  EdhrecAverageDiffCard,
+} from "@/components/DeckOverviewExtras";
 import { TokenCombobox, type ComboOption } from "@/components/TokenCombobox";
-import { resolveCardArt } from "@/lib/preferredPrints";
+import { computeDeckOwnership, ownedQty, useCollection } from "@/lib/collection";
+import { resolveCardArt, type PreferredPrint } from "@/lib/preferredPrints";
+import { fetchCheapestPrinting } from "@/lib/scryfallExtras";
 import {
   cardKey,
   cardPriceValue,
@@ -165,7 +177,15 @@ interface DeckGapsViewProps {
   onSimilar: (cardName: string) => void;
   onAddCardToDeck: (cardOrName: CardHit | string, qty?: number) => void;
   onRemoveCardFromDeck: (cardOrName: CardHit | string) => void;
+  onMoveToConsidering?: (card: CardHit) => void;
   onSetCardTag: (cardName: string, tag: string) => void;
+  onRestoreSnapshotText?: (text: string, snapshotName: string) => void;
+  onBatchUpdatePrints?: (updates: Record<string, PreferredPrint>) => void;
+  onResetAllPrints?: () => void;
+  onOpenCollection?: () => void;
+  onExploreCommander?: (commanderName: string) => void;
+  onExploreTheme?: (themeSlug: string) => void;
+  resolveCommanderArt?: (commanderName: string) => Promise<string | null>;
   onUndoDeckEdit: () => void;
   canUndoDeckEdit: boolean;
   searchCardNames: (token: string) => Promise<ComboOption[]>;
@@ -238,9 +258,9 @@ const TAG_TO_EDHREC_THEME: Array<{ match: string[]; slug: string; label: string 
   { match: ["sacrifice-outlet", "death-trigger", "aristocrats"], slug: "aristocrats", label: "Aristocrats" },
   { match: ["reanimate", "reanimation", "graveyard-recursion"], slug: "reanimator", label: "Reanimator" },
   { match: ["flicker", "blink", "etb-trigger"], slug: "blink", label: "Blink" },
-  { match: ["plus-one-counters", "proliferate", "counters-matter"], slug: "counters", label: "+1/+1 Counters" },
+  { match: ["plus-one-counters", "proliferate", "counters-matter"], slug: "plus-1-plus-1-counters", label: "+1/+1 Counters" },
   { match: ["artifact-synergy", "affinity-for-artifacts"], slug: "artifacts", label: "Artifacts" },
-  { match: ["enchantress", "constellation", "enchantment-synergy"], slug: "enchantments", label: "Enchantments" },
+  { match: ["enchantress", "constellation", "enchantment-synergy"], slug: "enchantress", label: "Enchantress" },
   { match: ["magecraft", "spellslinger", "copy-spell"], slug: "spellslinger", label: "Spellslinger" },
   { match: ["landfall", "extra-land", "lands-matter"], slug: "landfall", label: "Landfall" },
   { match: ["treasure", "treasure-token"], slug: "treasure", label: "Treasure" },
@@ -951,7 +971,15 @@ export function DeckGapsView({
   onSimilar,
   onAddCardToDeck,
   onRemoveCardFromDeck,
+  onMoveToConsidering,
   onSetCardTag,
+  onRestoreSnapshotText,
+  onBatchUpdatePrints,
+  onResetAllPrints,
+  onOpenCollection,
+  onExploreCommander,
+  onExploreTheme,
+  resolveCommanderArt,
   onUndoDeckEdit,
   canUndoDeckEdit,
   searchCardNames,
@@ -961,8 +989,26 @@ export function DeckGapsView({
   const fileRef = useRef<HTMLInputElement | null>(null);
   const preview = useCardPreview();
   const preferredPrints = usePreferredPrints();
+  const collection = useCollection();
+
+  const deckOwnership = useMemo(
+    () => computeDeckOwnership(committedDeck, collection, currency),
+    [committedDeck, collection, currency]
+  );
 
   const [expandedRole, setExpandedRole] = useState<string | null>(null);
+  const [expandedComboIds, setExpandedComboIds] = useState<Set<string>>(() => new Set());
+  const [draggedCard, setDraggedCard] = useState<CardHit | null>(null);
+  const [dragOverCategory, setDragOverCategory] = useState<string | null>(null);
+  const [bulkPrintsBusy, setBulkPrintsBusy] = useState(false);
+  const [bulkPrintsProgress, setBulkPrintsProgress] = useState("");
+  const bulkPrintsAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      bulkPrintsAbortRef.current?.abort();
+    };
+  }, []);
   const [showAllOffColor, setShowAllOffColor] = useState(false);
   const [showExtraRoles, setShowExtraRoles] = useState(false);
   const [comboTab, setComboTab] = useState<"present" | "conditional" | "one_card_away">("present");
@@ -1683,6 +1729,19 @@ export function DeckGapsView({
           </Card>
         )}
 
+        {/* Commander & Theme Directory Browser */}
+        {onBuildFromCommander && onExploreCommander && onExploreTheme && (
+          <CommanderDirectoryCard
+            engineReady={engineReady}
+            onBuildCommander={async (commanderName, generateSkeleton) => {
+              await onBuildFromCommander([commanderName], { generateSkeleton });
+            }}
+            onExploreCommander={onExploreCommander}
+            onExploreTheme={onExploreTheme}
+            resolveCommanderArt={resolveCommanderArt}
+          />
+        )}
+
         <Card
           onDragOver={(e) => {
             e.preventDefault();
@@ -2062,6 +2121,33 @@ export function DeckGapsView({
                       </button>
                     );
                   })()}
+
+                  {deckOwnership.hasCollection && deckOwnership.totalCards > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenCollection?.()}
+                      title={
+                        deckOwnership.unpricedMissing > 0
+                          ? `Basic lands assumed owned · ${deckOwnership.unpricedMissing} missing card(s) had no price estimate — click to manage collection`
+                          : "Basic lands assumed owned — click to manage collection or workspace backup"
+                      }
+                      className="cursor-pointer focus-visible:outline-none"
+                    >
+                      <ToneBadge
+                        tone={deckOwnership.missingCards === 0 ? "emerald" : "sky"}
+                        className="gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium hover:opacity-90"
+                      >
+                        <PackageCheck className="size-3" />
+                        {deckOwnership.missingCards === 0
+                          ? `Owned ${deckOwnership.ownedCards}/${deckOwnership.totalCards}`
+                          : `Owned ${deckOwnership.ownedCards}/${deckOwnership.totalCards} · ~${formatCurrencyAmount(
+                              deckOwnership.missingCost,
+                              currency,
+                              { wholeIfLarge: true }
+                            )}${deckOwnership.unpricedMissing > 0 ? "+" : ""} to finish`}
+                      </ToneBadge>
+                    </button>
+                  )}
 
                   {deckCards && (
                     <CommanderPickerPopover
@@ -2936,6 +3022,27 @@ export function DeckGapsView({
             </Card>
           )}
 
+          {/* Compare vs. EDHREC Average Deck (Missing Staples vs. Your Unique Spice) */}
+          {committedDeck && (
+            <EdhrecAverageDiffCard
+              committedDeck={committedDeck}
+              onInspectNames={onInspectRoleCards}
+              onAddCardToDeck={(nm) => onAddCardToDeck(nm, 1)}
+            />
+          )}
+
+          {/* Named Deck Version Snapshots / Checkpoints & Markdown Primer Notes */}
+          {committedDeck && (
+            <DeckSnapshotsAndPrimerCard
+              deckKey={activeDeckId || (rep.commanders.join(" + ").toLowerCase() || "active-deck")}
+              committedDeck={committedDeck}
+              onRestoreSnapshotText={(txt, snapName) => {
+                onRestoreSnapshotText?.(txt, snapName);
+              }}
+              onInspectCard={(nm) => onInspectRoleCards([nm], 0, null)}
+            />
+          )}
+
           {/* Deck Health: Core Commander Pillars */}
           <Card>
             <CardHeader className="pb-3">
@@ -3372,14 +3479,148 @@ export function DeckGapsView({
                   </div>
                 </div>
 
-                <ViewModeToggle
-                  value={deckCardView}
-                  onChange={setDeckCardView}
-                  ariaLabel="Decklist view layout"
-                />
+                <div className="flex flex-wrap items-center gap-2">
+                  {(onBatchUpdatePrints || onResetAllPrints) && deckCards && (
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          disabled={bulkPrintsBusy}
+                          className="h-7 gap-1 px-2 text-xs"
+                        >
+                          {bulkPrintsBusy ? (
+                            <Loader2 className="size-3 animate-spin" />
+                          ) : (
+                            <Images className="size-3" />
+                          )}
+                          <span>{bulkPrintsBusy ? bulkPrintsProgress || "Updating…" : "Bulk Art"}</span>
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent align="end" className="w-64 space-y-2 p-2.5 text-xs">
+                        <div className="font-semibold text-foreground">Bulk Printing / Art Tools</div>
+                        <p className="text-[11px] text-muted-foreground">
+                          Switch your priciest cards to their cheapest paper printings on Scryfall or reset custom art overrides.
+                        </p>
+                        {onBatchUpdatePrints && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="secondary"
+                            disabled={bulkPrintsBusy}
+                            onClick={async () => {
+                              const targets = [
+                                ...deckCards.commanders,
+                                ...deckCards.mainboard.map((e) => e.card),
+                              ]
+                                .filter((c) => !/basic land/i.test(c.type_line))
+                                .sort(
+                                  (a, b) =>
+                                    (cardPriceValue(b, currency) || 0) -
+                                    (cardPriceValue(a, currency) || 0)
+                                )
+                                .slice(0, 15);
+                              if (!targets.length) return;
+                              bulkPrintsAbortRef.current?.abort();
+                              const ctrl = new AbortController();
+                              bulkPrintsAbortRef.current = ctrl;
+                              setBulkPrintsBusy(true);
+                              const updates: Record<string, PreferredPrint> = {};
+                              let done = 0;
+                              try {
+                                for (const card of targets) {
+                                  if (ctrl.signal.aborted) break;
+                                  done++;
+                                  setBulkPrintsProgress(`${done}/${targets.length}`);
+                                  try {
+                                    const cheapest = await fetchCheapestPrinting(card.name, currency, ctrl.signal);
+                                    if (cheapest && !ctrl.signal.aborted) updates[cardKey(card.name)] = cheapest;
+                                  } catch {
+                                    if (ctrl.signal.aborted) break;
+                                  }
+                                  if (!ctrl.signal.aborted) {
+                                    await new Promise((r) => setTimeout(r, 90));
+                                  }
+                                }
+                                if (!ctrl.signal.aborted) {
+                                  const n = Object.keys(updates).length;
+                                  if (n > 0) {
+                                    onBatchUpdatePrints(updates);
+                                    toast.success(`Selected cheapest printings for ${n} card${n === 1 ? "" : "s"}!`);
+                                  } else {
+                                    toast.info("No cheaper alternate printings found.");
+                                  }
+                                }
+                              } finally {
+                                if (bulkPrintsAbortRef.current === ctrl) {
+                                  bulkPrintsAbortRef.current = null;
+                                  setBulkPrintsBusy(false);
+                                  setBulkPrintsProgress("");
+                                }
+                              }
+                            }}
+                            className="h-7 w-full justify-start gap-1.5 text-xs"
+                          >
+                            <Wand2 className="size-3.5 text-primary" />
+                            Use Cheapest Prints (Top 15)
+                          </Button>
+                        )}
+                        {onResetAllPrints && Object.keys(preferredPrints).length > 0 && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            onClick={() => onResetAllPrints()}
+                            className="h-7 w-full justify-start gap-1.5 text-xs text-muted-foreground hover:text-destructive"
+                          >
+                            <RotateCcw className="size-3.5" />
+                            Reset Custom Art ({Object.keys(preferredPrints).length})
+                          </Button>
+                        )}
+                      </PopoverContent>
+                    </Popover>
+                  )}
+
+                  <ViewModeToggle
+                    value={deckCardView}
+                    onChange={setDeckCardView}
+                    ariaLabel="Decklist view layout"
+                  />
+                </div>
               </div>
             </div>
           </Card>
+
+          {/* Drag-and-Drop Drop Target for Considering / Maybeboard */}
+          {draggedCard && (
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOverCategory("__considering__");
+              }}
+              onDragLeave={() => setDragOverCategory((prev) => (prev === "__considering__" ? null : prev))}
+              onDrop={(e) => {
+                e.preventDefault();
+                const dropped = draggedCard;
+                setDraggedCard(null);
+                setDragOverCategory(null);
+                if (dropped) onMoveToConsidering?.(dropped);
+              }}
+              className={cn(
+                "flex items-center justify-center gap-2 rounded-lg border-2 border-dashed px-4 py-2.5 text-xs font-medium transition-colors",
+                dragOverCategory === "__considering__"
+                  ? "border-amber-500 bg-amber-500/15 text-amber-800 dark:text-amber-200"
+                  : "border-border bg-muted/40 text-muted-foreground"
+              )}
+            >
+              <ArrowRightToLine className="size-3.5" />
+              <span>
+                Drop <strong>{draggedCard.name}</strong> here to move to <strong>Considering / Saved</strong>
+                {groupBy === "tag" ? " — or drop onto any category card below to re-tag it." : "."}
+              </span>
+            </div>
+          )}
 
           {!deckCards ? (
             <Card className="p-8 text-center text-sm text-muted-foreground">
@@ -3391,8 +3632,43 @@ export function DeckGapsView({
             </Card>
           ) : deckCardView === "list" ? (
             <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
-              {groupedDeckSections.sections.map((sec) => (
-                <Card key={sec.title}>
+              {groupedDeckSections.sections.map((sec) => {
+                const draggedIsLand = Boolean(
+                  draggedCard && (draggedCard.type_line || "").split(" // ")[0].includes("Land")
+                );
+                const canAcceptCategoryDrop =
+                  groupBy === "tag" &&
+                  sec.title !== "Commanders" &&
+                  (sec.title !== "Lands" || draggedIsLand) &&
+                  Boolean(draggedCard);
+                const isDropActive = canAcceptCategoryDrop && dragOverCategory === sec.title;
+                return (
+                <Card
+                  key={sec.title}
+                  onDragOver={(e) => {
+                    if (!canAcceptCategoryDrop) return;
+                    e.preventDefault();
+                    setDragOverCategory(sec.title);
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDragOverCategory((prev) => (prev === sec.title ? null : prev));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!canAcceptCategoryDrop || !draggedCard) return;
+                    e.preventDefault();
+                    const nm = draggedCard.name;
+                    setDraggedCard(null);
+                    setDragOverCategory(null);
+                    // Tag as #Core when dropped on "Synergy & Core" so auto-tagged cards actually move here!
+                    onSetCardTag(nm, sec.title === "Synergy & Core" ? "Core" : sec.title);
+                  }}
+                  className={cn(
+                    "transition-shadow",
+                    isDropActive && "border-primary ring-2 ring-primary/50"
+                  )}
+                >
                   <CardHeader className="flex flex-row items-center justify-between space-y-0 px-4 py-2.5">
                     <CardTitle className="text-sm font-semibold">{sec.title}</CardTitle>
                     <Badge variant="secondary" className="font-mono text-[11px]">
@@ -3404,6 +3680,10 @@ export function DeckGapsView({
                       const flatIdx = groupedDeckSections.flatCards.findIndex((c) => c.name === entry.card.name);
                       const mdfc = isMdfcLand(entry.card);
                       const isCmdr = commanderKeySet.has(cardKey(entry.card.name));
+                      const isBasic = /basic land/i.test(entry.card.type_line || "");
+                      const haveCopies = deckOwnership.hasCollection ? ownedQty(collection, entry.card.name) : 0;
+                      const isFullyOwned = deckOwnership.hasCollection && (isBasic || haveCopies >= entry.qty);
+                      const isPartialOwned = deckOwnership.hasCollection && !isBasic && haveCopies > 0 && haveCopies < entry.qty;
                       const isOffColor =
                         !isCmdr &&
                         Boolean(rep.color_identity) &&
@@ -3415,6 +3695,18 @@ export function DeckGapsView({
                         <div key={entry.card.name}>
                           {rowIdx > 0 && <Separator className="bg-border/50" />}
                           <div
+                            draggable={!isCmdr}
+                            onDragStart={(e) => {
+                              if (isCmdr) return;
+                              preview?.hidePreview();
+                              setDraggedCard(entry.card);
+                              e.dataTransfer.effectAllowed = "move";
+                              e.dataTransfer.setData("text/plain", entry.card.name);
+                            }}
+                            onDragEnd={() => {
+                              setDraggedCard(null);
+                              setDragOverCategory(null);
+                            }}
                             onPointerEnter={(e) => {
                               if (e.pointerType !== "touch") {
                                 const rowRect = e.currentTarget.getBoundingClientRect();
@@ -3428,7 +3720,10 @@ export function DeckGapsView({
                               }
                             }}
                             onPointerLeave={() => preview?.hidePreview()}
-                            className="group relative my-0.5 flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-muted/70"
+                            className={cn(
+                              "group relative my-0.5 flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-muted/70",
+                              !isCmdr && "cursor-grab active:cursor-grabbing"
+                            )}
                           >
                             <button
                               type="button"
@@ -3438,10 +3733,29 @@ export function DeckGapsView({
                               }}
                               className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none"
                             >
+                              {!isCmdr && groupBy === "tag" && (
+                                <GripVertical className="size-3 shrink-0 text-muted-foreground/35 transition-colors group-hover:text-muted-foreground" />
+                              )}
                               {entry.qty > 1 && (
                                 <span className="font-mono font-semibold text-muted-foreground">{entry.qty}×</span>
                               )}
                               <span className="truncate font-medium text-foreground">{entry.card.name}</span>
+                              {isFullyOwned && (
+                                <span
+                                  title={isBasic ? "Basic land (assumed owned)" : `Owned (${haveCopies} in collection)`}
+                                  className="shrink-0 font-mono text-[10px] font-bold text-emerald-600 dark:text-emerald-400"
+                                >
+                                  ✓
+                                </span>
+                              )}
+                              {isPartialOwned && (
+                                <span
+                                  title={`Own ${haveCopies} of ${entry.qty} copies needed`}
+                                  className="shrink-0 font-mono text-[10px] font-semibold text-amber-600 dark:text-amber-400"
+                                >
+                                  {haveCopies}/{entry.qty}
+                                </span>
+                              )}
                               {isOffColor && (
                                 <CardSignalBadge
                                   tone="gameChanger"
@@ -3533,6 +3847,23 @@ export function DeckGapsView({
                                   onOpenStart={() => preview?.hidePreview()}
                                 />
                               )}
+                              {!isCmdr && onMoveToConsidering && (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="xs"
+                                  title={`Move ${entry.card.name} out of the 99 into Considering / Saved`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    preview?.hidePreview();
+                                    onMoveToConsidering(entry.card);
+                                  }}
+                                  className="h-6 gap-1 px-1.5 text-[11px] font-medium text-muted-foreground hover:bg-amber-500/15 hover:text-amber-600 dark:hover:text-amber-400"
+                                >
+                                  <ArrowRightToLine className="size-3" />
+                                  <span className="hidden xl:inline">Considering</span>
+                                </Button>
+                              )}
                               {!isCmdr && (entry.card.type_line.includes("Basic Land") || entry.qty > 1) && (
                                 <Button
                                   type="button"
@@ -3565,7 +3896,8 @@ export function DeckGapsView({
                     })}
                   </CardContent>
                 </Card>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="space-y-6">
@@ -3942,6 +4274,20 @@ export function DeckGapsView({
                                 </Button>
                               )}
                             </div>
+                            {c.id && (
+                              <ComboStepsDrawer
+                                comboId={c.id}
+                                open={expandedComboIds.has(c.id)}
+                                onToggle={() => {
+                                  setExpandedComboIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(c.id)) next.delete(c.id);
+                                    else next.add(c.id);
+                                    return next;
+                                  });
+                                }}
+                              />
+                            )}
                           </div>
                         ))}
                       </div>

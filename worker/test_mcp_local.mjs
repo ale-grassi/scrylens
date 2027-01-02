@@ -427,7 +427,7 @@ const typoSwap = await (
 assert.equal(typoSwap.result.isError, false);
 assert.equal(typoSwap.result.structuredContent.swaps[0].add.name, "Sol Ring");
 
-// New REST endpoints: /api/cuts, /api/upgrade, /api/skeleton
+// New REST endpoints: /api/cuts, /api/upgrade, /api/skeleton, /api/combo-detail validation
 const apiCuts = await (await callApi("POST", "/api/cuts", { deck: sampleDeck, limit: 5 })).json();
 assert.ok(Array.isArray(apiCuts.top_cuts));
 const apiUpgrade = await (await callApi("POST", "/api/upgrade", { deck: sampleDeck, per_gap: 3, top: 5 })).json();
@@ -437,5 +437,45 @@ const apiSkel = await (
 ).json();
 assert.equal(apiSkel.total_cards, 100);
 assert.ok(apiSkel.deck_text.includes("Kaalia of the Vast"));
+
+// /api/combo-detail must reject malformed/SSRF IDs with 400
+for (const badId of ["", "../etc/passwd", "123?foo=bar", "abc-123", "1---2"]) {
+  const badComboResp = await callApi("GET", `/api/combo-detail?id=${encodeURIComponent(badId)}`);
+  assert.equal(badComboResp.status, 400, `Expected 400 for malformed combo id '${badId}'`);
+}
+
+// New WASM Scryfall power-user filters: multi-keyword, -kw, any_type_terms, is_mdfc, is_partner
+const powerSearch = await (
+  await callApi("POST", "/api/discover", {
+    any_type_terms: [["angel", "demon"]],
+    keywords: ["flying", "vigilance"],
+    top: 10,
+  })
+).json();
+assert.ok(powerSearch.top.length > 0, "Expected multi-keyword flying+vigilance angel/demon results");
+for (const c of powerSearch.top) {
+  assert.ok(
+    /angel|demon/i.test(c.type_line || ""),
+    `Card '${c.name}' violated any_type_terms angel|demon: ${c.type_line}`
+  );
+}
+const noFlySearch = await (
+  await callApi("POST", "/api/discover", {
+    any_type_terms: [["angel"]],
+    not_keywords: ["flying"],
+    top: 20,
+  })
+).json();
+assert.ok(!noFlySearch.top.some((c) => c.name === "Baneslayer Angel"), "-kw:flying must exclude Baneslayer Angel");
+
+const mdfcSearch = await (
+  await callApi("POST", "/api/discover", { is_mdfc: true, exclude_lands: false, top: 50 })
+).json();
+assert.ok(mdfcSearch.total_matches >= 85, `Expected >=85 total MDFCs including spell//spell MDFCs, got ${mdfcSearch.total_matches}`);
+
+const partnerSearch = await (
+  await callApi("POST", "/api/discover", { is_partner: true, top: 50 })
+).json();
+assert.ok(partnerSearch.total_matches >= 200, `Expected >=200 partner/friends-forever/companion cards, got ${partnerSearch.total_matches}`);
 
 console.log("ALL WORKER MCP + MCP-APPS + PROMPTS + CUTS + UPGRADE + SKELETON + HTTP + MEMORY + BRACKET + STRICT-FILTER TESTS PASSED!");

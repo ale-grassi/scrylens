@@ -307,6 +307,17 @@ export interface SearchState {
   rarities: string[];
   notRarities: string[];
   notOracle: string[];
+  anyOracle: string[][];
+  keywords: string[];
+  notKeywords: string[];
+  sets: string[];
+  notSets: string[];
+  isCommander: boolean | null;
+  isPartner: boolean | null;
+  isMdfc: boolean | null;
+  isDfc: boolean | null;
+  isTransform: boolean | null;
+  isReprint: boolean | null;
   powerMin: string;
   powerMax: string;
   toughMin: string;
@@ -315,6 +326,7 @@ export interface SearchState {
   notTypes: string[];
   typeTerms: string[];
   notTypeTerms: string[];
+  anyTypeTerms: string[][];
   trig: string;
   releasedAfter: string;
   releasedBefore: string;

@@ -374,3 +374,303 @@ export function formatEdhrecBadge(synergy?: number | null, numDecks?: number | n
   }
   return bits.join(" · ");
 }
+
+export interface EdhrecAverageDeckCard {
+  name: string;
+  qty: number;
+  category?: string;
+}
+
+export interface EdhrecAverageDeckData {
+  slug: string;
+  url: string;
+  numDecks: number;
+  cards: EdhrecAverageDeckCard[];
+}
+
+export interface EdhrecCommanderEntry {
+  name: string;
+  numDecks: number;
+  rank: number;
+  sanitized: string;
+  url: string;
+  imageUrl?: string;
+}
+
+export const EDHREC_COLOR_FILTERS: Array<{ slug: string; label: string; colors: string }> = [
+  { slug: "year", label: "Top Overall", colors: "" },
+  { slug: "mono-white", label: "Mono W", colors: "W" },
+  { slug: "mono-blue", label: "Mono U", colors: "U" },
+  { slug: "mono-black", label: "Mono B", colors: "B" },
+  { slug: "mono-red", label: "Mono R", colors: "R" },
+  { slug: "mono-green", label: "Mono G", colors: "G" },
+  { slug: "azorius", label: "Azorius", colors: "WU" },
+  { slug: "dimir", label: "Dimir", colors: "UB" },
+  { slug: "rakdos", label: "Rakdos", colors: "BR" },
+  { slug: "gruul", label: "Gruul", colors: "RG" },
+  { slug: "selesnya", label: "Selesnya", colors: "GW" },
+  { slug: "orzhov", label: "Orzhov", colors: "WB" },
+  { slug: "izzet", label: "Izzet", colors: "UR" },
+  { slug: "golgari", label: "Golgari", colors: "BG" },
+  { slug: "boros", label: "Boros", colors: "RW" },
+  { slug: "simic", label: "Simic", colors: "GU" },
+  { slug: "esper", label: "Esper", colors: "WUB" },
+  { slug: "grixis", label: "Grixis", colors: "UBR" },
+  { slug: "jund", label: "Jund", colors: "BRG" },
+  { slug: "naya", label: "Naya", colors: "RGW" },
+  { slug: "bant", label: "Bant", colors: "GWU" },
+  { slug: "abzan", label: "Abzan", colors: "WBG" },
+  { slug: "jeskai", label: "Jeskai", colors: "URW" },
+  { slug: "sultai", label: "Sultai", colors: "BGU" },
+  { slug: "mardu", label: "Mardu", colors: "RWB" },
+  { slug: "temur", label: "Temur", colors: "GUR" },
+  { slug: "five-color", label: "5-Color", colors: "WUBRG" },
+  { slug: "colorless", label: "Colorless", colors: "C" },
+];
+
+export const EDHREC_POPULAR_THEMES: Array<{ slug: string; label: string }> = [
+  { slug: "tokens", label: "Tokens" },
+  { slug: "aristocrats", label: "Aristocrats" },
+  { slug: "spellslinger", label: "Spellslinger" },
+  { slug: "plus-1-plus-1-counters", label: "+1/+1 Counters" },
+  { slug: "reanimator", label: "Reanimator" },
+  { slug: "artifacts", label: "Artifacts" },
+  { slug: "enchantress", label: "Enchantress" },
+  { slug: "landfall", label: "Landfall" },
+  { slug: "blink", label: "Blink" },
+  { slug: "voltron", label: "Voltron" },
+  { slug: "wheels", label: "Wheels" },
+  { slug: "lifegain", label: "Lifegain" },
+  { slug: "treasure", label: "Treasure" },
+  { slug: "graveyard", label: "Graveyard" },
+  { slug: "group-hug", label: "Group Hug" },
+  { slug: "stax", label: "Stax" },
+];
+
+const VALID_COLOR_SLUGS = new Set(EDHREC_COLOR_FILTERS.map((c) => c.slug));
+const AVG_DECK_CACHE_PREFIX = "scrylens-edhrec-avg-v1:";
+const DIR_CACHE_PREFIX = "scrylens-edhrec-dir-v1:";
+
+/**
+ * Fetch the EDHREC Average Deck for a commander or partner pair (cached 30m in sessionStorage).
+ */
+export async function fetchEdhrecAverageDeck(
+  commanders: string[],
+  signal?: AbortSignal
+): Promise<EdhrecAverageDeckData> {
+  const clean = commanders.map((c) => c.trim()).filter(Boolean);
+  if (!clean.length) throw new Error("No commander detected to compare against EDHREC.");
+
+  const rawSpec = clean.length >= 2 ? `${clean[0]} + ${clean[1]}` : clean[0];
+  const { candidates, pairKey } = resolveEdhrecCandidates(rawSpec);
+  const slugs = candidates
+    .map((p) => p.replace(/^commanders\//, ""))
+    .filter((s) => /^[a-z0-9-]+$/.test(s));
+  if (!slugs.length) throw new Error("Could not build an EDHREC slug for this commander.");
+
+  let lastErr: Error | null = null;
+  for (const slug of slugs) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const cacheKey = `${AVG_DECK_CACHE_PREFIX}${slug}`;
+    try {
+      const cachedRaw = sessionStorage.getItem(cacheKey);
+      if (cachedRaw) {
+        const parsed = JSON.parse(cachedRaw) as { ts: number; data: EdhrecAverageDeckData };
+        if (parsed && Date.now() - parsed.ts < MEM_TTL_MS && parsed.data?.cards?.length) {
+          return parsed.data;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    try {
+      const res = await fetchJsonWithTimeout(
+        `https://json.edhrec.com/pages/average-decks/${slug}.json`,
+        signal
+      );
+      if (!res.data) {
+        lastErr = new Error(`No EDHREC average deck found for "${slug}" (HTTP ${res.status}).`);
+        continue;
+      }
+
+      // Follow redirect if EDHREC prefers reversed partner order
+      let payload = res.data;
+      let resolvedSlug = slug;
+      if (typeof payload.redirect === "string" && payload.redirect.trim()) {
+        const redirSlug = payload.redirect
+          .trim()
+          .replace(/^\/+/, "")
+          .replace(/^average-decks\//, "")
+          .replace(/\/+$/, "")
+          .toLowerCase();
+        if (/^[a-z0-9-]+$/.test(redirSlug) && redirSlug !== slug) {
+          const r2 = await fetchJsonWithTimeout(
+            `https://json.edhrec.com/pages/average-decks/${redirSlug}.json`,
+            signal
+          );
+          if (r2.data) {
+            payload = r2.data;
+            resolvedSlug = redirSlug;
+          }
+        }
+      }
+
+      const cardsMap = new Map<string, EdhrecAverageDeckCard>();
+      const rawDeck = payload.deck;
+      if (Array.isArray(rawDeck)) {
+        for (const line of rawDeck) {
+          if (typeof line !== "string") continue;
+          const m = line.trim().match(/^(\d+)\s+(.+)$/);
+          const qty = m ? Math.max(1, Number(m[1])) : 1;
+          const name = (m ? m[2] : line).trim();
+          if (!name) continue;
+          const prev = cardsMap.get(name.toLowerCase());
+          if (prev) prev.qty += qty;
+          else cardsMap.set(name.toLowerCase(), { name, qty });
+        }
+      }
+
+      // Enrich categories / fallback if deck array missing
+      const container = payload.container as Record<string, unknown> | undefined;
+      const jsonDict = container?.json_dict as Record<string, unknown> | undefined;
+      const cardlists = jsonDict?.cardlists;
+      if (Array.isArray(cardlists)) {
+        for (const cl of cardlists) {
+          if (!cl || typeof cl !== "object") continue;
+          const header = String((cl as Record<string, unknown>).header || "");
+          const cardviews = (cl as Record<string, unknown>).cardviews;
+          if (!Array.isArray(cardviews)) continue;
+          for (const cv of cardviews) {
+            if (!cv || typeof cv !== "object") continue;
+            const nm = String((cv as Record<string, unknown>).name || "").trim();
+            if (!nm) continue;
+            const k = nm.toLowerCase();
+            const existing = cardsMap.get(k);
+            if (existing) {
+              if (!existing.category && header) existing.category = header;
+            } else {
+              cardsMap.set(k, { name: nm, qty: 1, category: header || undefined });
+            }
+          }
+        }
+      }
+
+      const cards = Array.from(cardsMap.values());
+      if (cards.length === 0) {
+        lastErr = new Error(`EDHREC average deck for "${resolvedSlug}" had no cards.`);
+        continue;
+      }
+      const numDecks = Number(
+        (jsonDict?.card as Record<string, unknown> | undefined)?.num_decks ??
+          payload.num_decks_avg ??
+          0
+      );
+      const result: EdhrecAverageDeckData = {
+        slug: resolvedSlug,
+        url: `https://edhrec.com/average-decks/${resolvedSlug}`,
+        numDecks: Number.isFinite(numDecks) ? numDecks : 0,
+        cards,
+      };
+      if (pairKey) saveSlugMapping(pairKey, `commanders/${resolvedSlug}`);
+      try {
+        sessionStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), data: result }));
+      } catch {
+        // ignore quota
+      }
+      return result;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError" && signal?.aborted) throw err;
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  throw lastErr || new Error("Could not load EDHREC average deck.");
+}
+
+/**
+ * Fetch popular Commanders from EDHREC directory (top overall or filtered by color identity).
+ */
+export async function fetchEdhrecCommandersDirectory(
+  colorSlug = "year",
+  signal?: AbortSignal
+): Promise<EdhrecCommanderEntry[]> {
+  const safeSlug = VALID_COLOR_SLUGS.has(colorSlug) ? colorSlug : "year";
+  const cacheKey = `${DIR_CACHE_PREFIX}${safeSlug}`;
+  try {
+    const cachedRaw = sessionStorage.getItem(cacheKey);
+    if (cachedRaw) {
+      const parsed = JSON.parse(cachedRaw) as { ts: number; data: EdhrecCommanderEntry[] };
+      if (parsed && Date.now() - parsed.ts < MEM_TTL_MS && Array.isArray(parsed.data) && parsed.data.length) {
+        return parsed.data;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  const res = await fetchJsonWithTimeout(
+    `https://json.edhrec.com/pages/commanders/${safeSlug}.json`,
+    signal
+  );
+  if (!res.data) {
+    throw new Error(`Could not load EDHREC commander directory (HTTP ${res.status}).`);
+  }
+  let payload = res.data;
+  if (typeof payload.redirect === "string" && payload.redirect.trim()) {
+    const redirSlug = payload.redirect
+      .trim()
+      .replace(/^\/+/, "")
+      .replace(/^commanders\//, "")
+      .replace(/\/+$/, "")
+      .toLowerCase();
+    if (/^[a-z0-9-]+$/.test(redirSlug) && redirSlug !== safeSlug) {
+      const r2 = await fetchJsonWithTimeout(
+        `https://json.edhrec.com/pages/commanders/${redirSlug}.json`,
+        signal
+      );
+      if (r2.data) payload = r2.data;
+    }
+  }
+  const container = payload.container as Record<string, unknown> | undefined;
+  const jsonDict = container?.json_dict as Record<string, unknown> | undefined;
+  const cardlists = jsonDict?.cardlists;
+  const out: EdhrecCommanderEntry[] = [];
+  if (Array.isArray(cardlists)) {
+    for (const cl of cardlists) {
+      if (!cl || typeof cl !== "object") continue;
+      const cardviews = (cl as Record<string, unknown>).cardviews;
+      if (!Array.isArray(cardviews)) continue;
+      for (const cv of cardviews) {
+        if (!cv || typeof cv !== "object") continue;
+        const obj = cv as Record<string, unknown>;
+        const name = String(obj.name || "").trim();
+        if (!name) continue;
+        const sanitized = String(obj.sanitized || slugifyCardName(name));
+        const imgArr = Array.isArray(obj.image_uris) ? obj.image_uris : [];
+        const firstImg = imgArr[0] as Record<string, unknown> | undefined;
+        const imageUrl =
+          typeof firstImg?.art_crop === "string"
+            ? firstImg.art_crop
+            : typeof firstImg?.normal === "string"
+            ? firstImg.normal
+            : undefined;
+        out.push({
+          name,
+          numDecks: Number(obj.num_decks || 0) || 0,
+          rank: Number(obj.rank || out.length + 1) || out.length + 1,
+          sanitized,
+          url: `https://edhrec.com/commanders/${sanitized}`,
+          imageUrl,
+        });
+        if (out.length >= 36) break;
+      }
+      if (out.length > 0) break;
+    }
+  }
+  try {
+    sessionStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), data: out }));
+  } catch {
+    // ignore quota
+  }
+  return out;
+}

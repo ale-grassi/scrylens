@@ -609,7 +609,15 @@ export class ScrylensWasmEngine {
     if (typeof betaK === "number" && payload.synergy_beta_k === undefined) {
       payload.synergy_beta_k = betaK;
     }
-    return this.callJson("discover", payload);
+    const hasRankChannel = Boolean(
+      (typeof payload.concept === "string" && payload.concept.trim()) ||
+        (Array.isArray(payload.tags) && payload.tags.length > 0) ||
+        (Array.isArray(payload.any_tags) && payload.any_tags.length > 0) ||
+        (Array.isArray(payload.like) && payload.like.length > 0) ||
+        (typeof payload.for_deck_text === "string" && payload.for_deck_text.trim()) ||
+        (Array.isArray(payload.edhrec) && payload.edhrec.length > 0)
+    );
+    return this.callJson(hasRankChannel ? "discover" : "find", payload);
   }
 
   public async find(

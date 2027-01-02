@@ -12,9 +12,9 @@ use crate::lexicon::{
 };
 use crate::pack::{
     base_name, format_ci, format_date, format_produced_mana, format_rarity, format_uuid, Pack,
-    FLAG_GC, FLAG_IS_LAND, FLAG_NEW_RELEASE, FLAG_REPRINT, FLAG_SINGLE_CMDR, FLAG_SLEEPER,
-    TRIG_ANY, TRIG_CHOOSE_BG, TRIG_DOCTORS_COMPANION, TRIG_GENERIC_PARTNER, TRIG_IS_DOCTOR,
-    TRIG_LEGENDARY_BG, TRIG_OPPONENT, TRIG_YOU,
+    FLAG_GC, FLAG_HAS_BACK_IMAGE, FLAG_IS_LAND, FLAG_MDFC_LAND, FLAG_NEW_RELEASE, FLAG_REPRINT,
+    FLAG_SINGLE_CMDR, FLAG_SLEEPER, TRIG_ANY, TRIG_CHOOSE_BG, TRIG_DOCTORS_COMPANION,
+    TRIG_GENERIC_PARTNER, TRIG_IS_DOCTOR, TRIG_LEGENDARY_BG, TRIG_OPPONENT, TRIG_YOU,
 };
 use crate::text::{bm25_raw_tokens, keep_bm25_token, parse_color_identity_bits};
 use serde::{Deserialize, Serialize};
@@ -59,7 +59,18 @@ pub struct QueryRequest {
     pub rarities: Option<Vec<String>>,
     pub not_rarities: Option<Vec<String>>,
     pub not_oracle_contains: Option<Vec<String>>,
+    pub any_oracle_contains: Option<Vec<Vec<String>>>,
     pub commander_only: Option<bool>,
+    pub is_commander: Option<bool>,
+    pub is_partner: Option<bool>,
+    pub is_mdfc: Option<bool>,
+    pub is_dfc: Option<bool>,
+    pub is_transform: Option<bool>,
+    pub is_reprint: Option<bool>,
+    pub keywords: Option<Vec<String>>,
+    pub not_keywords: Option<Vec<String>>,
+    pub sets: Option<Vec<String>>,
+    pub not_sets: Option<Vec<String>>,
     pub power_min: Option<f32>,
     pub power_max: Option<f32>,
     pub toughness_min: Option<f32>,
@@ -68,6 +79,7 @@ pub struct QueryRequest {
     pub not_types: Option<Vec<String>>,
     pub type_terms: Option<Vec<String>>,
     pub not_type_terms: Option<Vec<String>>,
+    pub any_type_terms: Option<Vec<Vec<String>>>,
     pub trigger_subject: Option<String>,
     pub released_after: Option<String>,
     pub released_before: Option<String>,
@@ -179,9 +191,21 @@ fn type_line_has_word(type_line_lower: &str, term: &str) -> bool {
     if t.is_empty() {
         return true;
     }
-    type_line_lower
+    let words: Vec<&str> = type_line_lower
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
-        .any(|tok| tok == t)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if t.contains(' ') {
+        let needle: Vec<&str> = t
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .collect();
+        if needle.is_empty() || needle.len() > words.len() {
+            return false;
+        }
+        return words.windows(needle.len()).any(|w| w == needle.as_slice());
+    }
+    words.iter().any(|&tok| tok == t)
 }
 
 fn matches_type(type_line: &str, want: &[String]) -> bool {
@@ -806,6 +830,64 @@ fn build_mask(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    let any_oracle_groups: Vec<Vec<String>> = req
+        .any_oracle_contains
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|grp| {
+            grp.iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|g| !g.is_empty())
+        .collect();
+    let req_keywords: Vec<String> = req
+        .keywords
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let not_keywords: Vec<String> = req
+        .not_keywords
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let req_sets: Vec<String> = req
+        .sets
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let not_sets: Vec<String> = req
+        .not_sets
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let any_type_groups: Vec<Vec<String>> = req
+        .any_type_terms
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|grp| {
+            grp.iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|g| !g.is_empty())
+        .collect();
 
     let name_sub = req
         .name_contains
@@ -866,9 +948,96 @@ fn build_mask(
             }
         }
         let fl = pack.flags[i];
-        if commander_only && (fl & FLAG_SINGLE_CMDR == 0) && (pack.trig_bits[i] & partner_mask == 0) {
+        let is_cmdr_eligible =
+            (fl & FLAG_SINGLE_CMDR != 0) || (pack.trig_bits[i] & partner_mask != 0);
+        if commander_only && !is_cmdr_eligible {
             mask[i] = false;
             continue;
+        }
+        if let Some(want_cmdr) = req.is_commander {
+            if is_cmdr_eligible != want_cmdr {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(want_partner) = req.is_partner {
+            let mut has_partner = (pack.trig_bits[i] & partner_mask) != 0;
+            if !has_partner {
+                let kw_l = pack.keywords.get(i).to_ascii_lowercase();
+                has_partner = kw_l
+                    .split([',', ';'])
+                    .map(str::trim)
+                    .any(|k| {
+                        k == "partner"
+                            || k == "partner with"
+                            || k == "friends forever"
+                            || k == "doctor's companion"
+                            || k == "choose a background"
+                    });
+            }
+            if !has_partner {
+                let ol = pack.oracles.get(i).to_ascii_lowercase();
+                has_partner = ol.contains("partner with ")
+                    || ol.contains("partner—")
+                    || ol.contains("friends forever");
+            }
+            if has_partner != want_partner {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(want_mdfc) = req.is_mdfc {
+            let has_mdfc =
+                (fl & FLAG_MDFC_LAND) != 0 || pack.layout_labels.get(i) == "modal_dfc";
+            if has_mdfc != want_mdfc {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(want_transform) = req.is_transform {
+            let has_transform = pack.layout_labels.get(i) == "transform";
+            if has_transform != want_transform {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(want_dfc) = req.is_dfc {
+            let has_dfc = (fl & FLAG_HAS_BACK_IMAGE) != 0;
+            if has_dfc != want_dfc {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if let Some(want_reprint) = req.is_reprint {
+            let has_reprint = (fl & FLAG_REPRINT) != 0;
+            if has_reprint != want_reprint {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if !req_sets.is_empty() || !not_sets.is_empty() {
+            let scode = pack.sets.get(i).to_ascii_lowercase();
+            if (!req_sets.is_empty() && !req_sets.iter().any(|s| s == &scode))
+                || (!not_sets.is_empty() && not_sets.iter().any(|s| s == &scode))
+            {
+                mask[i] = false;
+                continue;
+            }
+        }
+        if !req_keywords.is_empty() || !not_keywords.is_empty() {
+            let kw_raw = pack.keywords.get(i).to_ascii_lowercase();
+            let has_kw = |want: &str| {
+                kw_raw
+                    .split([',', ';'])
+                    .map(str::trim)
+                    .any(|k| k == want)
+            };
+            if (!req_keywords.is_empty() && !req_keywords.iter().all(|k| has_kw(k)))
+                || (!not_keywords.is_empty() && not_keywords.iter().any(|k| has_kw(k)))
+            {
+                mask[i] = false;
+                continue;
+            }
         }
         if no_gc && ((fl & FLAG_GC != 0) || is_permanent_fast_mana_gc(pack.names.get(i))) {
             mask[i] = false;
@@ -912,9 +1081,16 @@ fn build_mask(
                 continue;
             }
         }
-        if !not_oracle_phrases.is_empty() {
+        if !not_oracle_phrases.is_empty() || !any_oracle_groups.is_empty() {
             let olow = pack.oracles.get(i).to_ascii_lowercase();
             if not_oracle_phrases.iter().any(|p| olow.contains(p.as_str())) {
+                mask[i] = false;
+                continue;
+            }
+            if !any_oracle_groups
+                .iter()
+                .all(|grp| grp.iter().any(|p| olow.contains(p.as_str())))
+            {
                 mask[i] = false;
                 continue;
             }
@@ -984,6 +1160,7 @@ fn build_mask(
         }
         if req.type_terms.as_ref().is_some_and(|v| !v.is_empty())
             || req.not_type_terms.as_ref().is_some_and(|v| !v.is_empty())
+            || !any_type_groups.is_empty()
         {
             let tl_low = pack.type_lines.get(i).to_ascii_lowercase();
             if let Some(terms) = &req.type_terms {
@@ -997,6 +1174,13 @@ fn build_mask(
                     mask[i] = false;
                     continue;
                 }
+            }
+            if !any_type_groups
+                .iter()
+                .all(|grp| grp.iter().any(|t| type_line_has_word(&tl_low, t)))
+            {
+                mask[i] = false;
+                continue;
             }
         }
         if let Some(sub) = &name_sub {

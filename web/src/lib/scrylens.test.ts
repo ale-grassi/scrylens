@@ -16,6 +16,21 @@ import {
   upsertSavedDeck,
 } from "./deckLibrary";
 import { parseUnifiedQuery } from "./querySyntax";
+import {
+  isCardOwned,
+  mergeCollections,
+  ownedQty,
+  parseCollectionText,
+} from "./collection";
+import {
+  deleteDeckSnapshot,
+  exportWorkspaceBackupJson,
+  importWorkspaceBackupJson,
+  listDeckSnapshots,
+  loadDeckPrimer,
+  saveDeckPrimer,
+  saveDeckSnapshot,
+} from "./deckExtras";
 import type { CardHit, CommittedDeck, SearchState } from "./types";
 
 function makeHit(overrides: Partial<CardHit> & { name: string }): CardHit {
@@ -71,6 +86,100 @@ describe("querySyntax regressions", () => {
     const parsed = parseUnifiedQuery("-is:anycombo", SEARCH_DEFAULTS);
     expect(parsed.noAllCombos).toBe(true);
   });
+
+  it("parses parenthesized OR groups, negated OR, quoted multi-word types, keywords, sets, and is: flags", () => {
+    const parsed = parseUnifiedQuery(
+      '(t:"time lord" OR t:demon) -(t:elf OR t:goblin) (o:"one or more" OR o:"treasure") kw:flying -kw:defender e:mh3 -set:sld -is:commander is:partner is:mdfc is:dfc is:transform -is:reprint',
+      SEARCH_DEFAULTS
+    );
+    expect(parsed.anyTypeTerms).toEqual([["time lord", "demon"]]);
+    expect(parsed.notTypeTerms).toEqual(["elf", "goblin"]);
+    expect(parsed.anyOracle).toEqual([["one or more", "treasure"]]);
+    expect(parsed.keywords).toEqual(["flying"]);
+    expect(parsed.notKeywords).toEqual(["defender"]);
+    expect(parsed.sets).toEqual(["mh3"]);
+    expect(parsed.notSets).toEqual(["sld"]);
+    expect(parsed.isCommander).toBe(false);
+    expect(parsed.isPartner).toBe(true);
+    expect(parsed.isMdfc).toBe(true);
+    expect(parsed.isDfc).toBe(true);
+    expect(parsed.isTransform).toBe(true);
+    expect(parsed.newOnly).toBe(true);
+    expect(parsed.isReprint).toBe(false);
+  });
+});
+
+describe("collection CSV parser and ownership helpers", () => {
+  it("parses ManaBox, Dragon Shield sep=, TSV, and plain-text lists cleanly", () => {
+    const manabox = [
+      "\uFEFFName,Set code,Quantity,Binder Name",
+      '"Sol Ring",CMM,3,Staples',
+      '"Swords to Plowshares",MH3,2,Removal',
+    ].join("\n");
+    const parsedMb = parseCollectionText(manabox);
+    expect(parsedMb.detectedFormat).toBe("ManaBox CSV");
+    expect(parsedMb.uniqueCount).toBe(2);
+    expect(parsedMb.totalCopies).toBe(5);
+    expect(ownedQty(parsedMb.entries, "Sol Ring")).toBe(3);
+    expect(isCardOwned(parsedMb.entries, "Swords to Plowshares")).toBe(true);
+
+    const dragonShield = [
+      "sep=,",
+      "Folder Name,Quantity,Card Name,Set Code",
+      "Main,2,Arcane Signet,CMM",
+      "Main,1,Commander's Sphere,C21",
+    ].join("\n");
+    const parsedDs = parseCollectionText(dragonShield);
+    expect(parsedDs.detectedFormat).toBe("Dragon Shield CSV");
+    expect(parsedDs.uniqueCount).toBe(2);
+    expect(ownedQty(parsedDs.entries, "Arcane Signet")).toBe(2);
+    expect(ownedQty(parsedDs.entries, "Commander's Sphere")).toBe(1);
+
+    const plain = "Commander\n1 Rhystic Study (WOT) 25 *F*\nCommander's Sphere\n";
+    const parsedPlain = parseCollectionText(plain);
+    expect(parsedPlain.uniqueCount).toBe(2);
+    expect(ownedQty(parsedPlain.entries, "Rhystic Study")).toBe(1);
+    expect(ownedQty(parsedPlain.entries, "Commander's Sphere")).toBe(1);
+
+    const merged = mergeCollections(parsedMb.entries, parsedPlain.entries);
+    expect(Object.keys(merged).length).toBe(4);
+  });
+});
+
+describe("deckExtras snapshots, primer, and workspace backup", () => {
+  const mem = new Map<string, string>();
+  beforeEach(() => {
+    mem.clear();
+    Object.defineProperty(globalThis, "localStorage", {
+      value: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => mem.set(k, v),
+        removeItem: (k: string) => mem.delete(k),
+      },
+      configurable: true,
+    });
+  });
+
+  it("saves, lists, deletes snapshots, persists primer notes, and round-trips backup JSON", () => {
+    const snaps = saveDeckSnapshot("deck-1", "v1.9 Pre-Print", "Commander\n1 Sol Ring", 100);
+    expect(snaps.length).toBe(1);
+    expect(listDeckSnapshots("deck-1")[0].name).toBe("v1.9 Pre-Print");
+
+    saveDeckPrimer("deck-1", "## Plan\nPlay [[Sol Ring]] turn 1.");
+    expect(loadDeckPrimer("deck-1")).toContain("[[Sol Ring]]");
+
+    const backup = exportWorkspaceBackupJson();
+    mem.clear();
+    expect(listDeckSnapshots("deck-1").length).toBe(0);
+    const restored = importWorkspaceBackupJson(backup);
+    expect(restored.restoredKeys).toContain("scrylens_deck_snapshots_v1");
+    expect(restored.restoredKeys).toContain("scrylens_deck_primers_v1");
+    expect(listDeckSnapshots("deck-1")[0].name).toBe("v1.9 Pre-Print");
+    expect(loadDeckPrimer("deck-1")).toContain("[[Sol Ring]]");
+
+    const afterDel = deleteDeckSnapshot("deck-1", snaps[0].id);
+    expect(afterDel.length).toBe(0);
+  });
 });
 
 describe("deckEdit & export regressions", () => {
@@ -100,10 +209,10 @@ describe("deckEdit & export regressions", () => {
     expect(diff.added.map((c) => c.name)).toEqual(["Arcane Signet"]);
   });
 
-  it("preserves secondary multi-tags in setCardTagInDeckText", () => {
-    const updated = setCardTagInDeckText(sample, "Sol Ring", "Artifact");
+  it("preserves secondary multi-tags and hyphens in setCardTagInDeckText", () => {
+    const updated = setCardTagInDeckText(sample, "Sol Ring", "Two-Drops");
     const tags = extractDeckCustomTags(updated).get("sol ring");
-    expect(tags).toEqual(["Artifact", "Fast"]);
+    expect(tags).toEqual(["Two-Drops", "Fast"]);
   });
 
   it("keeps Maybeboard separate when updating commanders", () => {

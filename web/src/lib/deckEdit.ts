@@ -7,14 +7,15 @@ export const QUICK_DECK_TAGS = [
   "Ramp",
   "Card Draw",
   "Spot Removal",
-  "Board Wipe",
-  "Counterspell",
+  "Board Wipes",
+  "Counterspells",
   "Protection",
   "Graveyard Hate",
-  "Tutor",
+  "Tutors",
+  "Token Makers",
   "Combo",
   "Finisher",
-  "Synergy",
+  "Core",
 ] as const;
 
 const SECTION_HEADER_RE =
@@ -123,7 +124,7 @@ function formatEditedCardLine(qty: number, name: string, setPart: string, tags: 
   if (setPart) bits.push(setPart);
   for (const t of tags) {
     const clean = t.trim().replace(/[#[\]]/g, "");
-    if (clean) bits.push(`#${clean.replace(/\s+/g, "-")}`);
+    if (clean) bits.push(`#${clean.replace(/\s+/g, "_")}`);
   }
   return bits.join(" ");
 }
@@ -136,7 +137,7 @@ export function extractDeckCustomTags(deckText: string): Map<string, string[]> {
     const key = cardKey(line.name);
     const existing = map.get(key) || [];
     for (const rawTag of line.tags) {
-      const display = rawTag.replace(/-/g, " ").trim();
+      const display = rawTag.replace(/_/g, " ").trim();
       if (display && !existing.some((x) => x.toLowerCase() === display.toLowerCase())) {
         existing.push(display);
       }

@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatEdhrecBadge } from "@/lib/edhrec";
+import { isCardOwned, useCollection } from "@/lib/collection";
 import { type PreferredPrint, resolveCardArt } from "@/lib/preferredPrints";
 import type { CardHit, TagItem, ViewMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -150,11 +151,12 @@ export function newReleaseTooltip(card: CardHit): string {
 export function hasCardSignalBadges(
   card: CardHit,
   inDeck: boolean,
-  opts: { qty?: number; customTag?: string; hideInDeck?: boolean } = {}
+  opts: { qty?: number; customTag?: string; hideInDeck?: boolean; isOwned?: boolean } = {}
 ): boolean {
   const edhBadge = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
   return Boolean(
     (!opts.hideInDeck && inDeck) ||
+      opts.isOwned ||
       (opts.qty && opts.qty > 1) ||
       opts.customTag ||
       card.sim != null ||
@@ -369,6 +371,8 @@ export function CardSignalBadges({
   includeSaved?: boolean;
   appearance?: "glass" | "surface";
 }) {
+  const collection = useCollection();
+  const owned = isCardOwned(collection, card.name);
   const edhBadge = formatEdhrecBadge(card.edhrec_synergy, card.edhrec_num_decks);
   const comboPartner = card.two_card_combo_with?.[0]?.split(",")[0].split(" // ")[0];
 
@@ -389,6 +393,15 @@ export function CardSignalBadges({
         <CardSignalBadge tone="inDeck" appearance={appearance} title="Already in your loaded Commander deck">
           In Deck
         </CardSignalBadge>
+      )}
+      {owned && !inDeck && (
+        <ToneBadge
+          tone="emerald"
+          appearance={appearance}
+          title="In your imported local card collection"
+        >
+          ✓ Owned
+        </ToneBadge>
       )}
       {customTag && (
         <CardSignalBadge tone="neutral" appearance={appearance} title={`Deck tag: ${customTag}`}>

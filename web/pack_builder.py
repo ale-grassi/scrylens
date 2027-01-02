@@ -279,7 +279,7 @@ def build_pack_bytes(
         stats_col.append(card_pt_loyalty(c))
         layout_labels.append(card_layout_label(c))
         sets_col.append(str(c.get("set") or ""))
-        keywords_col.append(" ".join(str(k) for k in (c.get("keywords") or [])))
+        keywords_col.append(";".join(str(k).strip() for k in (c.get("keywords") or []) if str(k).strip()))
         oracle_txt = card_oracle_text(c)
         oracles.append(oracle_txt)
 

@@ -73,6 +73,8 @@ export const QUERY_SYNTAX_EXAMPLES: SyntaxExample[] = [
   { syntax: "otag:draw-engine", description: "Require a Scryfall functional tag", group: "scryfall" },
   { syntax: "-t:land -otag:tutor", description: "Exclude lands, card types, or tags", group: "scryfall" },
   { syntax: 'o:"second card" -o:"enters tapped"', description: "Include or exclude oracle text (or o:/regex/)", group: "scryfall" },
+  { syntax: "(t:angel OR t:demon) kw:flying", description: "OR groups & keyword / canonical set filter (kw:, e:)", group: "scryfall" },
+  { syntax: "is:mdfc is:commander is:partner", description: "MDFCs, legal commanders, partners, or DFCs (is:dfc / is:transform)", group: "scryfall" },
   { syntax: "pow>=4 tou>=4", description: "Minimum creature power or toughness", group: "scryfall" },
   { syntax: "is:firstprint -is:gamechanger", description: "First printings only, no Game Changers", group: "scryfall" },
   { syntax: 'similar:"Rhystic Study"', description: "Mechanically similar cards (AI)", group: "scrylens" },
@@ -124,6 +126,34 @@ export function formatUnifiedQuery(
   for (const ntt of s.notTypeTerms || []) {
     parts.push(`-t:${quoteIfNeeded(ntt)}`);
   }
+  for (const grp of s.anyTypeTerms || []) {
+    if (grp.length === 1) parts.push(`t:${quoteIfNeeded(grp[0])}`);
+    else if (grp.length > 1) parts.push(`(${grp.map((t) => `t:${quoteIfNeeded(t)}`).join(" OR ")})`);
+  }
+  for (const kw of s.keywords || []) {
+    parts.push(`kw:${quoteIfNeeded(kw)}`);
+  }
+  for (const nkw of s.notKeywords || []) {
+    parts.push(`-kw:${quoteIfNeeded(nkw)}`);
+  }
+  for (const sc of s.sets || []) {
+    parts.push(`e:${sc.toLowerCase()}`);
+  }
+  for (const nsc of s.notSets || []) {
+    parts.push(`-e:${nsc.toLowerCase()}`);
+  }
+  if (s.isCommander === true) parts.push("is:commander");
+  else if (s.isCommander === false) parts.push("-is:commander");
+  if (s.isPartner === true) parts.push("is:partner");
+  else if (s.isPartner === false) parts.push("-is:partner");
+  if (s.isMdfc === true) parts.push("is:mdfc");
+  else if (s.isMdfc === false) parts.push("-is:mdfc");
+  if (s.isDfc === true) parts.push("is:dfc");
+  else if (s.isDfc === false) parts.push("-is:dfc");
+  if (s.isTransform === true) parts.push("is:transform");
+  else if (s.isTransform === false) parts.push("-is:transform");
+  if (s.isReprint === true) parts.push("is:reprint");
+  else if (s.isReprint === false && !s.newOnly) parts.push("-is:reprint");
   if (s.mvMin && s.mv && s.mvMin === s.mv) {
     parts.push(`mv=${s.mv}`);
   } else {
@@ -189,6 +219,10 @@ export function formatUnifiedQuery(
   }
   for (const no of s.notOracle) {
     parts.push(`-o:${quoteIfNeeded(no, true)}`);
+  }
+  for (const grp of s.anyOracle || []) {
+    if (grp.length === 1) parts.push(`o:${quoteIfNeeded(grp[0], true)}`);
+    else if (grp.length > 1) parts.push(`(${grp.map((x) => `o:${quoteIfNeeded(x, true)}`).join(" OR ")})`);
   }
   if (s.trig) {
     parts.push(`trigger:${s.trig}`);
@@ -265,9 +299,21 @@ export function parseUnifiedQuery(
     notTypes: [],
     typeTerms: [],
     notTypeTerms: [],
+    anyTypeTerms: [],
     rarities: [],
     notRarities: [],
     notOracle: [],
+    anyOracle: [],
+    keywords: [],
+    notKeywords: [],
+    sets: [],
+    notSets: [],
+    isCommander: null,
+    isPartner: null,
+    isMdfc: null,
+    isDfc: null,
+    isTransform: null,
+    isReprint: null,
     ci: base.ci,
     sort: base.sort,
     noLands: false,
@@ -280,18 +326,83 @@ export function parseUnifiedQuery(
   let src = raw.trim();
   if (!src) return next;
 
-  // 1. Extract OR tag groups: (otag:a OR otag:b OR ...)
-  src = src.replace(/\(([^()]+)\)/g, (full, inner: string) => {
-    const pieces = inner.split(/\s+OR\s+/i).map((p) => p.trim()).filter(Boolean);
-    if (pieces.length < 2) return full;
-    const tagMatches: string[] = [];
-    for (const p of pieces) {
-      const m = p.match(/^(?:otag|tag|oracletag|function):([a-z0-9_-]+)$/i);
-      if (!m) return full;
-      tagMatches.push(m[1].toLowerCase());
+  /** Split `inner` on top-level ` OR ` tokens while respecting double/single quotes. */
+  const splitOrClauses = (inner: string): string[] => {
+    const out: string[] = [];
+    let cur = "";
+    let quote: '"' | "'" | null = null;
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (quote) {
+        cur += ch;
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        cur += ch;
+        continue;
+      }
+      if (
+        (ch === " " || ch === "\t") &&
+        /^[\s]+OR[\s]+/i.test(inner.slice(i))
+      ) {
+        const m = inner.slice(i).match(/^[\s]+OR[\s]+/i)!;
+        if (cur.trim()) out.push(cur.trim());
+        cur = "";
+        i += m[0].length - 1;
+        continue;
+      }
+      cur += ch;
     }
-    next.any.push(tagMatches);
-    return " ";
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  };
+
+  // 1. Extract parenthesized OR groups (and negated `-(... OR ...)`)
+  src = src.replace(/(-?)\(([^()]+)\)/g, (full, negPrefix: string, inner: string) => {
+    const pieces = splitOrClauses(inner);
+    if (pieces.length < 2) return full;
+    const isNegGroup = negPrefix === "-";
+    // Try OR tag group
+    if (pieces.every((p) => /^(?:otag|tag|oracletag|function):([a-z0-9_-]+)$/i.test(p))) {
+      const slugs = pieces.map((p) => p.slice(p.indexOf(":") + 1).toLowerCase());
+      if (isNegGroup) {
+        for (const sl of slugs) addUnique(next.notTags, sl);
+      } else {
+        next.any.push(slugs);
+      }
+      return " ";
+    }
+    // Try OR type/subtype group (supports quoted multi-word types like t:"time lord")
+    if (pieces.every((p) => /^(?:t|type):(?:"([^"]+)"|'([^']+)'|([a-z0-9'-]{2,32}))$/i.test(p))) {
+      const terms = pieces.map((p) => unquote(p.slice(p.indexOf(":") + 1)).toLowerCase()).filter(Boolean);
+      if (terms.length >= 2) {
+        if (isNegGroup) {
+          for (const tm of terms) {
+            if (tm === "land") next.noLands = true;
+            else if (VALID_EXCLUDABLE_TYPES.has(tm)) addUnique(next.notTypes, tm);
+            else addUnique(next.notTypeTerms, tm);
+          }
+        } else {
+          next.anyTypeTerms.push(terms);
+        }
+        return " ";
+      }
+    }
+    // Try OR oracle phrase group
+    if (pieces.every((p) => /^(?:o|oracle):(?:"([^"]+)"|'([^']+)'|([^\s]+))$/i.test(p))) {
+      const phrases = pieces.map((p) => unquote(p.slice(p.indexOf(":") + 1))).filter(Boolean);
+      if (phrases.length >= 2) {
+        if (isNegGroup) {
+          for (const ph of phrases) addUnique(next.notOracle, ph);
+        } else {
+          next.anyOracle.push(phrases);
+        }
+        return " ";
+      }
+    }
+    return full;
   });
 
   // 2. Extract oracle regex: o:/pattern/ or oracle:/pattern/
@@ -309,7 +420,7 @@ export function parseUnifiedQuery(
   // 4. Extract structured operator tokens (quoted or single-token values)
   // Matches: optional `-`, key, comparator (`<=`, `>=`, `<`, `>`, `=`, `:`), and quoted or non-space value
   const opRe =
-    /(?:^|\s)(-?)(t|type|otag|tag|oracletag|function|mv|cmc|eur|usd|r|rarity|c|color|id|identity|pow|power|tou|toughness|name|n|o|oracle|is|trigger|trig|date|year|edhrec|sort|order|include)(<=|>=|<|>|=|:)(?:"([^"]+)"|'([^']+)'|([^\s]+))/gi;
+    /(?:^|\s)(-?)(t|type|otag|tag|oracletag|function|kw|keyword|e|set|edition|mv|cmc|eur|usd|r|rarity|c|color|id|identity|pow|power|tou|toughness|name|n|o|oracle|is|trigger|trig|date|year|edhrec|sort|order|include)(<=|>=|<|>|=|:)(?:"([^"]+)"|'([^']+)'|([^\s]+))/gi;
 
   src = src.replace(
     opRe,
@@ -340,7 +451,7 @@ export function parseUnifiedQuery(
               addUnique(next.notTypes, valLow);
               return " ";
             }
-            if (/^[a-z0-9'-]{2,32}$/.test(valLow)) {
+            if (/^[a-z0-9' -]{2,40}$/.test(valLow)) {
               addUnique(next.notTypeTerms, valLow);
               return " ";
             }
@@ -355,11 +466,27 @@ export function parseUnifiedQuery(
             if (valLow === "land") next.noLands = false;
             return " ";
           }
-          if (/^[a-z0-9'-]{2,32}$/.test(valLow)) {
+          if (/^[a-z0-9' -]{2,40}$/.test(valLow)) {
             addUnique(next.typeTerms, valLow);
             return " ";
           }
           return full;
+        }
+
+        case "kw":
+        case "keyword": {
+          if (isNeg) addUnique(next.notKeywords, valLow);
+          else addUnique(next.keywords, valLow);
+          return " ";
+        }
+
+        case "e":
+        case "set":
+        case "edition": {
+          if (!/^[a-z0-9]{2,8}$/i.test(valLow)) return full;
+          if (isNeg) addUnique(next.notSets, valLow);
+          else addUnique(next.sets, valLow);
+          return " ";
         }
 
         case "otag":
@@ -537,6 +664,36 @@ export function parseUnifiedQuery(
           }
           if (valLow === "lands" || valLow === "land") {
             next.noLands = isNeg;
+            return " ";
+          }
+          if (valLow === "commander" || valLow === "cmdr") {
+            next.isCommander = !isNeg;
+            return " ";
+          }
+          if (valLow === "partner") {
+            next.isPartner = !isNeg;
+            return " ";
+          }
+          if (valLow === "mdfc" || valLow === "mdfc-land") {
+            next.isMdfc = !isNeg;
+            if (!isNeg) next.noLands = false;
+            return " ";
+          }
+          if (valLow === "transform") {
+            next.isTransform = !isNeg;
+            return " ";
+          }
+          if (valLow === "dfc" || valLow === "doublefaced") {
+            next.isDfc = !isNeg;
+            return " ";
+          }
+          if (valLow === "reprint") {
+            if (isNeg) {
+              next.newOnly = true;
+              next.isReprint = false;
+            } else {
+              next.isReprint = true;
+            }
             return " ";
           }
           return full;

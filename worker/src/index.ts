@@ -39,15 +39,21 @@ const CACHEABLE_API_PATHS = new Set([
   "/api/search",
   "/api/similar",
   "/api/tags",
+  "/api/combo-detail",
   "/llms.txt",
   "/openapi.json",
 ]);
 
 function canonicalCacheUrl(url: URL): string {
+  const clean = new URL(url.origin + url.pathname);
+  if (url.pathname === "/api/combo-detail") {
+    const id = (url.searchParams.get("id") || "").trim();
+    if (id) clean.searchParams.set("id", id);
+    return clean.toString();
+  }
   const entries = [...url.searchParams.entries()].sort(([ak, av], [bk, bv]) =>
     ak === bk ? av.localeCompare(bv) : ak.localeCompare(bk)
   );
-  const clean = new URL(url.origin + url.pathname);
   for (const [k, v] of entries) clean.searchParams.append(k, v);
   return clean.toString();
 }
@@ -68,9 +74,10 @@ function getEngine(env: Env): ScrylensWasmEngine {
 
 async function proxyStaticWebAsset(request: Request, pathname: string, pagesBase: string): Promise<Response> {
   const cleanBase = pagesBase.replace(/\/+$/, "");
-  const upstreamUrl = `${cleanBase}${pathname}`;
+  const effectivePath = pathname === "/" ? "/index.html" : pathname;
+  const upstreamUrl = `${cleanBase}${effectivePath}`;
   const isImmutable = IMMUTABLE_ASSET_RE.test(pathname);
-  const edgeTtl = isImmutable ? 86400 * 30 : 300;
+  const edgeTtl = isImmutable ? 86400 * 30 : 60;
   const reqHeaders: Record<string, string> = {
     "User-Agent": "scrylens-worker/0.4 (+https://scrylens.agras.si)",
   };

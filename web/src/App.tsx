@@ -12,6 +12,7 @@ import {
   Info,
   Loader2,
   Moon,
+  PackageCheck,
   Pencil,
   Search,
   SlidersHorizontal,
@@ -50,6 +51,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AskAiDialog } from "@/components/AskAiDialog";
 import { CardDetailModal } from "@/components/CardDetailModal";
+import { CollectionDialog } from "@/components/CollectionDialog";
 import { CardGridSkeleton, CardResultsView } from "@/components/CardGrid";
 import { CardName, CardPreviewProvider } from "@/components/CardHoverPreview";
 import {
@@ -118,6 +120,13 @@ import {
   type SavedDeckEntry,
   upsertSavedDeck,
 } from "@/lib/deckLibrary";
+import {
+  CollectionContext,
+  collectionStats,
+  loadCollection,
+  saveCollection,
+  type CollectionMap,
+} from "@/lib/collection";
 import {
   loadPreferredPrints,
   persistPreferredPrints,
@@ -514,6 +523,8 @@ export function App() {
   const [theme, setTheme] = useState<"dark" | "light">(loadSavedTheme);
   const [currency, setCurrency] = useState<Currency>(loadSavedCurrency);
   const [preferredPrints, setPreferredPrints] = useState<Record<string, PreferredPrint>>(loadPreferredPrints);
+  const [collection, setCollection] = useState<CollectionMap>(loadCollection);
+  const [collectionOpen, setCollectionOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<TabId>("overview");
   const [deckEditorOpen, setDeckEditorOpen] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>(loadSavedView);
@@ -594,6 +605,10 @@ export function App() {
     }
   });
   const [savedDecks, setSavedDecks] = useState<SavedDeckEntry[]>(loadDeckLibrary);
+  const savedDecksRef = useRef<SavedDeckEntry[]>(savedDecks);
+  savedDecksRef.current = savedDecks;
+  const activeDeckIdRef = useRef<string | null>(activeDeckId);
+  activeDeckIdRef.current = activeDeckId;
   const [deckCombos, setDeckCombos] = useState<DeckCombosReport | null>(null);
   const [combosLoading, setCombosLoading] = useState(false);
   const [combosError, setCombosError] = useState("");
@@ -838,6 +853,17 @@ export function App() {
         rarities: st.rarities.length ? st.rarities : null,
         not_rarities: st.notRarities.length ? st.notRarities : null,
         not_oracle_contains: st.notOracle.length ? st.notOracle : null,
+        any_oracle_contains: st.anyOracle.length ? st.anyOracle : null,
+        keywords: st.keywords.length ? st.keywords : null,
+        not_keywords: st.notKeywords.length ? st.notKeywords : null,
+        sets: st.sets.length ? st.sets : null,
+        not_sets: st.notSets.length ? st.notSets : null,
+        is_commander: st.isCommander,
+        is_partner: st.isPartner,
+        is_mdfc: st.isMdfc,
+        is_dfc: st.isDfc,
+        is_transform: st.isTransform,
+        is_reprint: st.isReprint,
         power_min: pMinVal,
         power_max: pMaxVal,
         toughness_min: tMinVal,
@@ -846,6 +872,7 @@ export function App() {
         not_types: st.notTypes.length ? st.notTypes : null,
         type_terms: st.typeTerms.length ? st.typeTerms : null,
         not_type_terms: st.notTypeTerms.length ? st.notTypeTerms : null,
+        any_type_terms: st.anyTypeTerms.length ? st.anyTypeTerms : null,
         trigger_subject: st.trig || null,
         released_after: sanitizeIsoDate(st.releasedAfter) || null,
         released_before: sanitizeIsoDate(st.releasedBefore) || null,
@@ -881,6 +908,18 @@ export function App() {
         st.notTypes.length === 0 &&
         st.typeTerms.length === 0 &&
         st.notTypeTerms.length === 0 &&
+        st.anyTypeTerms.length === 0 &&
+        st.anyOracle.length === 0 &&
+        st.keywords.length === 0 &&
+        st.notKeywords.length === 0 &&
+        st.sets.length === 0 &&
+        st.notSets.length === 0 &&
+        st.isCommander === null &&
+        st.isPartner === null &&
+        st.isMdfc === null &&
+        st.isDfc === null &&
+        st.isTransform === null &&
+        st.isReprint === null &&
         !st.no2c &&
         !st.noAllCombos &&
         st.sort === "rrf";
@@ -1062,22 +1101,19 @@ export function App() {
           setDeckUndoStack([]);
           setDeckRedoStack([]);
         }
-        let resolvedEntryId = activeDeckId;
-        setSavedDecks((prev) => {
-          const { list, entry } = upsertSavedDeck(prev, {
-            commanders: rep.commanders,
-            colorIdentity: rep.color_identity,
-            cardCount: rep.composition.total,
-            bracketLevel: rep.bracket?.level,
-            text: finalText,
-            preferredTitle,
-            activeId: silentEdit ? activeDeckId : undefined,
-          });
-          resolvedEntryId = entry.id;
-          return list;
+        const { list: nextSavedList, entry: savedEntry } = upsertSavedDeck(savedDecksRef.current, {
+          commanders: rep.commanders,
+          colorIdentity: rep.color_identity,
+          cardCount: rep.composition.total,
+          bracketLevel: rep.bracket?.level,
+          text: finalText,
+          preferredTitle,
+          activeId: silentEdit ? activeDeckIdRef.current : undefined,
         });
-        const finalDeckId = resolvedEntryId || deckIdentityKey(rep.commanders, preferredTitle || "");
-        setActiveDeckId(finalDeckId);
+        savedDecksRef.current = nextSavedList;
+        setSavedDecks(nextSavedList);
+        activeDeckIdRef.current = savedEntry.id;
+        setActiveDeckId(savedEntry.id);
         if (normalized.maybeboard && normalized.maybeboard.length > 0 && !silentEdit) {
           for (const mbName of normalized.maybeboard.slice(0, 60)) {
             triage.setDecision({ name: mbName }, "spare", { toggleOff: false });
@@ -1994,44 +2030,133 @@ export function App() {
     });
   }, []);
 
+  const handleBatchUpdatePrints = useCallback((updates: Record<string, PreferredPrint>) => {
+    setPreferredPrints((prev) => {
+      const next = { ...prev, ...updates };
+      persistPreferredPrints(next);
+      return next;
+    });
+  }, []);
+
+  const handleResetAllPrints = useCallback(() => {
+    setPreferredPrints((prev) => {
+      const snapshot = { ...prev };
+      persistPreferredPrints({});
+      if (Object.keys(snapshot).length > 0) {
+        toast.info("Reset all custom card printings to defaults.", {
+          action: {
+            label: "Undo",
+            onClick: () => {
+              setPreferredPrints(snapshot);
+              persistPreferredPrints(snapshot);
+            },
+          },
+        });
+      }
+      return {};
+    });
+  }, []);
+
+  const handleUpdateCollection = useCallback((next: CollectionMap) => {
+    setCollection(next);
+    saveCollection(next);
+  }, []);
+
+  const handleMoveToConsidering = useCallback(
+    (card: CardHit) => {
+      const cur = committedDeckRef.current;
+      if (!cur) return;
+      const { text: nextText, removedQty, wasCommander } = removeCardFromDeckText(
+        cur.text,
+        card.name,
+        cur.report.commanders
+      );
+      if (wasCommander) {
+        toast.info(`${card.name} is your Commander.`);
+        return;
+      }
+      if (removedQty === 0) return;
+      const prevRec = triage.getRecord(card.name);
+      const prevText = cur.text;
+      triage.setDecision(card, "spare", { toggleOff: false });
+      setDeckUndoStack((st) => [...st.slice(-24), prevText]);
+      setDeckRedoStack([]);
+      setDeckText(nextText);
+      analyzeDeckText(nextText, { silentEdit: true }).then((res) => {
+        if (res.ok) {
+          toast.success(`Moved ${card.name} to Considering / Saved`, {
+            action: {
+              label: "Undo",
+              onClick: () => {
+                triage.setDecision(card, prevRec ? prevRec.decision : null, {
+                  reason: prevRec?.reason,
+                  toggleOff: false,
+                });
+                setDeckUndoStack((st) => (st.length > 0 && st[st.length - 1] === prevText ? st.slice(0, -1) : st));
+                setDeckText(prevText);
+                analyzeDeckText(prevText, { silentEdit: true });
+              },
+            },
+          });
+        }
+      });
+    },
+    [analyzeDeckText, triage]
+  );
+
+  const handleRestoreSnapshotText = useCallback(
+    (text: string, snapshotName: string) => {
+      applyLiveDeckEdit(text, `Restored checkpoint "${snapshotName}"`);
+    },
+    [applyLiveDeckEdit]
+  );
+
+  const handleExploreCommander = useCallback(
+    (commanderName: string) => {
+      const spec = buildCommanderEdhrecSpec([commanderName]);
+      if (!spec) return;
+      updateSearch(
+        { edhrec: [spec], noLands: true, useDeck: false },
+        { reset: true, push: true, tab: "upgrades", scrollToTop: true }
+      );
+    },
+    [updateSearch]
+  );
+
+  const handleExploreTheme = useCallback(
+    (themeSlug: string) => {
+      updateSearch(
+        { edhrec: [`tags/${themeSlug}`], noLands: true, useDeck: false },
+        { reset: true, push: true, tab: "upgrades", scrollToTop: true }
+      );
+    },
+    [updateSearch]
+  );
+
+  const resolveCommanderArt = useCallback(
+    async (commanderName: string): Promise<string | null> => {
+      if (!engine.isReady || !commanderName.trim()) return null;
+      try {
+        const hit = await engine.call<CardHit>("card_detail", { card: commanderName });
+        return hit.image_url || null;
+      } catch {
+        return null;
+      }
+    },
+    [engine]
+  );
+
   const jumpToSimilar = useCallback(
     (cardName: string) => {
       updateSearch(
         {
+          ...SEARCH_DEFAULTS,
           like: [cardName],
-          q: "",
-          tags: [],
-          any: [],
-          notTags: [],
-          edhrec: [],
-          rx: "",
-          name: "",
-          type: "",
-          notTypes: [],
-          mv: "",
-          mvMin: "",
-          usdMin: "",
-          usdMax: "",
-          eurMin: "",
-          eurMax: "",
-          rarities: [],
-          notRarities: [],
-          colors: "",
-          colorMode: "",
-          ciFilter: "",
-          ciMode: "",
-          notOracle: [],
-          powerMin: "",
-          powerMax: "",
-          toughMin: "",
-          trig: "",
-          releasedAfter: "",
-          newOnly: false,
           useDeck: true,
           noLands: true,
           sort: "rrf",
         },
-        { push: true, tab: "upgrades", scrollToTop: true }
+        { reset: true, push: true, tab: "upgrades", scrollToTop: true }
       );
     },
     [updateSearch]
@@ -2362,11 +2487,23 @@ export function App() {
     (search.colors ? 1 : 0) +
     (search.ciFilter ? 1 : 0) +
     search.notOracle.length +
+    search.anyOracle.length +
+    search.keywords.length +
+    search.notKeywords.length +
+    search.sets.length +
+    search.notSets.length +
+    (search.isCommander !== null ? 1 : 0) +
+    (search.isPartner !== null ? 1 : 0) +
+    (search.isMdfc !== null ? 1 : 0) +
+    (search.isDfc !== null ? 1 : 0) +
+    (search.isTransform !== null ? 1 : 0) +
+    (search.isReprint !== null ? 1 : 0) +
     (search.powerMin || search.powerMax ? 1 : 0) +
     (search.toughMin || search.toughMax ? 1 : 0) +
     search.notTypes.length +
     search.typeTerms.length +
     search.notTypeTerms.length +
+    search.anyTypeTerms.length +
     (search.trig ? 1 : 0) +
     (search.releasedAfter || search.releasedBefore ? 1 : 0) +
     (search.noAllCombos ? 1 : 0) +
@@ -2549,9 +2686,12 @@ export function App() {
     [engine]
   );
 
+  const ownedSummary = useMemo(() => collectionStats(collection), [collection]);
+
   return (
     <TooltipProvider delayDuration={180}>
       <TagCatalogProvider tags={engine.allTags}>
+        <CollectionContext.Provider value={collection}>
         <PreferredPrintsProvider prints={preferredPrints}>
         <CardPreviewProvider resolveCardDetail={resolveHoverCard}>
       <Tabs
@@ -2562,7 +2702,7 @@ export function App() {
         {/* Sticky Full-Width Topbar */}
         <header className="sticky top-0 z-30 border-b bg-background/90 backdrop-blur supports-[backdrop-filter]:bg-background/75">
           <div className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-6 lg:px-8">
-            <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:flex-initial">
+            <div className="flex min-w-0 shrink-0 items-center gap-2 sm:gap-2.5">
               <button
                 type="button"
                 onClick={() => handleTabChange("overview")}
@@ -2578,7 +2718,7 @@ export function App() {
                     ? `${engine.statusText} · ${engine.statusDetail}`
                     : engine.statusText
                 }
-                className="inline-flex items-center gap-1.5 rounded-full border bg-secondary/70 px-2.5 py-0.5 text-xs font-medium text-muted-foreground"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border bg-secondary/70 px-1.5 py-1 text-xs font-medium text-muted-foreground sm:px-2.5 sm:py-0.5"
               >
                 <span
                   className={cn(
@@ -2592,7 +2732,7 @@ export function App() {
                       : "bg-amber-400"
                   )}
                 />
-                <span id="status-text" className="truncate">
+                <span id="status-text" className="hidden truncate sm:inline">
                   {engine.status === "ready" || engine.status === "indexing" ? "Ready" : engine.statusText}
                 </span>
               </span>
@@ -2643,7 +2783,7 @@ export function App() {
             )}
 
             {/* Right actions */}
-            <div className="order-2 flex items-center gap-1.5 sm:order-3">
+            <div className="order-2 flex items-center gap-1 sm:order-3 sm:gap-1.5">
               <Button
                 id="ai-mcp-toggle"
                 type="button"
@@ -2651,7 +2791,7 @@ export function App() {
                 size="sm"
                 title="Connect Antigravity (AGY), Claude, ChatGPT, or Gemini via live ScryLens MCP"
                 onClick={() => setAskAiOpen(true)}
-                className="h-8 gap-1.5 px-2.5"
+                className="h-8 gap-1 px-2 sm:gap-1.5 sm:px-2.5"
               >
                 <Bot className="size-3.5 text-primary" />
                 <span className="hidden sm:inline">{committedDeck || restoringDeck ? "Ask AI" : "AI / MCP"}</span>
@@ -2664,13 +2804,37 @@ export function App() {
                 variant="outline"
                 size="sm"
                 onClick={() => setTriageOpen(true)}
-                className="h-8 gap-1.5"
+                className="h-8 gap-1 px-2 sm:gap-1.5 sm:px-2.5"
               >
                 <Bookmark className="size-3.5" />
                 <span className="hidden sm:inline">Saved</span>
                 <Badge id="triage-count" variant="secondary" className="h-4 px-1.5 text-[10px]">
                   {triage.counts.all}
                 </Badge>
+              </Button>
+              <Button
+                id="collection-toggle"
+                type="button"
+                variant="outline"
+                size="sm"
+                title="Import owned cards (ManaBox / Moxfield / Archidekt CSV) & portable workspace backup"
+                onClick={() => setCollectionOpen(true)}
+                className="h-8 gap-1 px-2 sm:gap-1.5 sm:px-2.5"
+              >
+                <PackageCheck
+                  className={cn(
+                    "size-3.5",
+                    ownedSummary.unique > 0 ? "text-emerald-500" : "text-muted-foreground"
+                  )}
+                />
+                <span className="hidden md:inline">Collection</span>
+                {ownedSummary.unique > 0 && (
+                  <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
+                    {ownedSummary.unique > 999
+                      ? `${(ownedSummary.unique / 1000).toFixed(1)}k`
+                      : ownedSummary.unique}
+                  </Badge>
+                )}
               </Button>
               <Button
                 type="button"
@@ -2857,13 +3021,10 @@ export function App() {
               onLoadSample={handleLoadSampleDeck}
               onBuildFromCommander={handleBuildFromCommander}
               onExploreAllCards={() => {
-                const exploreState: SearchState = { ...SEARCH_DEFAULTS, noLands: false, useDeck: false };
-                setSearchState(exploreState);
-                syncDraftsFromState(exploreState);
-                handleTabChange("upgrades");
-                executeDiscover(exploreState, DISCOVER_PAGE_SIZE, {
-                  deckOverride: null,
-                });
+                updateSearch(
+                  { noLands: false, useDeck: false },
+                  { reset: true, push: true, tab: "upgrades", scrollToTop: true }
+                );
               }}
               onSelectSavedDeck={handleSelectSavedDeck}
               onDuplicateSavedDeck={handleDuplicateSavedDeck}
@@ -2892,7 +3053,15 @@ export function App() {
               onSimilar={jumpToSimilar}
               onAddCardToDeck={handleAddCardToDeck}
               onRemoveCardFromDeck={handleRemoveCardFromDeck}
+              onMoveToConsidering={handleMoveToConsidering}
               onSetCardTag={handleSetCardTag}
+              onRestoreSnapshotText={handleRestoreSnapshotText}
+              onBatchUpdatePrints={handleBatchUpdatePrints}
+              onResetAllPrints={handleResetAllPrints}
+              onOpenCollection={() => setCollectionOpen(true)}
+              onExploreCommander={handleExploreCommander}
+              onExploreTheme={handleExploreTheme}
+              resolveCommanderArt={resolveCommanderArt}
               onUndoDeckEdit={handleUndoDeckEdit}
               canUndoDeckEdit={deckUndoStack.length > 0}
               searchCardNames={searchDeckQuickAddCombo}
@@ -3933,6 +4102,19 @@ export function App() {
           committedDeck={committedDeck}
           roleByName={deckRoleByName}
           diff={deckDiff}
+          currency={currency}
+        />
+
+        {/* Local Collection CSV Importer & Portable Workspace Backup Dialog */}
+        <CollectionDialog
+          open={collectionOpen}
+          onOpenChange={setCollectionOpen}
+          collection={collection}
+          onUpdateCollection={handleUpdateCollection}
+          onWorkspaceRestored={() => {
+            // Reload cleanly so every localStorage-backed hook (triage, snapshots, primers, library, prints) hydrates atomically
+            window.setTimeout(() => window.location.reload(), 150);
+          }}
         />
 
         {/* Unified AI / MCP Connect Dialog (accessible from topbar AND My Deck!) */}
@@ -3978,6 +4160,7 @@ export function App() {
       </Tabs>
     </CardPreviewProvider>
     </PreferredPrintsProvider>
+    </CollectionContext.Provider>
     </TagCatalogProvider>
     </TooltipProvider>
   );

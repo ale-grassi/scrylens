@@ -22,6 +22,7 @@ import {
   useResolvedCardArt,
 } from "@/components/CardVisuals";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
+import { isCardOwned, useCollection } from "@/lib/collection";
 import { cardKey, formatCardPrice, formatChannelSummary, smallImageUrl } from "@/lib/deckCodec";
 import type { CardHit, Currency, TriageDecision, TriageRecord, ViewMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -67,12 +68,15 @@ export function GridCardTile({
 }) {
   const [back, setBack] = useState(false);
   const art = useResolvedCardArt(card);
+  const collection = useCollection();
+  const isOwned = isCardOwned(collection, card.name);
 
   const hasBackFace = Boolean(art.back);
   const hasSignalBadges = hasCardSignalBadges(card, inDeck, {
     qty,
     customTag,
     hideInDeck: hideInDeckBadge,
+    isOwned,
   });
   const hasRestingSignals = hasSignalBadges || isSaved;
 

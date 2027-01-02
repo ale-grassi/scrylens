@@ -14,7 +14,8 @@ import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { usePreferredPrints } from "@/components/CardVisuals";
-import { copyToClipboard, encodeDeckFragment, largeImageUrl } from "@/lib/deckCodec";
+import { computeDeckOwnership, useCollection } from "@/lib/collection";
+import { copyToClipboard, encodeDeckFragment, formatCurrencyAmount, largeImageUrl } from "@/lib/deckCodec";
 import {
   buildTcgplayerMassEntryUrl,
   type DeckDiffSummary,
@@ -24,7 +25,7 @@ import {
   formatDeckForPlatform,
 } from "@/lib/deckEdit";
 import { resolveCardArt } from "@/lib/preferredPrints";
-import type { CardHit, CommittedDeck } from "@/lib/types";
+import type { CardHit, CommittedDeck, Currency } from "@/lib/types";
 
 interface ExportDeckDialogProps {
   open: boolean;
@@ -32,6 +33,7 @@ interface ExportDeckDialogProps {
   committedDeck: CommittedDeck | null;
   roleByName: Map<string, string>;
   diff?: DeckDiffSummary | null;
+  currency?: Currency;
 }
 
 const PLATFORM_META: Record<
@@ -86,18 +88,32 @@ export function ExportDeckDialog({
   committedDeck,
   roleByName,
   diff,
+  currency = "eur",
 }: ExportDeckDialogProps) {
   const preferredPrints = usePreferredPrints();
+  const collection = useCollection();
   const [platform, setPlatform] = useState<ExportPlatform>("moxfield");
   const [includeTags, setIncludeTags] = useState(true);
   const [copied, setCopied] = useState(false);
-  const [buyScope, setBuyScope] = useState<"added" | "all">("added");
+  const [buyScope, setBuyScope] = useState<"added" | "missing" | "all">("added");
   const [proxyPaper, setProxyPaper] = useState<"a4" | "letter">("a4");
   const [proxyIncludeBacks, setProxyIncludeBacks] = useState(true);
 
   const meta = PLATFORM_META[platform];
   const hasAddedCards = Boolean(diff && diff.added.length > 0);
-  const effectiveBuyScope: "added" | "all" = hasAddedCards ? buyScope : "all";
+  const ownership = useMemo(
+    () => computeDeckOwnership(committedDeck, collection, currency),
+    [committedDeck, collection, currency]
+  );
+  const hasMissingCards = ownership.hasCollection && ownership.missingList.length > 0;
+  const effectiveBuyScope: "added" | "missing" | "all" =
+    buyScope === "added" && hasAddedCards
+      ? "added"
+      : buyScope === "missing" && hasMissingCards
+      ? "missing"
+      : buyScope === "added" && !hasAddedCards && hasMissingCards
+      ? "missing"
+      : "all";
 
   const exportText = useMemo(() => {
     if (!committedDeck) return "";
@@ -112,6 +128,9 @@ export function ExportDeckDialog({
     if (effectiveBuyScope === "added" && diff && diff.added.length > 0) {
       return diff.added;
     }
+    if (effectiveBuyScope === "missing" && hasMissingCards) {
+      return ownership.missingList.map((m) => ({ name: m.name, qty: m.qty }));
+    }
     const all: Array<{ name: string; qty: number }> = [];
     for (const c of committedDeck.cards?.commanders || []) {
       all.push({ name: c.name, qty: 1 });
@@ -120,7 +139,7 @@ export function ExportDeckDialog({
       all.push({ name: e.card.name, qty: e.qty });
     }
     return all;
-  }, [committedDeck, effectiveBuyScope, diff]);
+  }, [committedDeck, effectiveBuyScope, diff, hasMissingCards, ownership.missingList]);
 
   if (!committedDeck) return null;
 
@@ -226,7 +245,7 @@ export function ExportDeckDialog({
 <body>
   <div class="toolbar">
     <div><strong>ScryLens 3×3 Proxy Sheet</strong> · ${images.length} card face(s) · ${pages.length} ${proxyPaper.toUpperCase()} page(s) · Exact 63×88 mm (print at 100% scale, no fit-to-page)</div>
-    <button onclick="window.print()">Print / Save as PDF</button>
+    <button id="scrylens-print-btn" type="button">Print / Save as PDF</button>
   </div>
   ${pages
     .map(
@@ -244,6 +263,11 @@ export function ExportDeckDialog({
     win.document.open();
     win.document.write(html);
     win.document.close();
+    // Attach click handler from opener so strict CSP (no inline onclick) never blocks printing
+    const printBtn = win.document.getElementById("scrylens-print-btn");
+    if (printBtn) {
+      printBtn.addEventListener("click", () => win.print());
+    }
   };
 
   const tcgMassUrl = buyListCards.length ? buildTcgplayerMassEntryUrl(buyListCards) : "";
@@ -323,20 +347,31 @@ export function ExportDeckDialog({
                     <ShoppingCart className="size-3.5" />
                     Scope:
                   </span>
-                  {hasAddedCards && diff ? (
+                  {hasAddedCards || hasMissingCards ? (
                     <ToggleGroup
                       type="single"
                       value={effectiveBuyScope}
                       onValueChange={(v) => {
-                        if (v === "added" || v === "all") setBuyScope(v);
+                        if (v === "added" || v === "missing" || v === "all") setBuyScope(v);
                       }}
                       variant="outline"
                       size="sm"
                       aria-label="Buy or print scope"
                     >
-                      <ToggleGroupItem value="added" className="h-6 px-2 text-[11px]">
-                        Added (+{diff.totalAdded})
-                      </ToggleGroupItem>
+                      {hasAddedCards && diff && (
+                        <ToggleGroupItem value="added" className="h-6 px-2 text-[11px]">
+                          Added (+{diff.totalAdded})
+                        </ToggleGroupItem>
+                      )}
+                      {hasMissingCards && (
+                        <ToggleGroupItem value="missing" className="h-6 px-2 text-[11px]">
+                          Missing Only ({ownership.missingCards}
+                          {ownership.missingCost > 0
+                            ? ` · ~${formatCurrencyAmount(ownership.missingCost, currency, { wholeIfLarge: true })}`
+                            : ""}
+                          )
+                        </ToggleGroupItem>
+                      )}
                       <ToggleGroupItem value="all" className="h-6 px-2 text-[11px]">
                         Full Deck
                       </ToggleGroupItem>

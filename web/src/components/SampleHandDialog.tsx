@@ -3,6 +3,7 @@ import {
   ArrowDownToLine,
   Crown,
   Dices,
+  Droplets,
   Eye,
   Heart,
   Layers,
@@ -11,11 +12,13 @@ import {
   Plus,
   RotateCcw,
   Search,
+  ShieldAlert,
   Shuffle,
   SkipForward,
   Skull,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,6 +30,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   CardArtworkImg,
@@ -36,6 +40,7 @@ import {
   usePreferredPrints,
 } from "@/components/CardVisuals";
 import { useCardPreview } from "@/components/CardHoverPreview";
+import { ManaSymbols } from "@/components/ManaText";
 import { hypergeomAtLeast, smallImageUrl } from "@/lib/deckCodec";
 import { resolveCardArt } from "@/lib/preferredPrints";
 import type { CardHit, CommittedDeck } from "@/lib/types";
@@ -46,6 +51,45 @@ interface DeckInstance {
   card: CardHit;
   tapped?: boolean;
   isCommander?: boolean;
+  isToken?: boolean;
+  counters?: number;
+}
+
+type ManaColorKey = "W" | "U" | "B" | "R" | "G" | "C";
+const MANA_KEYS: ManaColorKey[] = ["W", "U", "B", "R", "G", "C"];
+const EMPTY_MANA_POOL: Record<ManaColorKey, number> = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+const UNIVERSAL_TOKENS = ["Treasure", "Clue", "Food", "Blood", "1/1 Spirit", "1/1 Soldier", "2/2 Zombie"];
+
+function makeTokenInstance(label: string): DeckInstance {
+  const uid = `tok:${label}:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 6)}`;
+  return {
+    uid,
+    isToken: true,
+    tapped: false,
+    counters: 0,
+    card: {
+      idx: -1,
+      id: uid,
+      name: `${label} Token`,
+      mana_cost: "",
+      cmc: 0,
+      type_line: "Token",
+      color_identity: "",
+      oracle: `Created token: ${label}`,
+      stats: "",
+      layout_label: "token",
+      set: "",
+      edhrec_rank: null,
+      rarity: "common",
+      released_at: "",
+      is_new_release: false,
+      is_sleeper: false,
+      game_changer: false,
+      image_url: "",
+      back_image_url: null,
+      functional_tags: [],
+    },
+  };
 }
 
 interface SampleHandDialogProps {
@@ -141,11 +185,20 @@ export function SampleHandDialog({
   const [cmdCastCount, setCmdCastCount] = useState<Record<string, number>>({});
   const [turn, setTurn] = useState(1);
   const [life, setLife] = useState(40);
+  const [cmdDamage, setCmdDamage] = useState(0);
+  const [poison, setPoison] = useState(0);
+  const [manaPool, setManaPool] = useState<Record<ManaColorKey, number>>({ ...EMPTY_MANA_POOL });
   const [mulligans, setMulligans] = useState(0);
   const [pendingBottom, setPendingBottom] = useState(0);
   const [selectedBottom, setSelectedBottom] = useState<Set<string>>(new Set());
   const [drawsTaken, setDrawsTaken] = useState(0);
-  const [scryCard, setScryCard] = useState<DeckInstance | null>(null);
+  const [peekCards, setPeekCards] = useState<DeckInstance[]>([]);
+  const [peekTopQueue, setPeekTopQueue] = useState<DeckInstance[]>([]);
+  const [peekMode, setPeekMode] = useState<"scry" | "surveil">("scry");
+  const [scryMenuOpen, setScryMenuOpen] = useState(false);
+  const [revealTop, setRevealTop] = useState(false);
+  const [tokenPopoverOpen, setTokenPopoverOpen] = useState(false);
+  const [customTokenLabel, setCustomTokenLabel] = useState("");
   const [tutorOpen, setTutorOpen] = useState(false);
   const [tutorQuery, setTutorQuery] = useState("");
   const [zoneDrawer, setZoneDrawer] = useState<"none" | "graveyard" | "exile">("none");
@@ -164,11 +217,17 @@ export function SampleHandDialog({
       setCmdCastCount({});
       setTurn(1);
       setLife(40);
+      setCmdDamage(0);
+      setPoison(0);
+      setManaPool({ ...EMPTY_MANA_POOL });
       setMulligans(nextMulliganCount);
       setPendingBottom(Math.max(0, nextMulliganCount - 1));
       setSelectedBottom(new Set());
       setDrawsTaken(0);
-      setScryCard(null);
+      setPeekCards([]);
+      setPeekTopQueue([]);
+      setScryMenuOpen(false);
+      setRevealTop(false);
       setTutorOpen(false);
       setZoneDrawer("none");
     },
@@ -204,6 +263,19 @@ export function SampleHandDialog({
       .slice(0, 24);
   }, [library, tutorQuery]);
 
+  const tokenSuggestions = useMemo(() => {
+    const deckTokens = committedDeck?.report.composition.tokens_needed || [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const t of [...deckTokens, ...UNIVERSAL_TOKENS]) {
+      const k = t.trim().toLowerCase();
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push(t.trim());
+    }
+    return out.slice(0, 14);
+  }, [committedDeck]);
+
   if (!committedDeck) return null;
 
   const toggleBottomSelection = (uid: string) => {
@@ -227,7 +299,7 @@ export function SampleHandDialog({
   };
 
   const drawNextCard = () => {
-    if (pendingBottom > 0 || library.length === 0) return;
+    if (pendingBottom > 0 || peekCards.length > 0 || library.length === 0) return;
     const [top, ...rest] = library;
     setHand((prev) => [...prev, top]);
     setLibrary(rest);
@@ -235,8 +307,9 @@ export function SampleHandDialog({
   };
 
   const nextTurn = () => {
-    if (pendingBottom > 0) return;
+    if (pendingBottom > 0 || peekCards.length > 0) return;
     setBattlefield((prev) => prev.map((c) => ({ ...c, tapped: false })));
+    setManaPool({ ...EMPTY_MANA_POOL });
     setTurn((t) => t + 1);
     if (library.length > 0) {
       const [top, ...rest] = library;
@@ -244,6 +317,27 @@ export function SampleHandDialog({
       setLibrary(rest);
       setDrawsTaken((n) => n + 1);
     }
+  };
+
+  const adjustMana = (color: ManaColorKey, delta: number) => {
+    setManaPool((prev) => ({ ...prev, [color]: Math.max(0, Math.min(99, prev[color] + delta)) }));
+  };
+
+  const totalFloatingMana = MANA_KEYS.reduce((s, k) => s + manaPool[k], 0);
+
+  const spawnToken = (label: string) => {
+    const clean = label.trim();
+    if (!clean) return;
+    setBattlefield((prev) => [...prev, makeTokenInstance(clean)]);
+    setCustomTokenLabel("");
+  };
+
+  const adjustPermanentCounter = (uid: string, delta: number) => {
+    setBattlefield((prev) =>
+      prev.map((c) =>
+        c.uid === uid ? { ...c, counters: Math.max(-99, Math.min(99, (c.counters || 0) + delta)) } : c
+      )
+    );
   };
 
   const playFromHand = (inst: DeckInstance) => {
@@ -273,25 +367,44 @@ export function SampleHandDialog({
     setBattlefield((prev) => prev.map((c) => (c.uid === uid ? { ...c, tapped: !c.tapped } : c)));
   };
 
-  const moveFromBattlefield = (inst: DeckInstance, dest: "graveyard" | "exile" | "hand" | "cmd") => {
+  const moveFromBattlefield = (inst: DeckInstance, dest: "graveyard" | "exile" | "hand" | "cmd" | "remove") => {
     setBattlefield((prev) => prev.filter((x) => x.uid !== inst.uid));
-    const clean = { ...inst, tapped: false };
+    if (inst.isToken || dest === "remove") return;
+    const clean = { ...inst, tapped: false, counters: 0 };
     if (dest === "cmd") setCmdZone((prev) => [...prev, clean]);
     else if (dest === "hand") setHand((prev) => [...prev, clean]);
     else if (dest === "exile") setExile((prev) => [clean, ...prev]);
     else setGraveyard((prev) => [clean, ...prev]);
   };
 
-  const startScry1 = () => {
-    if (library.length === 0 || scryCard) return;
-    setScryCard(library[0]);
-    setLibrary((prev) => prev.slice(1));
+  const startPeek = (kind: "scry" | "surveil", count: number) => {
+    if (library.length === 0 || peekCards.length > 0) return;
+    const n = Math.min(count, library.length);
+    setScryMenuOpen(false);
+    setPeekMode(kind);
+    setPeekTopQueue([]);
+    setPeekCards(library.slice(0, n));
+    setLibrary((prev) => prev.slice(n));
   };
 
-  const resolveScry = (pos: "top" | "bottom") => {
-    if (!scryCard) return;
-    setLibrary((prev) => (pos === "top" ? [scryCard, ...prev] : [...prev, scryCard]));
-    setScryCard(null);
+  const resolvePeekCard = (inst: DeckInstance, dest: "top" | "bottom" | "graveyard") => {
+    const remaining = peekCards.filter((x) => x.uid !== inst.uid);
+    const nextTop = dest === "top" ? [...peekTopQueue, inst] : peekTopQueue;
+    if (dest === "bottom") {
+      setLibrary((prev) => [...prev, inst]);
+    } else if (dest === "graveyard") {
+      setGraveyard((prev) => [inst, ...prev]);
+    }
+    setPeekCards(remaining);
+    if (remaining.length === 0) {
+      // Preserve exact top-to-bottom order chosen by the player (1st Keep Top is next draw!)
+      if (nextTop.length > 0) {
+        setLibrary((prev) => [...nextTop, ...prev]);
+      }
+      setPeekTopQueue([]);
+    } else {
+      setPeekTopQueue(nextTop);
+    }
   };
 
   const millOne = () => {
@@ -433,23 +546,80 @@ export function SampleHandDialog({
           <div className="flex flex-wrap items-center gap-1.5">
             {mode === "goldfish" && (
               <>
-                <div className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 text-xs">
+                <div className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 text-xs" title="Life total">
                   <Heart className="size-3 text-rose-500" />
-                  <button type="button" onClick={() => setLife((l) => l - 1)} className="px-0.5 hover:text-foreground">
+                  <button type="button" aria-label="Decrease life" onClick={() => setLife((l) => l - 1)} className="px-0.5 hover:text-foreground">
                     <Minus className="size-3" />
                   </button>
                   <span className="min-w-[22px] text-center font-mono font-semibold">{life}</span>
-                  <button type="button" onClick={() => setLife((l) => l + 1)} className="px-0.5 hover:text-foreground">
+                  <button type="button" aria-label="Increase life" onClick={() => setLife((l) => l + 1)} className="px-0.5 hover:text-foreground">
                     <Plus className="size-3" />
                   </button>
                 </div>
-                <Button type="button" size="sm" disabled={pendingBottom > 0} onClick={nextTurn} className="h-8 gap-1.5 text-xs">
+                <div className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 text-xs" title="Commander damage (21 lethal)">
+                  <ShieldAlert className="size-3 text-amber-500" />
+                  <button type="button" aria-label="Decrease commander damage" onClick={() => setCmdDamage((d) => Math.max(0, d - 1))} className="px-0.5 hover:text-foreground">
+                    <Minus className="size-2.5" />
+                  </button>
+                  <span className={cn("min-w-[24px] text-center font-mono text-[11px] font-semibold", cmdDamage >= 21 && "text-rose-500")}>
+                    {cmdDamage}/21
+                  </span>
+                  <button type="button" aria-label="Increase commander damage" onClick={() => setCmdDamage((d) => d + 1)} className="px-0.5 hover:text-foreground">
+                    <Plus className="size-2.5" />
+                  </button>
+                </div>
+                <div className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 text-xs" title="Poison counters (10 lethal)">
+                  <Droplets className="size-3 text-emerald-500" />
+                  <button type="button" aria-label="Decrease poison" onClick={() => setPoison((p) => Math.max(0, p - 1))} className="px-0.5 hover:text-foreground">
+                    <Minus className="size-2.5" />
+                  </button>
+                  <span className={cn("min-w-[24px] text-center font-mono text-[11px] font-semibold", poison >= 10 && "text-rose-500")}>
+                    {poison}/10
+                  </span>
+                  <button type="button" aria-label="Increase poison" onClick={() => setPoison((p) => p + 1)} className="px-0.5 hover:text-foreground">
+                    <Plus className="size-2.5" />
+                  </button>
+                </div>
+                <Button type="button" size="sm" disabled={pendingBottom > 0 || peekCards.length > 0} onClick={nextTurn} className="h-8 gap-1.5 text-xs">
                   <SkipForward className="size-3.5" />
                   Next Turn
                 </Button>
-                <Button type="button" variant="outline" size="sm" disabled={library.length === 0 || Boolean(scryCard)} onClick={startScry1} className="h-8 gap-1 text-xs">
+                <Popover open={scryMenuOpen} onOpenChange={setScryMenuOpen}>
+                  <PopoverTrigger asChild>
+                    <Button type="button" variant="outline" size="sm" disabled={library.length === 0 || peekCards.length > 0} className="h-8 gap-1 text-xs">
+                      <Eye className="size-3.5" />
+                      Scry / Surveil
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="end" className="w-48 space-y-1 p-1.5 text-xs">
+                    <Button type="button" variant="ghost" size="xs" onClick={() => startPeek("scry", 1)} className="h-7 w-full justify-start text-xs">
+                      Scry 1 (Top / Bottom)
+                    </Button>
+                    <Button type="button" variant="ghost" size="xs" onClick={() => startPeek("scry", 2)} className="h-7 w-full justify-start text-xs">
+                      Scry 2 (Top / Bottom)
+                    </Button>
+                    <Button type="button" variant="ghost" size="xs" onClick={() => startPeek("scry", 3)} className="h-7 w-full justify-start text-xs">
+                      Scry 3 (Top / Bottom)
+                    </Button>
+                    <Button type="button" variant="ghost" size="xs" onClick={() => startPeek("surveil", 1)} className="h-7 w-full justify-start text-xs">
+                      Surveil 1 (Top / GY)
+                    </Button>
+                    <Button type="button" variant="ghost" size="xs" onClick={() => startPeek("surveil", 2)} className="h-7 w-full justify-start text-xs">
+                      Surveil 2 (Top / GY)
+                    </Button>
+                  </PopoverContent>
+                </Popover>
+                <Button
+                  type="button"
+                  variant={revealTop ? "secondary" : "outline"}
+                  size="sm"
+                  disabled={library.length === 0}
+                  onClick={() => setRevealTop((r) => !r)}
+                  title="Reveal the top card of your library"
+                  className="h-8 gap-1 text-xs"
+                >
                   <Eye className="size-3.5" />
-                  Scry 1
+                  {revealTop ? "Hide Top" : "Top"}
                 </Button>
                 <Button type="button" variant="outline" size="sm" disabled={library.length === 0} onClick={millOne} className="h-8 gap-1 text-xs">
                   <Skull className="size-3.5" />
@@ -481,7 +651,7 @@ export function SampleHandDialog({
                 type="button"
                 variant={mode === "goldfish" ? "outline" : "default"}
                 size="sm"
-                disabled={library.length === 0}
+                disabled={library.length === 0 || peekCards.length > 0}
                 onClick={drawNextCard}
                 className="h-8 gap-1.5 text-xs"
               >
@@ -513,31 +683,114 @@ export function SampleHandDialog({
           </div>
         </div>
 
-        {/* Scry 1 Banner */}
-        {scryCard && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs">
-            <div className="flex items-center gap-2.5" {...hoverProps(scryCard.card)}>
-              <Sparkles className="size-3.5 shrink-0 text-sky-500" />
-              {resolveCardArt(scryCard.card, preferredPrints).front && (
-                <span className="mtg-card-radius aspect-[488/680] h-10 shrink-0 overflow-hidden bg-[#14110f] ring-1 ring-border">
-                  <CardArtworkImg
-                    src={smallImageUrl(resolveCardArt(scryCard.card, preferredPrints).front) || resolveCardArt(scryCard.card, preferredPrints).front}
-                    alt={scryCard.card.name}
-                    imgClassName="h-full w-full object-cover"
-                  />
-                </span>
+        {/* Floating Mana Pool & Revealed Top Card Strip (Goldfish mode) */}
+        {mode === "goldfish" && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-background/70 px-3 py-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-semibold text-muted-foreground">Mana Pool:</span>
+              {MANA_KEYS.map((mk) => (
+                <div
+                  key={mk}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5",
+                    manaPool[mk] > 0 ? "border-primary/50 bg-primary/10" : "border-border/70 bg-muted/20"
+                  )}
+                >
+                  <button
+                    type="button"
+                    aria-label={`Add ${mk} mana`}
+                    onClick={() => adjustMana(mk, 1)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      adjustMana(mk, -1);
+                    }}
+                    title={`Click to add {${mk}} (right-click or − to spend)`}
+                    className="inline-flex items-center gap-1"
+                  >
+                    <ManaSymbols text={`{${mk}}`} className="text-xs" />
+                    <span className="min-w-[12px] font-mono font-semibold">{manaPool[mk]}</span>
+                  </button>
+                  {manaPool[mk] > 0 && (
+                    <button
+                      type="button"
+                      aria-label={`Spend ${mk} mana`}
+                      onClick={() => adjustMana(mk, -1)}
+                      className="text-muted-foreground hover:text-foreground"
+                    >
+                      <Minus className="size-2.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+              {totalFloatingMana > 0 && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setManaPool({ ...EMPTY_MANA_POOL })}
+                  className="h-6 px-1.5 text-[11px] text-muted-foreground"
+                >
+                  Clear ({totalFloatingMana})
+                </Button>
               )}
+            </div>
+
+            {revealTop && library[0] && (
+              <div
+                className="inline-flex items-center gap-2 rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px]"
+                {...hoverProps(library[0].card)}
+              >
+                <Eye className="size-3 text-sky-500" />
+                <span className="text-muted-foreground">Top of library:</span>
+                <strong className="text-foreground">{library[0].card.name}</strong>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Scry X / Surveil X Banner */}
+        {peekCards.length > 0 && (
+          <div className="space-y-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs">
+            <div className="flex items-center gap-1.5 font-semibold text-foreground">
+              <Sparkles className="size-3.5 shrink-0 text-sky-500" />
               <span>
-                <strong>Scry 1:</strong> Top card is <strong>{scryCard.card.name}</strong> ({scryCard.card.type_line.split(" — ")[0]})
+                {peekMode === "surveil" ? "Surveil" : "Scry"} ({peekCards.length} remaining): choose where to place each card
               </span>
             </div>
-            <div className="flex items-center gap-1.5">
-              <Button type="button" size="xs" onClick={() => resolveScry("top")} className="h-7 px-2.5 text-xs">
-                Keep on Top
-              </Button>
-              <Button type="button" variant="outline" size="xs" onClick={() => resolveScry("bottom")} className="h-7 px-2.5 text-xs">
-                Put on Bottom
-              </Button>
+            <div className="space-y-1.5">
+              {peekCards.map((inst) => (
+                <div key={inst.uid} className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5">
+                  <div className="flex items-center gap-2" {...hoverProps(inst.card)}>
+                    {resolveCardArt(inst.card, preferredPrints).front && (
+                      <span className="mtg-card-radius aspect-[488/680] h-9 shrink-0 overflow-hidden bg-[#14110f] ring-1 ring-border">
+                        <CardArtworkImg
+                          src={smallImageUrl(resolveCardArt(inst.card, preferredPrints).front) || resolveCardArt(inst.card, preferredPrints).front}
+                          alt={inst.card.name}
+                          imgClassName="h-full w-full object-cover"
+                        />
+                      </span>
+                    )}
+                    <span>
+                      <strong>{inst.card.name}</strong>{" "}
+                      <span className="text-muted-foreground">({inst.card.type_line.split(" — ")[0]})</span>
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button type="button" size="xs" onClick={() => resolvePeekCard(inst, "top")} className="h-6 px-2 text-[11px]">
+                      Keep Top #{peekTopQueue.length + 1}
+                    </Button>
+                    {peekMode === "surveil" ? (
+                      <Button type="button" variant="outline" size="xs" onClick={() => resolvePeekCard(inst, "graveyard")} className="h-6 px-2 text-[11px]">
+                        Graveyard
+                      </Button>
+                    ) : (
+                      <Button type="button" variant="outline" size="xs" onClick={() => resolvePeekCard(inst, "bottom")} className="h-6 px-2 text-[11px]">
+                        Bottom
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}
@@ -607,7 +860,49 @@ export function SampleHandDialog({
                   Battlefield ({bfNonlands.length} {bfNonlands.length === 1 ? "permanent" : "permanents"} · {bfLands.length}{" "}
                   {bfLands.length === 1 ? "land" : "lands"})
                 </span>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Popover open={tokenPopoverOpen} onOpenChange={setTokenPopoverOpen}>
+                    <PopoverTrigger asChild>
+                      <Button type="button" variant="outline" size="xs" className="h-6 gap-1 px-2 text-[11px]">
+                        <Plus className="size-3" />
+                        Spawn Token
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent align="end" className="w-72 space-y-2.5 p-3 text-xs">
+                      <div className="font-semibold text-foreground">Spawn Token onto Battlefield</div>
+                      <div className="flex flex-wrap gap-1">
+                        {tokenSuggestions.map((tok) => (
+                          <Button
+                            key={tok}
+                            type="button"
+                            variant="secondary"
+                            size="xs"
+                            onClick={() => spawnToken(tok)}
+                            className="h-6 px-2 text-[11px]"
+                          >
+                            + {tok}
+                          </Button>
+                        ))}
+                      </div>
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          spawnToken(customTokenLabel);
+                        }}
+                        className="flex items-center gap-1.5"
+                      >
+                        <Input
+                          value={customTokenLabel}
+                          onChange={(e) => setCustomTokenLabel(e.target.value)}
+                          placeholder="Custom token (e.g. 4/4 Angel)…"
+                          className="h-7 flex-1 text-xs"
+                        />
+                        <Button type="submit" size="xs" className="h-7 px-2 text-xs">
+                          Add
+                        </Button>
+                      </form>
+                    </PopoverContent>
+                  </Popover>
                   <Button
                     type="button"
                     variant={zoneDrawer === "graveyard" ? "secondary" : "outline"}
@@ -648,6 +943,17 @@ export function SampleHandDialog({
                         >
                           → Hand
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (zoneDrawer === "graveyard") setGraveyard((g) => g.filter((x) => x.uid !== inst.uid));
+                            else setExile((ex) => ex.filter((x) => x.uid !== inst.uid));
+                            setBattlefield((bf) => [...bf, { ...inst, tapped: false }]);
+                          }}
+                          className="text-[10px] text-emerald-600 hover:underline dark:text-emerald-400"
+                        >
+                          → Play
+                        </button>
                       </Badge>
                     ))
                   )}
@@ -663,9 +969,102 @@ export function SampleHandDialog({
                   {bfNonlands.length > 0 && (
                     <div className="flex flex-wrap gap-3">
                       {bfNonlands.map((inst) => {
-                        const art = resolveCardArt(inst.card, preferredPrints).front;
+                        const art = inst.isToken ? null : resolveCardArt(inst.card, preferredPrints).front;
+                        const cnt = inst.counters || 0;
                         return (
                           <div key={inst.uid} className="group relative flex w-36 flex-col gap-1.5 sm:w-44">
+                            <div className="relative">
+                              <button
+                                type="button"
+                                onClick={() => toggleTap(inst.uid)}
+                                {...(inst.isToken ? {} : hoverProps(inst.card, art))}
+                                title={`Click to ${inst.tapped ? "untap" : "tap"} ${inst.card.name}`}
+                                className={cn(
+                                  "aspect-[488/680] w-full overflow-hidden ring-1 ring-border/80 transition-transform duration-150 hover:ring-ring hover:shadow-lg",
+                                  MTG_CARD_RADIUS_CLS,
+                                  inst.isToken
+                                    ? "flex flex-col items-center justify-center gap-2 bg-gradient-to-b from-amber-950/90 via-zinc-900 to-zinc-950 p-3 text-center text-amber-100"
+                                    : "bg-[#14110f]",
+                                  inst.tapped && "rotate-12 opacity-75 ring-amber-400"
+                                )}
+                              >
+                                {inst.isToken ? (
+                                  <>
+                                    <Badge variant="outline" className="border-amber-400/50 bg-amber-500/15 text-[10px] text-amber-200">
+                                      TOKEN
+                                    </Badge>
+                                    <span className="text-sm font-bold leading-snug">{inst.card.name.replace(/\s+Token$/, "")}</span>
+                                  </>
+                                ) : (
+                                  <CardArtworkImg src={art} alt={inst.card.name} loading="eager" imgClassName="h-full w-full scale-[1.012] object-cover" />
+                                )}
+                              </button>
+                              {cnt !== 0 && (
+                                <span
+                                  title="Counters (+1/+1, loyalty, charge)"
+                                  className="pointer-events-none absolute right-1.5 top-1.5 rounded-full border border-emerald-400/60 bg-zinc-950/90 px-1.5 py-0.5 font-mono text-[11px] font-bold text-emerald-300 shadow"
+                                >
+                                  {cnt > 0 ? `+${cnt}` : cnt}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center justify-center gap-1">
+                              <button
+                                type="button"
+                                title="Remove counter"
+                                onClick={() => adjustPermanentCounter(inst.uid, -1)}
+                                className="rounded border px-1 py-0.5 font-mono text-[10px] hover:bg-accent"
+                              >
+                                −1
+                              </button>
+                              <button
+                                type="button"
+                                title="Add +1/+1 or loyalty counter"
+                                onClick={() => adjustPermanentCounter(inst.uid, 1)}
+                                className="rounded border px-1 py-0.5 font-mono text-[10px] text-emerald-600 hover:bg-accent dark:text-emerald-400"
+                              >
+                                +1
+                              </button>
+                              {inst.isToken ? (
+                                <button
+                                  type="button"
+                                  onClick={() => moveFromBattlefield(inst, "remove")}
+                                  className="inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+                                >
+                                  <X className="size-2.5" />
+                                  Remove
+                                </button>
+                              ) : (
+                                <>
+                                  {inst.isCommander ? (
+                                    <button type="button" onClick={() => moveFromBattlefield(inst, "cmd")} className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent">
+                                      Cmd
+                                    </button>
+                                  ) : (
+                                    <button type="button" onClick={() => moveFromBattlefield(inst, "graveyard")} className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent">
+                                      GY
+                                    </button>
+                                  )}
+                                  <button type="button" onClick={() => moveFromBattlefield(inst, "exile")} className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent">
+                                    Exile
+                                  </button>
+                                  <button type="button" onClick={() => moveFromBattlefield(inst, "hand")} className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent">
+                                    Hand
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {bfLands.length > 0 && (
+                    <div className="flex flex-wrap gap-2.5 border-t border-border/50 pt-2.5">
+                      {bfLands.map((inst) => {
+                        const art = resolveCardArt(inst.card, preferredPrints).front;
+                        return (
+                          <div key={inst.uid} className="flex w-28 flex-col gap-1 sm:w-36">
                             <button
                               type="button"
                               onClick={() => toggleTap(inst.uid)}
@@ -680,46 +1079,30 @@ export function SampleHandDialog({
                               <CardArtworkImg src={art} alt={inst.card.name} loading="eager" imgClassName="h-full w-full scale-[1.012] object-cover" />
                             </button>
                             <div className="flex items-center justify-center gap-1">
-                              {inst.isCommander ? (
-                                <button type="button" onClick={() => moveFromBattlefield(inst, "cmd")} className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent">
-                                  Cmd
-                                </button>
-                              ) : (
-                                <button type="button" onClick={() => moveFromBattlefield(inst, "graveyard")} className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent">
-                                  GY
-                                </button>
-                              )}
-                              <button type="button" onClick={() => moveFromBattlefield(inst, "exile")} className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent">
+                              <button
+                                type="button"
+                                title="Sacrifice / send land to graveyard"
+                                onClick={() => moveFromBattlefield(inst, "graveyard")}
+                                className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent"
+                              >
+                                GY
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => moveFromBattlefield(inst, "exile")}
+                                className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent"
+                              >
                                 Exile
                               </button>
-                              <button type="button" onClick={() => moveFromBattlefield(inst, "hand")} className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent">
+                              <button
+                                type="button"
+                                onClick={() => moveFromBattlefield(inst, "hand")}
+                                className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent"
+                              >
                                 Hand
                               </button>
                             </div>
                           </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                  {bfLands.length > 0 && (
-                    <div className="flex flex-wrap gap-2.5 border-t border-border/50 pt-2.5">
-                      {bfLands.map((inst) => {
-                        const art = resolveCardArt(inst.card, preferredPrints).front;
-                        return (
-                          <button
-                            key={inst.uid}
-                            type="button"
-                            onClick={() => toggleTap(inst.uid)}
-                            {...hoverProps(inst.card, art)}
-                            title={`Click to ${inst.tapped ? "untap" : "tap"} ${inst.card.name}`}
-                            className={cn(
-                              "aspect-[488/680] w-28 overflow-hidden bg-[#14110f] ring-1 ring-border/80 transition-transform duration-150 hover:ring-ring hover:shadow-lg sm:w-36",
-                              MTG_CARD_RADIUS_CLS,
-                              inst.tapped && "rotate-12 opacity-75 ring-amber-400"
-                            )}
-                          >
-                            <CardArtworkImg src={art} alt={inst.card.name} loading="eager" imgClassName="h-full w-full scale-[1.012] object-cover" />
-                          </button>
                         );
                       })}
                     </div>

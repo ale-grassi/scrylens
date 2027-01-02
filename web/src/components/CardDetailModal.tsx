@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowLeftRight,
+  BookOpen,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Coins,
@@ -42,6 +44,11 @@ import {
   MtgCardBack,
   SaveCardButton,
 } from "@/components/CardVisuals";
+import {
+  fetchCardRulings,
+  type ScryfallRuling,
+} from "@/lib/scryfallExtras";
+import { ownedQty, useCollection } from "@/lib/collection";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
 import {
   cardKey,
@@ -130,9 +137,16 @@ export function CardDetailModal({
   const [printsLoading, setPrintsLoading] = useState(false);
   const [printsError, setPrintsError] = useState("");
 
+  // Lazy on-demand official Scryfall rulings state
+  const [rulingsOpen, setRulingsOpen] = useState(false);
+  const [rulings, setRulings] = useState<ScryfallRuling[] | null>(null);
+  const [rulingsLoading, setRulingsLoading] = useState(false);
+  const [rulingsError, setRulingsError] = useState("");
+
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const detailsRef = useRef<HTMLDivElement | null>(null);
   const preview = useCardPreview();
+  const collection = useCollection();
 
   const rec = card ? getRecord(card.name) : undefined;
   const isSaved = Boolean(rec && (rec.decision === "keep" || rec.decision === "spare"));
@@ -155,6 +169,10 @@ export function CardDetailModal({
     setPrints([]);
     setPrintsLoading(false);
     setPrintsError("");
+    setRulingsOpen(false);
+    setRulings(null);
+    setRulingsLoading(false);
+    setRulingsError("");
     if (copyTimerRef.current) {
       clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -189,6 +207,27 @@ export function CardDetailModal({
       });
     return () => ctrl.abort();
   }, [open, printsOpen, card?.name]);
+
+  // Lazy fetch official Scryfall rulings only when user opens Official Rulings
+  useEffect(() => {
+    if (!open || !rulingsOpen || !card?.id || rulings !== null) return;
+    const ctrl = new AbortController();
+    setRulingsLoading(true);
+    setRulingsError("");
+    fetchCardRulings(card.id, ctrl.signal)
+      .then((list) => {
+        if (!ctrl.signal.aborted) setRulings(list);
+      })
+      .catch((err) => {
+        if (!ctrl.signal.aborted) {
+          setRulingsError(err instanceof Error ? err.message : "Could not load rulings.");
+        }
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setRulingsLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [open, rulingsOpen, card?.id, rulings]);
 
   // Fetch inline Similar Cards directly inside the card overview (debounced & race-safe)
   useEffect(() => {
@@ -469,18 +508,57 @@ export function CardDetailModal({
               <div className="w-full max-w-[385px] shrink-0 space-y-2 pt-0.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-muted-foreground">
-                    {printsOpen ? `Select art / printing${prints.length ? ` (${prints.length})` : ""}` : "Open card on"}
+                    {printsOpen
+                      ? `Select art / printing${prints.length ? ` (${prints.length})` : ""}${
+                          /basic land/i.test(card.type_line) ? " · applies to all copies" : ""
+                        }`
+                      : "Open card on"}
                   </span>
-                  <Button
-                    type="button"
-                    variant={printsOpen ? "secondary" : "ghost"}
-                    size="xs"
-                    onClick={() => setPrintsOpen((o) => !o)}
-                    className="h-6 gap-1 px-2 text-[11px]"
-                  >
-                    <Images className="size-3" />
-                    {printsOpen ? "Done" : activePrint ? `Print: ${activePrint.set}` : "Prints"}
-                  </Button>
+                  <div className="flex items-center gap-1">
+                    {printsOpen && prints.length > 1 && onSelectPrinting && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => {
+                          let best = prints[0];
+                          let bestVal = Infinity;
+                          for (const p of prints) {
+                            const v = currency === "usd" ? p.price_usd : p.price_eur;
+                            if (v != null && v > 0 && v < bestVal) {
+                              bestVal = v;
+                              best = p;
+                            }
+                          }
+                          if (best) {
+                            setFrontLargeFailed(false);
+                            setBackLargeFailed(false);
+                            onSelectPrinting(card.name, {
+                              id: best.id,
+                              set: best.set,
+                              collector_number: best.collector_number,
+                              front: best.front,
+                              back: best.back,
+                            });
+                            toast.success(`Selected cheapest printing (${best.set})`);
+                          }
+                        }}
+                        className="h-6 px-1.5 text-[10px]"
+                      >
+                        Cheapest
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant={printsOpen ? "secondary" : "ghost"}
+                      size="xs"
+                      onClick={() => setPrintsOpen((o) => !o)}
+                      className="h-6 gap-1 px-2 text-[11px]"
+                    >
+                      <Images className="size-3" />
+                      {printsOpen ? "Done" : activePrint ? `Print: ${activePrint.set}` : "Prints"}
+                    </Button>
+                  </div>
                 </div>
 
                 {printsOpen ? (
@@ -605,6 +683,16 @@ export function CardDetailModal({
                   {inActiveDeck && (
                     <CardSignalBadge tone="inDeck" appearance="surface" className="px-2 py-0.5 text-[11px]">
                       {isCommander ? "Commander" : "In your deck"}
+                    </CardSignalBadge>
+                  )}
+                  {ownedQty(collection, card.name) > 0 && (
+                    <CardSignalBadge
+                      tone="inDeck"
+                      appearance="surface"
+                      title="Owned in your imported local collection"
+                      className="px-2 py-0.5 text-[11px]"
+                    >
+                      ✓ Owned ×{ownedQty(collection, card.name)}
                     </CardSignalBadge>
                   )}
                 </DialogTitle>
@@ -868,6 +956,56 @@ export function CardDetailModal({
 
               {scoreBits.length > 0 && (
                 <p className="text-xs text-muted-foreground">{scoreBits.join(" · ")}</p>
+              )}
+
+              {/* Lazy On-Demand Official Scryfall Rulings */}
+              {card.id && card.id.length >= 32 && (
+                <div className="rounded-lg border border-border/70 bg-muted/20">
+                  <button
+                    type="button"
+                    onClick={() => setRulingsOpen((o) => !o)}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-muted/40"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <BookOpen className="size-3.5 text-primary" />
+                      Official Rulings
+                      {rulings !== null && (
+                        <span className="font-mono text-[11px] text-muted-foreground">({rulings.length})</span>
+                      )}
+                    </span>
+                    <ChevronDown
+                      className={cn(
+                        "size-3.5 text-muted-foreground transition-transform",
+                        rulingsOpen && "rotate-180"
+                      )}
+                    />
+                  </button>
+                  {rulingsOpen && (
+                    <div className="space-y-2 border-t border-border/60 px-3 py-2.5 text-xs">
+                      {rulingsLoading ? (
+                        <div className="flex items-center gap-1.5 text-muted-foreground">
+                          <Loader2 className="size-3.5 animate-spin" />
+                          Loading Gatherer / Scryfall rulings…
+                        </div>
+                      ) : rulingsError ? (
+                        <p className="text-destructive dark:text-rose-400">{rulingsError}</p>
+                      ) : !rulings || rulings.length === 0 ? (
+                        <p className="text-muted-foreground">No special rulings recorded for this card.</p>
+                      ) : (
+                        <ul className="space-y-2">
+                          {rulings.map((r, ri) => (
+                            <li key={`${r.published_at}-${ri}`} className="space-y-0.5 border-b border-border/40 pb-2 last:border-b-0 last:pb-0">
+                              <OracleText text={r.comment} className="text-xs leading-relaxed text-foreground/95" />
+                              <div className="font-mono text-[10px] text-muted-foreground">
+                                {r.published_at} · {r.source === "scryfall" ? "Scryfall" : "WotC Gatherer"}
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </div>
               )}
 
               {/* Inline Similar Cards directly inside the card overview */}
