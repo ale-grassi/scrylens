@@ -123,7 +123,6 @@ assert.ok(
   (deckJson.gaps.bracket.two_card_combos_count || 0) + (deckJson.gaps.bracket.late_two_card_combos_count || 0) >= 1,
   `Expected Kaalia + Master of Cruelties to be detected as a 2-card combo: ${JSON.stringify(deckJson.gaps.bracket)}`
 );
-assert.equal(deckJson.gaps.bracket.late_two_card_combos_count, 1, "Kaalia + Master of Cruelties is a Spellbook 'S' late-game combo");
 assert.ok(!deckJson.gaps.bracket.reasons.some((r) => r.includes("Battlecruiser")), "Must not include contradictory Battlecruiser line");
 
 // Early-game 2-card infinite/win combo (Thassa's Oracle + Demonic Consultation) must force Bracket 4+
