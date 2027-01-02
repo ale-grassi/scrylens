@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRightToLine,
   CheckCircle2,
   ChevronDown,
@@ -18,7 +19,9 @@ import {
   GripVertical,
   Images,
   Layers,
+  LayoutGrid,
   Link2,
+  List,
   Loader2,
   PackageCheck,
   Pencil,
@@ -60,12 +63,14 @@ import {
   CardArtworkImg,
   CardSignalBadge,
   DeckToggleButton,
+  MTG_CARD_RADIUS_CLS,
   SaveCardButton,
   SimilarCardButton,
   ToneBadge,
   usePreferredPrints,
   ViewModeToggle,
 } from "@/components/CardVisuals";
+import { ManaCurveChart } from "@/components/ManaCurveChart";
 import { ManaSymbols } from "@/components/ManaText";
 import {
   ComboStepsDrawer,
@@ -144,8 +149,8 @@ interface DeckGapsViewProps {
   onLoadSample: () => Promise<void>;
   onBuildFromCommander?: (
     commanders: string[],
-    opts: { generateSkeleton: boolean; theme?: string; budgetEur?: number }
-  ) => Promise<void>;
+    opts: { generateSkeleton: boolean; theme?: string; budgetEur?: number; budgetUsd?: number }
+  ) => Promise<{ ok: boolean; error?: string } | void>;
   onExploreAllCards?: () => void;
   onSelectSavedDeck: (entry: SavedDeckEntry) => Promise<void>;
   onDuplicateSavedDeck?: (id: string) => void;
@@ -183,6 +188,8 @@ interface DeckGapsViewProps {
   onBatchUpdatePrints?: (updates: Record<string, PreferredPrint>) => void;
   onResetAllPrints?: () => void;
   onOpenCollection?: () => void;
+  onGoHome?: () => void;
+  onOpenImportDialog?: (defaultTab?: "import" | "build") => void;
   onExploreCommander?: (commanderName: string) => void;
   onExploreTheme?: (themeSlug: string) => void;
   resolveCommanderArt?: (commanderName: string) => Promise<string | null>;
@@ -977,6 +984,8 @@ export function DeckGapsView({
   onBatchUpdatePrints,
   onResetAllPrints,
   onOpenCollection,
+  onGoHome,
+  onOpenImportDialog,
   onExploreCommander,
   onExploreTheme,
   resolveCommanderArt,
@@ -997,6 +1006,7 @@ export function DeckGapsView({
   );
 
   const [expandedRole, setExpandedRole] = useState<string | null>(null);
+  const [roleViewMode, setRoleViewMode] = useState<"visual" | "names">("visual");
   const [expandedComboIds, setExpandedComboIds] = useState<Set<string>>(() => new Set());
   const [draggedCard, setDraggedCard] = useState<CardHit | null>(null);
   const [dragOverCategory, setDragOverCategory] = useState<string | null>(null);
@@ -1134,6 +1144,13 @@ export function DeckGapsView({
     for (const nm of rep?.commanders || []) s.add(cardKey(nm));
     return s;
   }, [deckCards, rep]);
+
+  const deckCardByKey = useMemo(() => {
+    const map = new Map<string, CardHit>();
+    for (const c of deckCards?.commanders || []) map.set(cardKey(c.name), c);
+    for (const e of deckCards?.mainboard || []) map.set(cardKey(e.card.name), e.card);
+    return map;
+  }, [deckCards]);
 
   const roleByName = useMemo(() => {
     const map = new Map<string, string>();
@@ -1486,8 +1503,67 @@ export function DeckGapsView({
     </div>
   );
 
-  const savedDecksStrip =
-    savedDecks.length > 0 ? (
+  const savedDecksStrip = rep ? (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card/70 px-3 py-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        {onGoHome && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={onGoHome}
+            className="h-7 gap-1.5 px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+          >
+            <ArrowLeft className="size-3.5" />
+            All Decks
+            {savedDecks.length > 0 && (
+              <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px]">
+                {savedDecks.length}
+              </Badge>
+            )}
+          </Button>
+        )}
+        {savedDecks.length > 1 && (
+          <Select
+            value={activeDeckId || "__current__"}
+            onValueChange={(id) => {
+              const target = savedDecks.find((d) => d.id === id);
+              if (target) onSelectSavedDeck(target);
+            }}
+          >
+            <SelectTrigger className="h-7 w-[220px] text-xs sm:w-[270px]" aria-label="Switch saved deck">
+              <SelectValue placeholder="Switch deck…" />
+            </SelectTrigger>
+            <SelectContent>
+              {savedDecks.map((d) => (
+                <SelectItem key={d.id} value={d.id}>
+                  {d.title} ({d.cardCount})
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+      </div>
+
+      <Button
+        type="button"
+        variant="secondary"
+        size="xs"
+        onClick={() => {
+          if (onOpenImportDialog) {
+            onOpenImportDialog("import");
+          } else {
+            onDeckTextChange("");
+            setEditorOpen(true);
+          }
+        }}
+        className="h-7 gap-1.5 px-2.5 text-xs font-medium"
+      >
+        <Plus className="size-3.5" />
+        Import / New Deck
+      </Button>
+    </div>
+  ) : savedDecks.length > 0 ? (
       <div className="flex flex-wrap items-center gap-1.5 rounded-lg border bg-card/60 px-3 py-2 text-xs">
         <span className="mr-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
           My Decks ({savedDecks.length})
@@ -1555,20 +1631,6 @@ export function DeckGapsView({
             </div>
           );
         })}
-        {rep && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => {
-              onDeckTextChange("");
-              setEditorOpen(true);
-            }}
-            className="ml-auto h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
-          >
-            + Import Another
-          </Button>
-        )}
       </div>
     ) : null;
 
@@ -2587,50 +2649,17 @@ export function DeckGapsView({
             </CardContent>
           </Card>
 
-          {/* Mana Curve + Color Breakdown + Mana Base Health & Hypergeometric Odds */}
+          {/* Mana Curve (True 2-Axis SVG Chart) + Color Breakdown + Mana Base Health & Hypergeometric Odds */}
           <Card>
             <CardContent className="space-y-5 p-5">
-              <div className="grid grid-cols-1 gap-6 md:grid-cols-[1.35fr_1fr]">
-                <div>
-                  <div className="mb-3 flex items-center justify-between gap-2">
-                    <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                      Mana Curve (Click bar to inspect)
-                    </p>
-                    <span className="font-mono text-[11px] text-muted-foreground">
-                      Avg {rep.composition.avg_mv_nonland.toFixed(2)} MV
-                    </span>
-                  </div>
-                  <div className="flex h-28 items-end gap-3">
-                    {(["0-1", "2", "3", "4", "5", "6+"] as const).map((bucket) => {
-                      const cnt = rep.composition.curve[bucket] || 0;
-                      const maxC = Math.max(
-                        1,
-                        ...["0-1", "2", "3", "4", "5", "6+"].map((b) => rep.composition.curve[b] || 0)
-                      );
-                      const px = Math.max(6, Math.round((cnt / maxC) * 76));
-                      return (
-                        <button
-                          key={bucket}
-                          type="button"
-                          onClick={() => {
-                            setGroupBy("mv");
-                            setCardFilter("");
-                            onSectionChange("cards");
-                          }}
-                          title={`Inspect ${cnt} card${cnt === 1 ? "" : "s"} at ${bucket} MV in Decklist`}
-                          className="group flex flex-1 flex-col items-center gap-1.5 rounded-md px-0.5 py-0.5 transition-colors hover:bg-muted/60"
-                        >
-                          <span className="text-xs font-semibold text-foreground">{cnt}</span>
-                          <div
-                            className="w-full max-w-11 rounded-t-md bg-primary/85 transition-colors group-hover:bg-primary"
-                            style={{ height: `${px}px` }}
-                          />
-                          <span className="text-xs text-muted-foreground">{bucket}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1.35fr_1fr]">
+                <ManaCurveChart
+                  mainboard={deckCards?.mainboard || []}
+                  commanders={deckCards?.commanders || []}
+                  avgMv={rep.composition.avg_mv_nonland}
+                  fallbackCurve={rep.composition.curve}
+                  onInspectCards={onInspectCardHits}
+                />
 
                 <div>
                   {(() => {
@@ -2900,14 +2929,37 @@ export function DeckGapsView({
                       )}
                     </CardHeader>
                     <CardContent className="space-y-1.5 text-xs">
-                      {expensiveCards.map(({ card, price }) => (
+                      {expensiveCards.map(({ card, price }) => {
+                        const art = resolveCardArt(card, preferredPrints).front;
+                        return (
                         <div key={card.name} className="flex items-center justify-between gap-2">
-                          <CardName
-                            name={card.name}
-                            imageUrl={card.image_url}
-                            onInspect={() => onInspectCardHits([card], 0, null)}
-                            className="truncate font-medium text-foreground"
-                          />
+                          <div className="flex min-w-0 items-center gap-2">
+                            {art && (
+                              <button
+                                type="button"
+                                aria-label={`Inspect ${card.name}`}
+                                onClick={(e) => {
+                                  preview?.hidePreview();
+                                  onInspectCardHits([card], 0, e.currentTarget);
+                                }}
+                                onPointerEnter={(e) => {
+                                  if (e.pointerType !== "touch") {
+                                    preview?.showPreview(card.name, e.currentTarget.getBoundingClientRect(), art);
+                                  }
+                                }}
+                                onPointerLeave={() => preview?.hidePreview()}
+                                className={cn("aspect-[488/680] w-6 shrink-0 overflow-hidden bg-[#14110f] ring-1 ring-border/70", MTG_CARD_RADIUS_CLS)}
+                              >
+                                <CardArtworkImg src={smallImageUrl(art) || art} alt="" loading="lazy" imgClassName="h-full w-full scale-[1.015] object-cover" />
+                              </button>
+                            )}
+                            <CardName
+                              name={card.name}
+                              imageUrl={art || card.image_url}
+                              onInspect={() => onInspectCardHits([card], 0, null)}
+                              className="truncate font-medium text-foreground"
+                            />
+                          </div>
                           <div className="flex shrink-0 items-center gap-1.5">
                             <span className="font-mono text-muted-foreground">
                               {formatCurrencyAmount(price, currency)}
@@ -2923,7 +2975,8 @@ export function DeckGapsView({
                             )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </CardContent>
                   </Card>
                 )}
@@ -3123,25 +3176,136 @@ export function DeckGapsView({
                 </div>
               )}
 
-              {expandedRole && (
-                <div className="rounded-lg border bg-muted/35 p-3.5">
-                  <div className="mb-2 flex items-center justify-between text-xs">
-                    <strong className="text-sm">
-                      {ROLE_LABELS[expandedRole] || expandedRole} ({(rep.roles[expandedRole] || []).length})
-                    </strong>
-                    <button
-                      type="button"
-                      onClick={() => setExpandedRole(null)}
-                      className="text-muted-foreground hover:text-foreground"
-                    >
-                      Close
-                    </button>
+              {expandedRole && (() => {
+                const roleNames = rep.roles[expandedRole] || [];
+                const roleHits = roleNames
+                  .map((nm) => deckCardByKey.get(cardKey(nm)))
+                  .filter((c): c is CardHit => Boolean(c));
+                const roleUpgradeTagMap: Record<string, string> = {
+                  ramp: "ramp",
+                  draw_engine: "draw-engine",
+                  spot_removal: "spot-removal",
+                  board_wipe: "sweeper",
+                  stack_counters: "counterspell",
+                  graveyard_hate: "hate-graveyard",
+                };
+                const roleSearchTag = roleUpgradeTagMap[expandedRole];
+                return (
+                <div className="space-y-3 rounded-xl border bg-muted/35 p-3.5 sm:p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2">
+                      <strong className="text-sm text-foreground">
+                        {ROLE_LABELS[expandedRole] || expandedRole} ({roleNames.length})
+                      </strong>
+                      {roleSearchTag && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() =>
+                            onApplyGapQuery({
+                              mode: "discover",
+                              tags_all: [roleSearchTag],
+                              ci: rep.color_identity,
+                              no_gc: effectiveBracket.level < 4,
+                              exclude_lands: true,
+                              for_deck: true,
+                            })
+                          }
+                          className="h-6 gap-1 px-2 text-[11px] text-primary"
+                        >
+                          <Plus className="size-3" />
+                          Find more
+                        </Button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <div className="inline-flex rounded-md border bg-background p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setRoleViewMode("visual")}
+                          title="Visual card grid"
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors",
+                            roleViewMode === "visual"
+                              ? "bg-secondary text-foreground"
+                              : "text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          <LayoutGrid className="size-3" />
+                          Cards
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRoleViewMode("names")}
+                          title="Compact name pills"
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors",
+                            roleViewMode === "names"
+                              ? "bg-secondary text-foreground"
+                              : "text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          <List className="size-3" />
+                          Names
+                        </button>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label="Close role preview"
+                        onClick={() => setExpandedRole(null)}
+                        className="size-6 text-muted-foreground hover:text-foreground"
+                      >
+                        <X className="size-3.5" />
+                      </Button>
+                    </div>
                   </div>
-                  {(rep.roles[expandedRole] || []).length === 0 ? (
+                  {roleNames.length === 0 ? (
                     <p className="text-xs text-muted-foreground">No cards in this deck match this category.</p>
+                  ) : roleViewMode === "visual" && roleHits.length > 0 ? (
+                    <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7">
+                      {roleHits.map((card, i) => {
+                        const art = resolveCardArt(card, preferredPrints).front;
+                        return (
+                          <button
+                            key={`${card.name}-${i}`}
+                            type="button"
+                            onClick={(e) => {
+                              preview?.hidePreview();
+                              onInspectCardHits(roleHits, i, e.currentTarget);
+                            }}
+                            onPointerEnter={(e) => {
+                              if (e.pointerType !== "touch") {
+                                preview?.showPreview(card.name, e.currentTarget.getBoundingClientRect(), art);
+                              }
+                            }}
+                            onPointerLeave={() => preview?.hidePreview()}
+                            title={card.name}
+                            className={cn(
+                              "group aspect-[488/680] w-full overflow-hidden bg-[#14110f] ring-1 ring-border/75 shadow-xs transition-all duration-150 hover:-translate-y-0.5 hover:ring-ring hover:shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                              MTG_CARD_RADIUS_CLS
+                            )}
+                          >
+                            <CardArtworkImg
+                              src={art ? smallImageUrl(art) || art : null}
+                              alt={card.name}
+                              loading="lazy"
+                              imgClassName="h-full w-full scale-[1.015] object-cover"
+                              fallback={
+                                <span className="flex h-full w-full items-center justify-center p-1.5 text-center text-[10px] font-medium text-muted-foreground">
+                                  {card.name}
+                                </span>
+                              }
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
                   ) : (
                     <div className="flex flex-wrap gap-1.5">
-                      {(rep.roles[expandedRole] || []).map((nm, i) => (
+                      {roleNames.map((nm, i) => (
                         <Button
                           key={`${nm}-${i}`}
                           type="button"
@@ -3149,7 +3313,7 @@ export function DeckGapsView({
                           size="sm"
                           onClick={(e) => {
                             preview?.hidePreview();
-                            onInspectRoleCards(rep.roles[expandedRole] || [], i, e.currentTarget);
+                            onInspectRoleCards(roleNames, i, e.currentTarget);
                           }}
                           onPointerEnter={(e) => {
                             if (e.pointerType !== "touch") {
@@ -3165,7 +3329,8 @@ export function DeckGapsView({
                     </div>
                   )}
                 </div>
-              )}
+                );
+              })()}
             </CardContent>
           </Card>
 
@@ -3193,33 +3358,59 @@ export function DeckGapsView({
               </CardHeader>
               <CardContent className="space-y-2">
                 <div className="divide-y divide-border rounded-lg border">
-                  {deckCuts.top_cuts.slice(0, 6).map((cut) => (
+                  {deckCuts.top_cuts.slice(0, 6).map((cut) => {
+                    const hit = deckCardByKey.get(cardKey(cut.name));
+                    const art = hit ? resolveCardArt(hit, preferredPrints).front : null;
+                    return (
                     <div key={cut.name} className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2 text-xs">
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <CardName
-                            name={cut.name}
-                            onInspect={() => onInspectRoleCards([cut.name], 0, null)}
-                            className="font-semibold text-foreground"
-                          />
-                          {cut.mana_cost && <ManaSymbols text={cut.mana_cost} className="text-xs" />}
-                          {cut.classification === "self_nonbo" ? (
-                            <ToneBadge tone="amber" className="px-1.5 py-0 text-[10px]">
-                              Self-Nonbo
-                            </ToneBadge>
-                          ) : cut.classification === "spice" ? (
-                            <ToneBadge tone="violet" className="px-1.5 py-0 text-[10px]">
-                              Unique Spice
-                            </ToneBadge>
-                          ) : (
-                            <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">
-                              Fit {Math.round(cut.fit_percentile)}%
-                            </Badge>
+                      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                        {art && (
+                          <button
+                            type="button"
+                            aria-label={`Inspect ${cut.name}`}
+                            onClick={(e) => {
+                              preview?.hidePreview();
+                              if (hit) onInspectCardHits([hit], 0, e.currentTarget);
+                              else onInspectRoleCards([cut.name], 0, e.currentTarget);
+                            }}
+                            onPointerEnter={(e) => {
+                              if (e.pointerType !== "touch") {
+                                preview?.showPreview(cut.name, e.currentTarget.getBoundingClientRect(), art);
+                              }
+                            }}
+                            onPointerLeave={() => preview?.hidePreview()}
+                            className={cn("aspect-[488/680] w-8 shrink-0 overflow-hidden bg-[#14110f] ring-1 ring-border/75", MTG_CARD_RADIUS_CLS)}
+                          >
+                            <CardArtworkImg src={smallImageUrl(art) || art} alt="" loading="lazy" imgClassName="h-full w-full scale-[1.015] object-cover" />
+                          </button>
+                        )}
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <CardName
+                              name={cut.name}
+                              imageUrl={art}
+                              onInspect={() => onInspectRoleCards([cut.name], 0, null)}
+                              className="font-semibold text-foreground"
+                            />
+                            {cut.mana_cost && <ManaSymbols text={cut.mana_cost} className="text-xs" />}
+                            {cut.classification === "self_nonbo" ? (
+                              <ToneBadge tone="amber" className="px-1.5 py-0 text-[10px]">
+                                Self-Nonbo
+                              </ToneBadge>
+                            ) : cut.classification === "spice" ? (
+                              <ToneBadge tone="violet" className="px-1.5 py-0 text-[10px]">
+                                Unique Spice
+                              </ToneBadge>
+                            ) : (
+                              <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">
+                                Fit {Math.round(cut.fit_percentile)}%
+                              </Badge>
+                            )}
+                          </div>
+                          {cut.reasons && cut.reasons.length > 0 && (
+                            <p className="text-[11px] text-muted-foreground">{cut.reasons.slice(0, 2).join(" · ")}</p>
                           )}
                         </div>
-                        {cut.reasons && cut.reasons.length > 0 && (
-                          <p className="text-[11px] text-muted-foreground">{cut.reasons.slice(0, 2).join(" · ")}</p>
-                        )}
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
                         <Button
@@ -3242,7 +3433,8 @@ export function DeckGapsView({
                         </Button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </CardContent>
             </Card>

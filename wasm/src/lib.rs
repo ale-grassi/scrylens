@@ -533,6 +533,25 @@ pub extern "C" fn build_skeleton(ptr: *const u8, len: usize) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn discover_commanders(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let req: query::DiscoverCommandersReq = match serde_json::from_slice(bytes) {
+            Ok(r) => r,
+            Err(e) => return s.set_err(&format!("Invalid discover_commanders JSON: {e}")),
+        };
+        let Some(ref p) = s.pack else {
+            return s.set_err("Pack not loaded");
+        };
+        match query::discover_commanders(p, s.index.as_ref(), &s.dense, &req) {
+            Ok(val) => s.set_ok(&val),
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn deck_cards(ptr: *const u8, len: usize) -> i32 {
     let bytes = read_input_slice(ptr, len);
     STATE.with(|st| {
@@ -1680,6 +1699,7 @@ mod tests {
             &query::SkeletonRequest {
                 commanders: vec!["Tymna the Weaver".into()],
                 budget_eur: Some(10.0),
+                budget_usd: None,
                 no_gc: Some(true),
                 theme: None,
                 beta_k: Some(8.0),

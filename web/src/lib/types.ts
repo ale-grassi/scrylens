@@ -1,4 +1,4 @@
-export type TabId = "overview" | "cards" | "combos" | "upgrades";
+export type TabId = "home" | "overview" | "cards" | "combos" | "upgrades";
 export type ViewMode = "grid" | "list";
 export type TriageDecision = "keep" | "spare" | "reject" | "pending";
 export type Currency = "eur" | "usd";
@@ -278,6 +278,25 @@ export interface SkeletonResponse {
   deck_text: string;
 }
 
+export type DiscoveryLens = "ai" | "edhrec" | "sleeper" | "newest";
+
+export interface CommanderDiscoveryPick {
+  card: CardHit;
+  lane: "taste_match" | "fresh_colors" | "hidden_gem";
+  match_pct?: number | null;
+  reason: string;
+  shared_themes: string[];
+  inspired_by?: string;
+  is_new_colors: boolean;
+}
+
+export interface CommanderDiscoveryResponse {
+  picks: CommanderDiscoveryPick[];
+  taste_profile: string[];
+  used_synergy_ai: boolean;
+  total_commanders_scanned: number;
+}
+
 export interface CommittedDeck {
   text: string;
   report: GapReport;
@@ -330,6 +349,7 @@ export interface SearchState {
   trig: string;
   releasedAfter: string;
   releasedBefore: string;
+  lens: DiscoveryLens;
   sort: string;
   noGc: boolean;
   noLands: boolean;

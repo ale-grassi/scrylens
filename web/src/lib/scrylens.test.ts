@@ -31,6 +31,12 @@ import {
   saveDeckPrimer,
   saveDeckSnapshot,
 } from "./deckExtras";
+import {
+  isCommanderWishlisted,
+  loadWishlistCommanders,
+  toggleWishlistCommander,
+  updateWishlistCommanderNote,
+} from "./wishlist";
 import type { CardHit, CommittedDeck, SearchState } from "./types";
 
 function makeHit(overrides: Partial<CardHit> & { name: string }): CardHit {
@@ -331,5 +337,46 @@ describe("hypergeomAtLeast math", () => {
     expect(p3).toBeCloseTo(0.80038, 4);
     expect(hypergeomAtLeast(99, 0, 7, 1)).toBe(0);
     expect(hypergeomAtLeast(99, 99, 7, 7)).toBeCloseTo(1, 10);
+  });
+});
+
+describe("wishlist commanders storage", () => {
+  const mem = new Map<string, string>();
+  beforeEach(() => {
+    mem.clear();
+    Object.defineProperty(globalThis, "localStorage", {
+      value: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => mem.set(k, v),
+        removeItem: (k: string) => mem.delete(k),
+      },
+      configurable: true,
+    });
+  });
+
+  it("toggles wishlisted commanders, updates brew notes, and persists cleanly", () => {
+    const r1 = toggleWishlistCommander([], "Y'shtola, Night's Blessed", { colorIdentity: "WUB" });
+    expect(r1.added).toBe(true);
+    expect(isCommanderWishlisted(r1.list, "Y'shtola, Night's Blessed")).toBe(true);
+
+    const noted = updateWishlistCommanderNote(r1.list, "Y'shtola, Night's Blessed", "Esper lifedrain");
+    expect(loadWishlistCommanders()[0].note).toBe("Esper lifedrain");
+
+    const r2 = toggleWishlistCommander(noted, "Y'shtola, Night's Blessed");
+    expect(r2.added).toBe(false);
+    expect(loadWishlistCommanders().length).toBe(0);
+  });
+});
+
+describe("discovery lens and sort separation", () => {
+  it("preserves active lens across parseUnifiedQuery and secondary sort updates", () => {
+    const sleeperState = { ...SEARCH_DEFAULTS, lens: "sleeper" as const, sort: "mv" };
+    const parsed = parseUnifiedQuery("-t:land mv<=3", sleeperState);
+    expect(parsed.lens).toBe("sleeper");
+    expect(parsed.sort).toBe("mv");
+
+    const viaSyntax = parseUnifiedQuery("sort:rare -t:land", SEARCH_DEFAULTS);
+    expect(viaSyntax.lens).toBe("sleeper");
+    expect(viaSyntax.sort).toBe("rrf");
   });
 });

@@ -478,4 +478,135 @@ const partnerSearch = await (
 ).json();
 assert.ok(partnerSearch.total_matches >= 200, `Expected >=200 partner/friends-forever/companion cards, got ${partnerSearch.total_matches}`);
 
+// AI Commander Discovery ("For You") engine against real 32k pack + ScryLens v4 Synergy embeddings
+const discRes = await engine.discoverCommanders({
+  decks: [sampleDeck],
+  favorite_commanders: ["Tymna the Weaver", "Kaalia of the Vast"],
+  lane: "all",
+  limit: 12,
+});
+assert.ok(Array.isArray(discRes.picks) && discRes.picks.length === 12, `Expected 12 commander discovery picks, got ${discRes.picks?.length}`);
+assert.equal(discRes.used_synergy_ai, true, "Expected Commander Discovery to use ScryLens v4 Synergy AI");
+assert.ok(
+  !discRes.picks.some((p) =>
+    ["Kaalia of the Vast", "Kaalia, Zenith Seeker", "Tymna the Weaver"].includes(p.card.name)
+  ),
+  "Commander Discovery must exclude owned/wishlisted commanders AND same-character variants like Kaalia, Zenith Seeker"
+);
+assert.ok(
+  discRes.picks.some((p) => p.lane === "fresh_colors" && p.is_new_colors),
+  "Expected fresh_colors broad-stretch commander picks"
+);
+assert.ok(
+  discRes.picks.some((p) => p.lane === "hidden_gem"),
+  "Expected hidden_gem underplayed commander picks"
+);
+for (const p of discRes.picks.filter((x) => x.lane === "hidden_gem")) {
+  assert.ok(
+    p.card.edhrec_rank == null || p.card.edhrec_rank >= 6500,
+    `Hidden gem '${p.card.name}' has too-popular EDHREC rank #${p.card.edhrec_rank}`
+  );
+}
+// Hidden Gems lane specifically excludes top staples (Atraxa / Ur-Dragon / Edgar Markov / Yuriko)
+const gemOnlyRes = await engine.discoverCommanders({
+  decks: [sampleDeck],
+  lane: "hidden_gem",
+  limit: 12,
+});
+assert.equal(gemOnlyRes.picks.length, 12);
+for (const p of gemOnlyRes.picks) {
+  assert.ok(
+    !["Atraxa, Praetors' Voice", "The Ur-Dragon", "Edgar Markov", "Yuriko, the Tiger's Shadow"].includes(p.card.name),
+    `Popular staple ${p.card.name} must never appear in hidden_gem lane`
+  );
+  assert.ok(p.card.edhrec_rank == null || p.card.edhrec_rank >= 6500);
+}
+// Vibe steering measurably steers even with an existing deck!
+const landfallSteered = await engine.discoverCommanders({
+  decks: [sampleDeck],
+  vibe_tags: ["landfall", "landfall-other"],
+  lane: "taste_match",
+  limit: 12,
+});
+const baseNames = new Set(discRes.picks.map((p) => p.card.name));
+const landfallDiff = landfallSteered.picks.filter((p) => !baseNames.has(p.card.name)).length;
+assert.ok(landfallDiff >= 6, `Expected landfall vibe steering to change >=6 picks, changed ${landfallDiff}`);
+
+// Cold start omits match_pct and disables fresh_colors
+const coldRes = await engine.discoverCommanders({ decks: [], favorite_commanders: [], vibe_tags: [], lane: "all", limit: 8 });
+assert.equal(coldRes.picks.length, 8);
+assert.ok(coldRes.picks.every((p) => p.match_pct === undefined), "Cold start must omit match_pct");
+const coldFresh = await engine.discoverCommanders({ decks: [], favorite_commanders: [], lane: "fresh_colors", limit: 8 });
+assert.equal(coldFresh.picks.length, 0, "Cold start without decks/wishlist must not fabricate fresh_colors picks");
+
+// Wishlist-only user gets real fresh_colors excluding wishlisted color identity
+const wishFresh = await engine.discoverCommanders({
+  decks: [],
+  favorite_commanders: ["Kaalia of the Vast"],
+  lane: "fresh_colors",
+  limit: 8,
+});
+assert.equal(wishFresh.picks.length, 8);
+assert.ok(
+  wishFresh.picks.every((p) => p.is_new_colors && p.card.color_identity !== "WBR" && p.card.name !== "Kaalia, Zenith Seeker"),
+  "Wishlist-only fresh_colors must exclude wishlisted CI (WBR) and same-character variants"
+);
+
+// Shuffle Ideas genuinely produces fresh picks
+const shuffledRes = await engine.discoverCommanders({
+  decks: [sampleDeck],
+  favorite_commanders: ["Tymna the Weaver", "Kaalia of the Vast"],
+  exclude_commanders: discRes.picks.map((p) => p.card.name),
+  lane: "all",
+  seed: 1,
+  limit: 12,
+});
+const shuffleNovel = shuffledRes.picks.filter((p) => !baseNames.has(p.card.name)).length;
+assert.ok(shuffleNovel >= 10, `Expected Shuffle Ideas to surface >=10 fresh picks, got ${shuffleNovel}`);
+
+// Verify all Home Vibe Chip tag slugs exist in the real pack (zero dead chips!)
+const vibeSlugs = [
+  "draw-engine", "repeatable-draw", "draw-matters",
+  "repeatable-creature-tokens", "synergy-token", "repeatable-token-generator",
+  "sacrifice-outlet-creature", "death-trigger", "repeatable-sacrifice-outlet",
+  "magecraft", "prowess-like", "synergy-instant", "synergy-sorcery", "synergy-noncreature",
+  "flicker", "flicker-creature", "flicker-slow",
+  "reanimate", "reanimate-creature", "repeatable-reanimate",
+  "synergy-artifact", "repeatable-artifact-tokens", "sacrifice-outlet-artifact",
+  "synergy-enchantment", "enchantmentfall", "enchantment-engine",
+  "landfall", "landfall-other",
+  "lifegain-matters", "repeatable-lifegain",
+  "wheel", "wheel-one-sided", "wheel-symmetrical",
+  "repeatable-treasures", "synergy-treasure",
+  "group-hug", "selective-group-hug",
+  "synergy-equipment", "synergy-aura", "quick-equip",
+  "repeatable-p1-p1-counters", "gives-p1-p1-counters", "counters-matter",
+];
+const allPackTags = new Set((await engine.tags("", 5000)).map((t) => t.slug));
+for (const slug of vibeSlugs) {
+  assert.ok(allPackTags.has(slug), `Vibe chip slug '${slug}' does not exist in pack!`);
+}
+
+// sleeper_only mask works alongside secondary sort (e.g. mv)
+const sleeperMv = await (
+  await callApi("POST", "/api/discover", {
+    for_deck_text: sampleDeck,
+    sleeper_only: true,
+    sort: "mv",
+    top: 12,
+  })
+).json();
+assert.ok(sleeperMv.top.length > 0, "Expected sleeper_only + sort=mv results");
+assert.ok(sleeperMv.top.every((c) => c.is_sleeper === true), "sleeper_only must return only sleeper cards");
+for (let i = 1; i < sleeperMv.top.length; i++) {
+  assert.ok(sleeperMv.top[i].cmc >= sleeperMv.top[i - 1].cmc, "sleeper_only + sort=mv must stay sorted by MV");
+}
+
+console.log(
+  `  [discovery] sample picks: ${discRes.picks
+    .slice(0, 4)
+    .map((p) => `${p.card.name} [${p.lane} ${p.match_pct ?? "-"}%]`)
+    .join(" | ")}`
+);
+
 console.log("ALL WORKER MCP + MCP-APPS + PROMPTS + CUTS + UPGRADE + SKELETON + HTTP + MEMORY + BRACKET + STRICT-FILTER TESTS PASSED!");

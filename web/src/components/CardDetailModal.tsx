@@ -11,6 +11,7 @@ import {
   Copy,
   Crown,
   ExternalLink,
+  Heart,
   Images,
   Loader2,
   Sparkles,
@@ -87,6 +88,8 @@ interface CardDetailModalProps {
   onFindCheaper?: (card: CardHit) => void;
   onInspectDeckmate?: (cardName: string) => void;
   onSetAsCommander?: (card: CardHit) => void;
+  isCommanderWishlisted?: (cardName: string) => boolean;
+  onToggleCommanderWishlist?: (card: CardHit) => void;
   getCardTag?: (cardName: string) => string;
   onSetCardTag?: (cardName: string, tag: string) => void;
   onAddTag: (slug: string) => void;
@@ -113,6 +116,8 @@ export function CardDetailModal({
   onFindCheaper,
   onInspectDeckmate,
   onSetAsCommander,
+  isCommanderWishlisted,
+  onToggleCommanderWishlist,
   getCardTag,
   onSetCardTag,
   onAddTag,
@@ -719,6 +724,29 @@ export function CardDetailModal({
                     onToggleSave={(c) => onDecide(c, "keep", { toggleOff: true })}
                     className="h-8 shrink-0 px-2.5"
                   />
+                  {card.can_be_commander && onToggleCommanderWishlist && (() => {
+                    const wished = Boolean(isCommanderWishlisted?.(card.name));
+                    return (
+                      <Button
+                        type="button"
+                        variant={wished ? "secondary" : "outline"}
+                        size="sm"
+                        onClick={() => onToggleCommanderWishlist(card)}
+                        title={
+                          wished
+                            ? `Remove ${card.name} from Commanders to Build wishlist`
+                            : `Save ${card.name} to Commanders to Build wishlist on Home`
+                        }
+                        className={cn(
+                          "h-8 shrink-0 gap-1.5 px-2.5 text-xs",
+                          wished && "border-rose-500/50 bg-rose-500/15 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300"
+                        )}
+                      >
+                        <Heart className={cn("size-3.5", wished && "fill-current")} />
+                        {wished ? "Wishlisted" : "Wishlist"}
+                      </Button>
+                    );
+                  })()}
                   {!inActiveDeck && onSwapCard && (
                     <Button
                       type="button"

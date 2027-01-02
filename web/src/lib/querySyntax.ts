@@ -315,6 +315,7 @@ export function parseUnifiedQuery(
     isTransform: null,
     isReprint: null,
     ci: base.ci,
+    lens: base.lens,
     sort: base.sort,
     noLands: false,
     noPop: base.noPop,
@@ -761,7 +762,16 @@ export function parseUnifiedQuery(
         case "order": {
           const mapped = SORT_ALIASES[valLow];
           if (mapped) {
-            next.sort = mapped;
+            if (mapped === "sleeper") {
+              next.lens = "sleeper";
+              next.sort = "rrf";
+            } else if (mapped === "newest") {
+              next.lens = "newest";
+              next.newOnly = true;
+              next.sort = "rrf";
+            } else {
+              next.sort = mapped;
+            }
             return " ";
           }
           return full;

@@ -61,6 +61,7 @@ interface WasmExports {
   check_combos(ptr: number, len: number): number;
   deck_cuts(ptr: number, len: number): number;
   build_skeleton(ptr: number, len: number): number;
+  discover_commanders(ptr: number, len: number): number;
   tags(ptr: number, len: number): number;
   card_detail(ptr: number, len: number): number;
 }
@@ -513,7 +514,17 @@ export class ScrylensWasmEngine {
   }
 
   private callJson<T = Record<string, unknown>>(
-    fnName: "find" | "discover" | "similar" | "gaps" | "check_combos" | "deck_cuts" | "build_skeleton" | "tags" | "card_detail",
+    fnName:
+      | "find"
+      | "discover"
+      | "similar"
+      | "gaps"
+      | "check_combos"
+      | "deck_cuts"
+      | "build_skeleton"
+      | "discover_commanders"
+      | "tags"
+      | "card_detail",
     payload: Record<string, unknown>
   ): T {
     const w = this.requireWasm();
@@ -678,6 +689,7 @@ export class ScrylensWasmEngine {
     req: {
       commanders: string[];
       budget_eur?: number;
+      budget_usd?: number;
       no_gc?: boolean;
       theme?: string;
       beta_k?: number;
@@ -691,6 +703,22 @@ export class ScrylensWasmEngine {
       payload.beta_k = betaK;
     }
     return this.callJson("build_skeleton", payload);
+  }
+
+  public async discoverCommanders(
+    req: {
+      decks?: string[];
+      favorite_commanders?: string[];
+      vibe_tags?: string[];
+      exclude_commanders?: string[];
+      lane?: string;
+      seed?: number;
+      limit?: number;
+    },
+    waitUntil?: (p: Promise<unknown>) => void
+  ): Promise<Record<string, unknown>> {
+    await this.ensureReady(waitUntil);
+    return this.callJson("discover_commanders", req as Record<string, unknown>);
   }
 
   public async tags(

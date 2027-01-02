@@ -99,6 +99,7 @@ export function saveDeckPrimer(deckKey: string, content: string): void {
 
 const BACKUP_KEYS = [
   "scrylens-deck-library-v1",
+  "scrylens-wishlist-v1",
   "scrylens-prints-v1",
   "scrylens-triage-v1",
   "scrylens-last-deck-v1",

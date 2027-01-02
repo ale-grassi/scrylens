@@ -2300,6 +2300,33 @@ impl QuantizedMatrix {
             None => vec![0.0f32; self.n_rows],
         }
     }
+
+    /// Cosine similarity between two quantized card embedding rows (`[-1, 1]`).
+    pub fn row_cosine(&self, a: usize, b: usize) -> f32 {
+        if a >= self.n_rows || b >= self.n_rows || self.dim == 0 {
+            return 0.0;
+        }
+        if self.scales[a] == 0.0 || self.scales[b] == 0.0 {
+            return 0.0;
+        }
+        let dim = self.dim;
+        let ra = &self.data[a * dim..(a + 1) * dim];
+        let rb = &self.data[b * dim..(b + 1) * dim];
+        let mut dot = 0i64;
+        let mut na = 0i64;
+        let mut nb = 0i64;
+        for (&xa, &xb) in ra.iter().zip(rb.iter()) {
+            let ia = xa as i8 as i64;
+            let ib = xb as i8 as i64;
+            dot += ia * ib;
+            na += ia * ia;
+            nb += ib * ib;
+        }
+        if na == 0 || nb == 0 {
+            return 0.0;
+        }
+        (dot as f64 / ((na as f64).sqrt() * (nb as f64).sqrt())) as f32
+    }
 }
 
 #[derive(Debug, Default)]

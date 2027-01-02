@@ -136,6 +136,7 @@ export const SEARCH_DEFAULTS: SearchState = {
   trig: "",
   releasedAfter: "",
   releasedBefore: "",
+  lens: "ai",
   sort: "rrf",
   noGc: false,
   noLands: true,
@@ -357,6 +358,18 @@ export function readStateFromUrl(): {
   next.releasedAfter = sanitizeIsoDate(params.get("after"));
   next.releasedBefore = sanitizeIsoDate(params.get("before"));
   if (params.get("sort")) next.sort = params.get("sort")!;
+  const rawLens = params.get("lens");
+  if (rawLens === "ai" || rawLens === "edhrec" || rawLens === "sleeper" || rawLens === "newest") {
+    next.lens = rawLens;
+  } else if (next.sort === "sleeper") {
+    next.lens = "sleeper";
+    next.sort = "rrf";
+  } else if (params.get("new") === "1" && (next.sort === "newest" || !params.get("sort"))) {
+    next.lens = "newest";
+    if (next.sort === "newest") next.sort = "rrf";
+  } else if (next.edhrec.length > 0) {
+    next.lens = "edhrec";
+  }
   if (params.get("nogc") === "1") next.noGc = true;
   if (params.get("nolands") === "0") next.noLands = false;
   else if (params.get("nolands") === "1") next.noLands = true;
@@ -373,7 +386,9 @@ export function readStateFromUrl(): {
 
   const rawTab = params.get("tab");
   const explicitTab: TabId | null =
-    rawTab === "overview" || rawTab === "deck"
+    rawTab === "home"
+      ? "home"
+      : rawTab === "overview" || rawTab === "deck"
       ? "overview"
       : rawTab === "cards"
       ? "cards"
@@ -397,7 +412,7 @@ export function writeStateToUrl(
   push = false
 ): void {
   const params = new URLSearchParams();
-  if (activeTab !== "overview") params.set("tab", activeTab);
+  if (activeTab !== "home") params.set("tab", activeTab);
   if (state.q) params.set("q", state.q);
   if (state.tags.length) params.set("tags", state.tags.join(","));
   if (state.any.length) params.set("any", state.any.map((g) => g.join(",")).join(";"));
@@ -444,6 +459,7 @@ export function writeStateToUrl(
   if (state.trig) params.set("trig", state.trig);
   if (state.releasedAfter) params.set("after", state.releasedAfter);
   if (state.releasedBefore) params.set("before", state.releasedBefore);
+  if (state.lens && state.lens !== "ai") params.set("lens", state.lens);
   if (state.sort && state.sort !== "rrf") params.set("sort", state.sort);
   if (state.noGc) params.set("nogc", "1");
   if (!state.noLands) params.set("nolands", "0");

@@ -84,6 +84,7 @@ pub struct QueryRequest {
     pub released_after: Option<String>,
     pub released_before: Option<String>,
     pub new_only: Option<bool>,
+    pub sleeper_only: Option<bool>,
     pub no_gc: Option<bool>,
     pub max_gc: Option<usize>,
     pub exclude_lands: Option<bool>,
@@ -784,6 +785,7 @@ fn build_mask(
     let no_gc = req.no_gc.unwrap_or(false);
     let excl_lands = req.exclude_lands.unwrap_or(false);
     let new_only = req.new_only.unwrap_or(false);
+    let sleeper_only = req.sleeper_only.unwrap_or(false);
     let commander_only = req.commander_only.unwrap_or(false);
     let partner_mask =
         TRIG_GENERIC_PARTNER | TRIG_CHOOSE_BG | TRIG_IS_DOCTOR | TRIG_DOCTORS_COMPANION | TRIG_LEGENDARY_BG;
@@ -1048,6 +1050,10 @@ fn build_mask(
             continue;
         }
         if new_only && (fl & FLAG_REPRINT != 0) {
+            mask[i] = false;
+            continue;
+        }
+        if sleeper_only && (fl & FLAG_SLEEPER == 0) {
             mask[i] = false;
             continue;
         }
@@ -2520,6 +2526,8 @@ pub fn deck_cuts(
 pub struct SkeletonRequest {
     pub commanders: Vec<String>,
     pub budget_eur: Option<f32>,
+    #[serde(default)]
+    pub budget_usd: Option<f32>,
     pub no_gc: Option<bool>,
     pub theme: Option<String>,
     pub beta_k: Option<f32>,
@@ -2564,6 +2572,10 @@ pub fn build_skeleton(
         .budget_eur
         .filter(|v| v.is_finite() && *v > 0.0)
         .map(|v| (v * 100.0).round() as u32);
+    let budget_usd_cents = req
+        .budget_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v * 100.0).round() as u32);
     let beta_k = req.beta_k.unwrap_or(8.0);
 
     let mut picked: Vec<usize> = Vec::new();
@@ -2586,6 +2598,12 @@ pub fn build_skeleton(
         }
         if let Some(cap) = budget_cents {
             let p = pack.price_eur_cents.get(i).copied().unwrap_or(0);
+            if p > cap {
+                return false;
+            }
+        }
+        if let Some(cap) = budget_usd_cents {
+            let p = pack.price_usd_cents.get(i).copied().unwrap_or(0);
             if p > cap {
                 return false;
             }
@@ -2842,5 +2860,920 @@ pub fn build_skeleton(
         nonlands: picked.len(),
         lands: lands_added,
         deck_text: out_lines.join("\n") + "\n",
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DiscoverCommandersReq {
+    #[serde(default)]
+    pub decks: Vec<String>,
+    #[serde(default)]
+    pub favorite_commanders: Vec<String>,
+    #[serde(default)]
+    pub vibe_tags: Vec<String>,
+    #[serde(default)]
+    pub exclude_commanders: Vec<String>,
+    #[serde(default)]
+    pub lane: Option<String>,
+    #[serde(default)]
+    pub seed: Option<u32>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommanderDiscoveryPick {
+    pub card: CardHitOut,
+    pub lane: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_pct: Option<u8>,
+    pub reason: String,
+    pub shared_themes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inspired_by: Option<String>,
+    pub is_new_colors: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommanderDiscoveryResponse {
+    pub picks: Vec<CommanderDiscoveryPick>,
+    pub taste_profile: Vec<String>,
+    pub used_synergy_ai: bool,
+    pub total_commanders_scanned: usize,
+}
+
+fn humanize_tag_slug(slug: &str) -> String {
+    match slug {
+        "draw-engine" | "repeatable-draw" | "draw-matters" => return "Card Draw".into(),
+        "repeatable-p1-p1-counters" | "gives-p1-p1-counters" | "gains-p1-p1-counters" => {
+            return "+1/+1 Counters".into();
+        }
+        "counters-matter" => return "Counters".into(),
+        "repeatable-creature-tokens" | "repeatable-token-generator" | "synergy-token" => {
+            return "Tokens".into();
+        }
+        "sacrifice-outlet" | "sacrifice-outlet-creature" | "repeatable-sacrifice-outlet" => {
+            return "Aristocrats".into();
+        }
+        "death-trigger" => return "Death Triggers".into(),
+        "synergy-artifact" | "repeatable-artifact-tokens" => return "Artifacts".into(),
+        "synergy-enchantment" | "enchantmentfall" | "enchantment-engine" => {
+            return "Enchantments".into();
+        }
+        "synergy-equipment" | "quick-equip" => return "Equipment".into(),
+        "synergy-aura" => return "Auras".into(),
+        "synergy-noncreature" | "synergy-instant" | "synergy-sorcery" | "magecraft" | "prowess-like" => {
+            return "Spellslinger".into();
+        }
+        "repeatable-treasures" | "synergy-treasure" => return "Treasures".into(),
+        "flicker" | "flicker-creature" | "flicker-slow" => return "Blink / ETB".into(),
+        "reanimate" | "reanimate-creature" | "repeatable-reanimate" => return "Reanimator".into(),
+        "lifegain-matters" | "repeatable-lifegain" => return "Lifegain".into(),
+        "group-hug" | "selective-group-hug" => return "Group Hug".into(),
+        "wheel" | "wheel-one-sided" | "wheel-symmetrical" => return "Wheels".into(),
+        "landfall" | "landfall-other" => return "Landfall".into(),
+        "mill" | "mill-self" => return "Mill / Graveyard".into(),
+        "cards-in-graveyard-matter" | "recursion" => return "Graveyard Value".into(),
+        _ => {}
+    }
+    let replaced = slug
+        .replace("p1-p1", "+1/+1")
+        .replace("m1-m1", "-1/-1")
+        .replace("synergy-", "")
+        .replace("repeatable-", "");
+    replaced
+        .split('-')
+        .filter(|w| !w.is_empty())
+        .map(|w| match w {
+            "etb" => "ETB".to_string(),
+            "mv" | "cmc" => "MV".to_string(),
+            "+1/+1" | "-1/-1" => w.to_string(),
+            _ => {
+                let mut ch = w.chars();
+                match ch.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), ch.as_str()),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn short_commander_name(full_name: &str) -> String {
+    let front = full_name.split(" // ").next().unwrap_or(full_name).trim();
+    let before_comma = front.split(',').next().unwrap_or(front).trim();
+    if before_comma.len() <= 20 {
+        return before_comma.to_string();
+    }
+    for sep in [" of the ", " of ", " the "] {
+        if let Some(pos) = before_comma.find(sep) {
+            let prefix = before_comma[..pos].trim();
+            if prefix.len() >= 4 {
+                return prefix.to_string();
+            }
+        }
+    }
+    before_comma.to_string()
+}
+
+fn commander_character_stem(full_name: &str) -> Option<String> {
+    let front = full_name.split(" // ").next().unwrap_or(full_name).trim();
+    let before_comma = front.split(',').next().unwrap_or(front).trim();
+    let mut base = before_comma;
+    for sep in [" of the ", " of ", " the ", " from "] {
+        if let Some(pos) = base.find(sep) {
+            if pos >= 4 {
+                base = base[..pos].trim();
+                break;
+            }
+        }
+    }
+    let clean = base.to_ascii_lowercase();
+    if clean.len() < 4 {
+        return None;
+    }
+    if matches!(
+        clean.as_str(),
+        "the" | "lord" | "lady" | "king" | "queen" | "master" | "doctor" | "captain"
+            | "commander" | "general" | "grand" | "high" | "elder" | "archangel"
+            | "dragon" | "angel" | "demon" | "god" | "prince" | "princess" | "duke"
+            | "baron" | "sir" | "saint" | "sister" | "brother" | "father" | "mother"
+    ) || clean.starts_with("the ")
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+fn format_color_identity_name(bits: u8) -> &'static str {
+    match bits & 0x1F {
+        0 => "Colorless",
+        1 => "Mono-White",
+        2 => "Mono-Blue",
+        4 => "Mono-Black",
+        8 => "Mono-Red",
+        16 => "Mono-Green",
+        3 => "Azorius",
+        6 => "Dimir",
+        12 => "Rakdos",
+        24 => "Gruul",
+        17 => "Selesnya",
+        5 => "Orzhov",
+        10 => "Izzet",
+        20 => "Golgari",
+        9 => "Boros",
+        18 => "Simic",
+        7 => "Esper",
+        14 => "Grixis",
+        28 => "Jund",
+        25 => "Naya",
+        19 => "Bant",
+        21 => "Abzan",
+        11 => "Jeskai",
+        22 => "Sultai",
+        13 => "Mardu",
+        26 => "Temur",
+        31 => "5-Color",
+        _ => "4-Color",
+    }
+}
+
+fn is_generic_staple_tag(slug: &str) -> bool {
+    matches!(
+        slug,
+        "ramp"
+            | "mana-rock"
+            | "mana-dork"
+            | "mana-producer"
+            | "mana-fixing"
+            | "color-fixing"
+            | "spot-removal"
+            | "removal"
+            | "removal-creature"
+            | "removal-artifact"
+            | "removal-enchantment"
+            | "removal-permanent"
+            | "sweeper"
+            | "board-wipe"
+            | "tutor"
+            | "card-advantage"
+            | "repeatable-card-advantage"
+            | "pure-draw"
+            | "repeatable-pure-draw"
+            | "draw"
+            | "cantrip"
+            | "counterspell"
+            | "utility-land"
+            | "dual-land"
+            | "fetchland"
+            | "tapland"
+            | "mana-sink"
+            | "bottomless-mana-sink"
+            | "evasion"
+            | "gives-evasion"
+            | "french-vanilla"
+            | "vanilla"
+            | "creature-removal"
+            | "artifact-removal"
+            | "enchantment-removal"
+            | "land-ramp"
+            | "fast-mana"
+            | "synergy-commander"
+            | "unique-type-line"
+            | "unique-mana-cost"
+            | "drawback"
+            | "modal"
+            | "color-break"
+            | "intervening-if-clause"
+            | "name-matters"
+            | "cast-check"
+            | "cast-trigger-you"
+            | "alternative-cost"
+            | "additional-cost"
+            | "cost-ignorer"
+            | "single-target-instant-sorcery"
+            | "delayed-trigger"
+            | "out-of-color-token"
+    )
+}
+
+fn deterministic_jitter(seed: u32, idx: usize) -> f32 {
+    if seed == 0 {
+        return 0.0;
+    }
+    let mut x = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ ((idx as u64).wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let u = ((x & 0xFFFF) as f32) / 65535.0;
+    (u - 0.5) * 0.34
+}
+
+/// Broad-thinking AI Commander Discovery engine:
+/// Builds a multi-deck + wishlist taste profile (192-dim ScryLens v4 Synergy embeddings + distinctive
+/// functional tags), penalizes near-clones & same-character variants of commanders you already play,
+/// supports independent vibe steering, rewards cross-deck bridges, fresh color identities, and true
+/// hidden gems (bottom 65% of commanders by EDHREC rank), and applies MMR diversity reranking.
+pub fn discover_commanders(
+    pack: &Pack,
+    sidx_opt: Option<&SearchIndex>,
+    dense: &DenseModels,
+    req: &DiscoverCommandersReq,
+) -> Result<CommanderDiscoveryResponse, String> {
+    let n = pack.n_cards;
+    let limit = req.limit.unwrap_or(12).clamp(1, 24);
+    let seed = req.seed.unwrap_or(0);
+    let requested_lane = req.lane.as_deref().unwrap_or("all").trim().to_ascii_lowercase();
+
+    let mut excluded_cmdrs: HashSet<usize> = HashSet::new();
+    let mut soft_excluded_cmdrs: HashSet<usize> = HashSet::new();
+    let mut owned_cmdr_idxs: Vec<usize> = Vec::new();
+    let mut owned_cmdr_stems: HashSet<String> = HashSet::new();
+    let mut owned_99_idxs: HashSet<usize> = HashSet::new();
+    let mut owned_cis: HashSet<u8> = HashSet::new();
+    let mut owned_color_union: u8 = 0;
+
+    for raw_ex in req.exclude_commanders.iter().take(64) {
+        let trimmed = raw_ex.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(i) = pack.lookup_card(trimmed).or_else(|| pack.lookup_card(base_name(trimmed))) {
+            soft_excluded_cmdrs.insert(i);
+        }
+    }
+
+    struct DeckTaste {
+        label: String,
+        cards: Vec<usize>,
+        syn_scores: Option<Vec<f32>>,
+    }
+
+    let mut deck_tastes: Vec<DeckTaste> = Vec::new();
+    let mut tag_weights: HashMap<u32, f32> = HashMap::new();
+
+    let mut accumulate_card_tags = |idx: usize, mult: f32| {
+        if idx >= n {
+            return;
+        }
+        for &tid in &pack.card_direct_tags[idx] {
+            let slug = pack.tag_slugs.get(tid as usize);
+            let generic_scale = if is_generic_staple_tag(slug) { 0.08 } else { 1.0 };
+            let idf = tag_idf_light(pack, tid);
+            *tag_weights.entry(tid).or_insert(0.0) += mult * generic_scale * idf;
+        }
+    };
+
+    // 1. Parse each saved deck into its own taste profile (commanders + 99 nonlands)
+    for raw_deck in req.decks.iter().take(24) {
+        let trimmed = raw_deck.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = parse_decklist_text(trimmed) else {
+            continue;
+        };
+        let mut cmdrs_in_deck: Vec<usize> = Vec::new();
+        let mut deck_nonlands: Vec<usize> = Vec::new();
+        let mut deck_ci: u8 = 0;
+
+        for nm in &parsed.commanders {
+            if let Some(i) = pack.lookup_card(nm).or_else(|| pack.lookup_card(base_name(nm))) {
+                excluded_cmdrs.insert(i);
+                owned_cmdr_idxs.push(i);
+                if let Some(stem) = commander_character_stem(pack.names.get(i)) {
+                    owned_cmdr_stems.insert(stem);
+                }
+                cmdrs_in_deck.push(i);
+                deck_ci |= pack.ci_bits[i];
+                deck_nonlands.push(i);
+                accumulate_card_tags(i, 2.2);
+            }
+        }
+        for (nm, _) in &parsed.mainboard {
+            if let Some(i) = pack.lookup_card(nm).or_else(|| pack.lookup_card(base_name(nm))) {
+                if (pack.flags[i] & FLAG_IS_LAND) == 0 {
+                    deck_nonlands.push(i);
+                    owned_99_idxs.insert(i);
+                    accumulate_card_tags(i, 1.0);
+                }
+            }
+        }
+        if !cmdrs_in_deck.is_empty() {
+            owned_cis.insert(deck_ci & 0x1F);
+            owned_color_union |= deck_ci & 0x1F;
+        }
+        if !deck_nonlands.is_empty() {
+            let label = if !cmdrs_in_deck.is_empty() {
+                cmdrs_in_deck
+                    .iter()
+                    .map(|&i| short_commander_name(pack.names.get(i)))
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            } else {
+                "Your Deck".to_string()
+            };
+            deck_tastes.push(DeckTaste {
+                label,
+                cards: deck_nonlands,
+                syn_scores: None,
+            });
+        }
+    }
+
+    // 2. Include wishlisted / favorite commanders in taste profile & owned colors (and exclude from results)
+    let mut fav_idxs: Vec<usize> = Vec::new();
+    for raw_fav in req.favorite_commanders.iter().take(64) {
+        let trimmed = raw_fav.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(i) = pack.lookup_card(trimmed).or_else(|| pack.lookup_card(base_name(trimmed))) {
+            excluded_cmdrs.insert(i);
+            owned_cmdr_idxs.push(i);
+            if let Some(stem) = commander_character_stem(pack.names.get(i)) {
+                owned_cmdr_stems.insert(stem);
+            }
+            let fci = pack.ci_bits[i] & 0x1F;
+            owned_cis.insert(fci);
+            owned_color_union |= fci;
+            fav_idxs.push(i);
+            accumulate_card_tags(i, 2.4);
+        }
+    }
+    if !fav_idxs.is_empty() {
+        deck_tastes.push(DeckTaste {
+            label: "your wishlist".to_string(),
+            cards: fav_idxs,
+            syn_scores: None,
+        });
+    }
+
+    // 3. Explicit vibe tags scored independently so steering works even on a large existing library
+    let mut vibe_slugs: Vec<String> = Vec::new();
+    let mut vibe_tag_weights: HashMap<u32, f32> = HashMap::new();
+    for raw_vibe in req.vibe_tags.iter().take(24) {
+        let clean = raw_vibe.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(tid) = pack.resolve_tag(&clean) {
+            vibe_slugs.push(clean);
+            let idf = tag_idf_light(pack, tid);
+            *vibe_tag_weights.entry(tid).or_insert(0.0) += idf;
+        }
+    }
+    let vibe_tag_pairs: Vec<(u32, f32)> = vibe_tag_weights.into_iter().collect();
+    let has_vibes = !vibe_tag_pairs.is_empty();
+
+    // Extract top readable Playstyle DNA (deduped humanized distinctive archetypes)
+    let mut tag_pairs: Vec<(u32, f32)> = tag_weights.into_iter().collect();
+    tag_pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let top_taste_pairs: Vec<(u32, f32)> = tag_pairs.into_iter().take(36).collect();
+    let mut taste_profile: Vec<String> = Vec::new();
+    let mut seen_dna: HashSet<String> = HashSet::new();
+    for &(tid, _) in &top_taste_pairs {
+        let slug = pack.tag_slugs.get(tid as usize);
+        if is_generic_staple_tag(slug) {
+            continue;
+        }
+        let nice = humanize_tag_slug(slug);
+        if seen_dna.insert(nice.to_ascii_lowercase()) {
+            taste_profile.push(nice);
+            if taste_profile.len() >= 6 {
+                break;
+            }
+        }
+    }
+
+    // 4. Identify all candidate commanders in the pack & compute commander-relative Hidden Gem rank threshold
+    let mut cmdr_mask = vec![false; n];
+    let mut cmdr_indices: Vec<usize> = Vec::new();
+    let mut all_cmdr_ranks: Vec<u32> = Vec::new();
+    for i in 0..n {
+        if (pack.flags[i] & FLAG_SINGLE_CMDR) != 0 {
+            if pack.edhrec_rank[i] > 0 {
+                all_cmdr_ranks.push(pack.edhrec_rank[i]);
+            }
+            if !excluded_cmdrs.contains(&i) && pack.oracles.get(i).trim().len() >= 12 {
+                cmdr_mask[i] = true;
+                cmdr_indices.push(i);
+            }
+        }
+    }
+    all_cmdr_ranks.sort_unstable();
+    // Bottom 65% of all commanders by EDHREC rank (and >= #6,500) excludes top format staples (Atraxa/Ur-Dragon/Edgar/Yuriko)
+    let hidden_gem_rank_floor = if !all_cmdr_ranks.is_empty() {
+        let p35 = all_cmdr_ranks[(all_cmdr_ranks.len() * 35) / 100];
+        p35.max(6500)
+    } else {
+        6500
+    };
+
+    let used_synergy_ai = dense.has_synergy() && !deck_tastes.is_empty();
+    if let Some(ref syn) = dense.synergy {
+        for dt in &mut deck_tastes {
+            if let Some(q) = syn.pool_rows(&dt.cards) {
+                dt.syn_scores = Some(syn.dot_masked(&q, Some(&cmdr_mask)));
+            }
+        }
+    }
+
+    // Compute Tag-IDF similarity across candidate commanders (library + separate vibe steering)
+    let tag_scores = if !top_taste_pairs.is_empty() {
+        score_tag_weighted_light(pack, &top_taste_pairs, false)
+    } else {
+        vec![0.0f32; n]
+    };
+    let max_tag_score = cmdr_indices
+        .iter()
+        .map(|&i| tag_scores[i])
+        .fold(0.0f32, f32::max)
+        .max(1e-6);
+
+    let vibe_scores = if has_vibes {
+        score_tag_weighted_light(pack, &vibe_tag_pairs, false)
+    } else {
+        vec![0.0f32; n]
+    };
+    let max_vibe_score = cmdr_indices
+        .iter()
+        .map(|&i| vibe_scores[i])
+        .fold(0.0f32, f32::max)
+        .max(1e-6);
+
+    let taste_tag_map: HashMap<u32, f32> = top_taste_pairs.iter().copied().collect();
+    let vibe_tag_set: HashSet<u32> = vibe_tag_pairs.iter().map(|&(tid, _)| tid).collect();
+
+    struct ScoredCmdr {
+        idx: usize,
+        raw_fit: f32,
+        taste_score: f32,
+        fresh_score: f32,
+        gem_score: f32,
+        is_new_colors: bool,
+        is_hidden_gem: bool,
+        inspired_by: Option<String>,
+        bridge_second: Option<String>,
+        shared_themes: Vec<String>,
+    }
+
+    let mut scored: Vec<ScoredCmdr> = Vec::with_capacity(cmdr_indices.len());
+    let has_library_taste = !deck_tastes.is_empty() || !top_taste_pairs.is_empty();
+    let has_any_taste = has_library_taste || has_vibes;
+
+    for &i in &cmdr_indices {
+        let mut best_deck_sim = -1.0f32;
+        let mut second_deck_sim = -1.0f32;
+        let mut best_deck_label: Option<String> = None;
+        let mut second_deck_label: Option<String> = None;
+        let mut sum_deck_sim = 0.0f32;
+        let mut n_deck_syn = 0usize;
+        let mut bridges = 0usize;
+
+        for dt in &deck_tastes {
+            if let Some(ref sc) = dt.syn_scores {
+                let v = sc[i];
+                sum_deck_sim += v;
+                n_deck_syn += 1;
+                if v > 0.21 {
+                    bridges += 1;
+                }
+                if v > best_deck_sim {
+                    second_deck_sim = best_deck_sim;
+                    second_deck_label = best_deck_label.take();
+                    best_deck_sim = v;
+                    best_deck_label = Some(dt.label.clone());
+                } else if v > second_deck_sim {
+                    second_deck_sim = v;
+                    second_deck_label = Some(dt.label.clone());
+                }
+            }
+        }
+
+        let syn_raw = if n_deck_syn > 0 {
+            let mean_s = sum_deck_sim / (n_deck_syn as f32);
+            (0.65 * best_deck_sim + 0.35 * mean_s).max(0.0)
+        } else {
+            0.0
+        };
+
+        // Anti-clone broadening penalty: steer away from near-clones & same-character variants
+        let mut max_clone = 0.0f32;
+        if let Some(ref syn) = dense.synergy {
+            for &oc in &owned_cmdr_idxs {
+                let c = syn.row_cosine(i, oc);
+                if c > max_clone {
+                    max_clone = c;
+                }
+            }
+        }
+        let mut clone_pen = if max_clone > 0.55 {
+            1.25 * (max_clone - 0.55)
+        } else {
+            0.0
+        };
+        if let Some(stem) = commander_character_stem(pack.names.get(i)) {
+            if owned_cmdr_stems.contains(&stem) {
+                clone_pen += 0.75;
+            }
+        }
+        // Gently downweight legendaries already played inside the user's 99 so Discovery surfaces fresh builds
+        let in_99_pen = if owned_99_idxs.contains(&i) { 0.24 } else { 0.0 };
+
+        let tag_norm = (tag_scores[i] / max_tag_score).clamp(0.0, 1.0);
+        let vibe_norm = if has_vibes {
+            (vibe_scores[i] / max_vibe_score).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let syn_norm = (syn_raw / 0.48).clamp(0.0, 1.15);
+        let bridge_bonus = if bridges >= 2 && second_deck_sim > 0.21 { 0.09 } else { 0.0 };
+
+        let rk = pack.edhrec_rank[i];
+        let is_hidden_gem = rk == 0 || rk >= hidden_gem_rank_floor;
+        let pop_prior = if rk > 0 {
+            (1.0 / ((rk as f32).ln_1p() + 1.5)) * 0.14
+        } else {
+            0.02
+        };
+
+        let ci = pack.ci_bits[i] & 0x1F;
+        let is_new_colors = !owned_cis.is_empty() && !owned_cis.contains(&ci);
+        let novel_color_bits = if owned_color_union != 0 {
+            (ci & !owned_color_union).count_ones() as f32
+        } else {
+            0.0
+        };
+        let color_novelty = if is_new_colors {
+            0.12 + (novel_color_bits * 0.045).min(0.14)
+        } else {
+            -0.40
+        };
+
+        // Raw un-jittered fit score for calibrated % match (never mixes shuffle noise or MMR)
+        let library_fit = if used_synergy_ai {
+            0.62 * syn_norm + 0.38 * tag_norm
+        } else if has_library_taste {
+            tag_norm
+        } else {
+            0.0
+        };
+        let raw_fit = if !has_any_taste {
+            0.0
+        } else if has_vibes && has_library_taste {
+            0.54 * library_fit + 0.46 * vibe_norm
+        } else if has_vibes {
+            vibe_norm
+        } else {
+            library_fit
+        };
+
+        let base_fit = if !has_any_taste {
+            let tag_rich = (pack.card_direct_tags[i].len().min(8) as f32) * 0.04;
+            pop_prior * 3.0 + tag_rich
+        } else if has_vibes && has_library_taste {
+            0.50 * library_fit + 0.46 * vibe_norm + pop_prior + bridge_bonus - clone_pen - in_99_pen
+        } else if has_vibes {
+            0.88 * vibe_norm + pop_prior * 1.1
+        } else if used_synergy_ai {
+            0.60 * syn_norm + 0.34 * tag_norm + pop_prior + bridge_bonus - clone_pen - in_99_pen
+        } else {
+            0.82 * tag_norm + pop_prior * 1.15 - clone_pen - in_99_pen
+        };
+
+        let jitter = deterministic_jitter(seed, i);
+        let soft_ex_pen = if soft_excluded_cmdrs.contains(&i) { 0.42 } else { 0.0 };
+        let taste_score = base_fit + jitter - soft_ex_pen;
+        let fresh_score = base_fit + color_novelty - 0.5 * clone_pen + jitter - soft_ex_pen;
+        let gem_richness = (pack.card_direct_tags[i].len().min(6) as f32) * 0.025;
+        let gem_score = if is_hidden_gem {
+            (if has_any_taste {
+                raw_fit + bridge_bonus - clone_pen - in_99_pen
+            } else {
+                gem_richness * 2.0
+            }) + gem_richness
+                + jitter
+                - soft_ex_pen
+        } else {
+            -99.0
+        };
+
+        // Shared distinctive themes (prefer vibe matches & card-specific tags over generic draw)
+        let mut shared: Vec<(f32, String)> = Vec::new();
+        let mut seen_t: HashSet<String> = HashSet::new();
+        for &tid in &pack.card_direct_tags[i] {
+            let slug = pack.tag_slugs.get(tid as usize);
+            if is_generic_staple_tag(slug) {
+                continue;
+            }
+            let w = if vibe_tag_set.contains(&tid) {
+                100.0
+            } else if let Some(&tw) = taste_tag_map.get(&tid) {
+                tw
+            } else {
+                continue;
+            };
+            let nice = humanize_tag_slug(slug);
+            if seen_t.insert(nice.to_ascii_lowercase()) {
+                shared.push((w, nice));
+            }
+        }
+        shared.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut shared_themes: Vec<String> = shared.into_iter().take(2).map(|(_, s)| s).collect();
+        if shared_themes.is_empty() {
+            for &tid in &pack.card_direct_tags[i] {
+                let slug = pack.tag_slugs.get(tid as usize);
+                if !is_generic_staple_tag(slug) {
+                    let nice = humanize_tag_slug(slug);
+                    if seen_t.insert(nice.to_ascii_lowercase()) {
+                        shared_themes.push(nice);
+                        if shared_themes.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        scored.push(ScoredCmdr {
+            idx: i,
+            raw_fit,
+            taste_score,
+            fresh_score,
+            gem_score,
+            is_new_colors,
+            is_hidden_gem,
+            inspired_by: best_deck_label,
+            bridge_second: if bridges >= 2 && second_deck_sim > 0.21 {
+                second_deck_label
+            } else {
+                None
+            },
+            shared_themes,
+        });
+    }
+
+    // 5. MMR Diverse Selection across requested lane(s)
+    let mut picked_indices: Vec<usize> = Vec::new();
+    let mut picked_set: HashSet<usize> = HashSet::new();
+    let mut picked_ci_counts: HashMap<u8, usize> = HashMap::new();
+    let mut final_picks: Vec<CommanderDiscoveryPick> = Vec::with_capacity(limit);
+
+    let select_best_for_lane = |lane: &'static str,
+                                scored: &[ScoredCmdr],
+                                picked_indices: &[usize],
+                                picked_set: &HashSet<usize>,
+                                picked_ci_counts: &HashMap<u8, usize>|
+     -> Option<usize> {
+        let mut best_pos: Option<usize> = None;
+        let mut best_val = f32::NEG_INFINITY;
+        for (pos, sc) in scored.iter().enumerate() {
+            if picked_set.contains(&sc.idx) {
+                continue;
+            }
+            if lane == "fresh_colors" && (owned_cis.is_empty() || !sc.is_new_colors) {
+                continue;
+            }
+            if lane == "hidden_gem" && !sc.is_hidden_gem {
+                continue;
+            }
+            let raw = match lane {
+                "fresh_colors" => sc.fresh_score,
+                "hidden_gem" => sc.gem_score,
+                _ => sc.taste_score,
+            };
+            if raw < -50.0 {
+                continue;
+            }
+            let mut mmr_pen = 0.0f32;
+            if let Some(ref syn) = dense.synergy {
+                let mut max_picked_sim = 0.0f32;
+                for &pidx in picked_indices {
+                    let s = syn.row_cosine(sc.idx, pidx);
+                    if s > max_picked_sim {
+                        max_picked_sim = s;
+                    }
+                }
+                mmr_pen += 0.36 * max_picked_sim.max(0.0);
+            }
+            let ci = pack.ci_bits[sc.idx] & 0x1F;
+            let ci_rep = *picked_ci_counts.get(&ci).unwrap_or(&0) as f32;
+            mmr_pen += 0.11 * ci_rep;
+            let val = raw - mmr_pen;
+            if val > best_val {
+                best_val = val;
+                best_pos = Some(pos);
+            }
+        }
+        best_pos
+    };
+
+    let lane_schedule: Vec<&'static str> = match requested_lane.as_str() {
+        "taste_match" => vec!["taste_match"; limit],
+        "fresh_colors" => {
+            if owned_cis.is_empty() {
+                vec![]
+            } else {
+                vec!["fresh_colors"; limit]
+            }
+        }
+        "hidden_gem" => vec!["hidden_gem"; limit],
+        _ => {
+            let mut sched = Vec::with_capacity(limit);
+            let cycle: [&'static str; 3] = if owned_cis.is_empty() {
+                ["taste_match", "taste_match", "hidden_gem"]
+            } else {
+                ["taste_match", "fresh_colors", "hidden_gem"]
+            };
+            for k in 0..limit {
+                sched.push(cycle[k % 3]);
+            }
+            sched
+        }
+    };
+
+    let max_raw_fit = scored
+        .iter()
+        .map(|s| s.raw_fit)
+        .fold(0.0f32, f32::max)
+        .max(0.25);
+
+    for target_lane in lane_schedule {
+        let mut effective_lane = target_lane;
+        let pick = match select_best_for_lane(
+            target_lane,
+            &scored,
+            &picked_indices,
+            &picked_set,
+            &picked_ci_counts,
+        ) {
+            Some(p) => Some(p),
+            None if requested_lane == "all" && target_lane != "taste_match" => {
+                effective_lane = "taste_match";
+                select_best_for_lane(
+                    "taste_match",
+                    &scored,
+                    &picked_indices,
+                    &picked_set,
+                    &picked_ci_counts,
+                )
+            }
+            None => None,
+        };
+        let Some(pos) = pick else {
+            break;
+        };
+        let sc = &scored[pos];
+        let match_pct = if has_any_taste {
+            let rel = (sc.raw_fit / max_raw_fit).clamp(0.0, 1.0);
+            Some((42.0 + rel * 54.0).round().clamp(40.0, 96.0) as u8)
+        } else {
+            None
+        };
+
+        let ci_name = format_color_identity_name(pack.ci_bits[sc.idx]);
+        let themes_str = if sc.shared_themes.len() >= 2 {
+            format!("{} & {}", sc.shared_themes[0], sc.shared_themes[1])
+        } else if sc.shared_themes.len() == 1 {
+            sc.shared_themes[0].clone()
+        } else {
+            String::new()
+        };
+
+        let reason = match effective_lane {
+            "hidden_gem" => {
+                let rk = pack.edhrec_rank[sc.idx];
+                let rk_lbl = if rk > 0 {
+                    format!("EDHREC #{rk}")
+                } else {
+                    "rare pick".to_string()
+                };
+                if !vibe_slugs.is_empty() && !themes_str.is_empty() {
+                    format!("Underplayed {ci_name} gem ({rk_lbl}) built around {themes_str}.")
+                } else if let Some(ref d1) = sc.inspired_by {
+                    if !themes_str.is_empty() {
+                        format!("Underplayed ({rk_lbl}) {ci_name} twist on {themes_str} from {d1}.")
+                    } else {
+                        format!("Underplayed {ci_name} gem ({rk_lbl}) echoing {d1}'s core engines.")
+                    }
+                } else if !themes_str.is_empty() {
+                    format!("Underplayed {ci_name} gem ({rk_lbl}) centered on {themes_str}.")
+                } else {
+                    format!("Underplayed {ci_name} commander ({rk_lbl}) with fresh build-around lines.")
+                }
+            }
+            "fresh_colors" => {
+                if let (Some(ref d1), Some(ref d2)) = (&sc.inspired_by, &sc.bridge_second) {
+                    if !themes_str.is_empty() {
+                        format!("Fresh {ci_name} colors bridging {d1} & {d2} via {themes_str}.")
+                    } else {
+                        format!("Fresh {ci_name} pivot combining {d1} & {d2} play patterns.")
+                    }
+                } else if let Some(ref d1) = sc.inspired_by {
+                    if !themes_str.is_empty() {
+                        format!("New {ci_name} colors bringing {themes_str} energy from {d1}.")
+                    } else {
+                        format!("New {ci_name} identity with engines your {d1} list enjoys.")
+                    }
+                } else if !themes_str.is_empty() {
+                    format!("Fresh {ci_name} take on {themes_str}.")
+                } else {
+                    format!("Fresh {ci_name} commander outside your current decks.")
+                }
+            }
+            _ => {
+                if !vibe_slugs.is_empty() && !themes_str.is_empty() {
+                    if let Some(ref d1) = sc.inspired_by {
+                        format!("Steered toward {themes_str} while keeping {d1}'s synergy feel.")
+                    } else {
+                        format!("{ci_name} build-around tuned to your {themes_str} vibe.")
+                    }
+                } else if let (Some(ref d1), Some(ref d2)) = (&sc.inspired_by, &sc.bridge_second) {
+                    if !themes_str.is_empty() {
+                        format!("Bridges {d1} & {d2} through {themes_str}.")
+                    } else {
+                        format!("Synthesizes engines shared across {d1} & {d2}.")
+                    }
+                } else if let Some(ref d1) = sc.inspired_by {
+                    if !themes_str.is_empty() {
+                        format!("Resonates with {d1} via {themes_str}.")
+                    } else {
+                        format!("Strong ScryLens AI synergy fit for {d1}'s play patterns.")
+                    }
+                } else if !themes_str.is_empty() {
+                    format!("Distinctive {ci_name} build-around centered on {themes_str}.")
+                } else {
+                    format!("Creative {ci_name} commander pick from ScryLens AI.")
+                }
+            }
+        };
+
+        picked_indices.push(sc.idx);
+        picked_set.insert(sc.idx);
+        let ci = pack.ci_bits[sc.idx] & 0x1F;
+        *picked_ci_counts.entry(ci).or_insert(0) += 1;
+
+        let card = format_hit(pack, sidx_opt, sc.idx);
+        final_picks.push(CommanderDiscoveryPick {
+            card,
+            lane: effective_lane,
+            match_pct,
+            reason,
+            shared_themes: sc.shared_themes.clone(),
+            inspired_by: sc.inspired_by.clone(),
+            is_new_colors: sc.is_new_colors,
+        });
+    }
+
+    Ok(CommanderDiscoveryResponse {
+        picks: final_picks,
+        taste_profile,
+        used_synergy_ai,
+        total_commanders_scanned: cmdr_indices.len(),
     })
 }

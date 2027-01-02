@@ -303,16 +303,18 @@ export function BracketBadge({
   level,
   label,
   title,
+  appearance = "surface",
   className,
 }: {
   level: number;
   label: string;
   title?: string;
+  appearance?: "glass" | "surface";
   className?: string;
 }) {
   const tone: SemanticTone = level >= 4 ? "rose" : level === 3 ? "amber" : "sky";
   return (
-    <ToneBadge tone={tone} appearance="surface" title={title} className={cn("rounded-full px-2.5 py-0.5 text-xs font-semibold", className)}>
+    <ToneBadge tone={tone} appearance={appearance} title={title} className={cn("rounded-full px-2.5 py-0.5 text-xs font-semibold", className)}>
       {label}
     </ToneBadge>
   );

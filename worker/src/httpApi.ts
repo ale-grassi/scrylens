@@ -823,6 +823,7 @@ export async function handleHttpApiRequest(
           commanders,
           theme: typeof body.theme === "string" ? body.theme.slice(0, 120) : undefined,
           budget_eur: typeof body.budget_eur === "number" && Number.isFinite(body.budget_eur) ? body.budget_eur : undefined,
+          budget_usd: typeof body.budget_usd === "number" && Number.isFinite(body.budget_usd) ? body.budget_usd : undefined,
           no_gc: body.no_gc === undefined ? true : Boolean(body.no_gc),
         },
         waitUntil
@@ -1007,6 +1008,7 @@ export async function handleHttpApiRequest(
                 ? Math.max(-0.35, Math.min(0.75, body.synergy_cfg_gamma))
                 : undefined,
           new_only: Boolean(body.new_only),
+          sleeper_only: Boolean(body.sleeper_only),
           strict_structured: body.strict_structured === undefined ? true : Boolean(body.strict_structured),
           sort: typeof body.sort === "string" ? body.sort : "rrf",
           top,
