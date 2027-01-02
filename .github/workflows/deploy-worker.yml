@@ -46,6 +46,15 @@ jobs:
           npm run sync-wasm
           npm run typecheck
 
+      - name: Run Worker integration & memory tests (when pack is present)
+        working-directory: worker
+        run: |
+          if [ -f ../web/dist/manifest.json ]; then
+            npm test
+          else
+            echo "Skipping local pack test (no web/dist/manifest.json in checkout; gated in pages.yml)."
+          fi
+
       - name: Deploy to Cloudflare Workers
         working-directory: worker
         env:

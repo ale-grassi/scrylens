@@ -2,6 +2,30 @@
 
 All notable changes to `scrylens` will be documented in this file.
 
+## [0.4.0] - 2027-01-02
+
+### Added
+- **ScryLens v4 Whole-Deck Set Transformer AI & Superpowers:**
+  - Amortized `<5 ms` Leave-One-Out cut-candidate scoring (`deck_cuts`) + **Incumbent Guardrail Self-Audit** surfacing real self-nonbos while protecting unique spice (`alpha_in`), sole role providers, and live combo pieces.
+  - **"Why ScryLens v4 picked this"** attribution (`top_deckmates`, `signal_source`, `shared_tags`) on top recommendations and MCP Apps cards.
+  - Side-by-side **Cut → Add Swap Workbench** (`SwapWorkbenchDialog`) with live MV/price/size deltas, same-role cut ranking, and atomic 1-Undo execution.
+  - **Build Around a Commander** iterative 4-wave 100-card starter generator (`build_skeleton`) + **Open Landing** (`My Deck` | `Explore Cards`) lifting the no-deck lock.
+  - Upgraded **Considering / Cuts / Rejected** triage drawer preserving imported `Maybeboard` / `Considering` zones.
+- **Deckbuilder & Analytics Completeness:**
+  - True **Mana Base Diagnostics** separating Lands-Only vs +Rocks/Dorks color sources, hybrid/DFC-aware pip math, Untapped / Conditional / Always-Tapped land strip, exact **Hypergeometric opening-hand odds**, interactive clickable Mana Curve bars, Card Type breakdown (with Instant vs Sorcery split), Top-5 Most Expensive Cards + 1-click **Cheaper Alt**, Tokens Needed checklist, **Deck-vs-Deck Diff** against saved decks, and `+` quantity steppers.
+  - Lightweight interactive **Goldfish Playtest Table** inside `SampleHandDialog` (Command Zone + live `+2` Tax, Battlefield Lands & Permanents tap/untap, GY/Exile/Library Scry/Mill/Tutor, Next Turn + Draw, Life Counter).
+  - Client-side **3×3 Printable Proxy PDF Sheet** (`63mm × 88mm` `@media print`, honoring preferred printings & DFC backs) + CSV & Markdown exports.
+  - Expanded SSRF-safe direct URL imports: **Scryfall Decks**, **ScryLens `#deck=`**, **MTGGoldfish**, **Deckstats**, **TappedOut**, plus Archidekt `deletedAt` fix and ManaBox recognition.
+- **Cloudflare Worker, MCP Apps & Antigravity Plugin:**
+  - Added `scrylens_cuts` and `scrylens_upgrade` (with `com.google.antigravity/ui` `aux_pane` workbench entrypoint), 5 guided MCP prompts (`prompts/list`, `prompts/get`), `POST /api/{cuts,upgrade,skeleton}`, fault-tolerant `scrylens_show_swaps`, `MCP-Protocol-Version` headers, Workers Observability logs + traces, and packaged **Antigravity Plugin** (`plugin/scrylens/`, validated strictly).
+  - Brought Python CLI (`scrylens cuts`, `--tactical-steer`, `--no-guardrails`), Python SDK (`client.cuts()`, `client.card_detail()`), and stdio `scrylens mcp` to full parity.
+- **SEO, Offline PWA & CI Hardening:**
+  - Full Open Graph / Twitter Card metadata, generated `og-image.png` & PWA PNG icons, `site.webmanifest`, offline app-shell `sw.js`, `robots.txt`, and `sitemap.xml`.
+  - Added Vitest unit tests in `web/`, Rust↔Python parity tests in `tests/`, and gated GitHub Actions CI/Worker/Pages workflows with Worker tests and Web unit tests.
+
+### Fixed
+- Fixed 15 core bugs across WASM, Worker, Python, and Web UI: preserved `cfgGamma` across query re-parses, fixed inverted `tou<=`/`date<=`/`year<` operators and card subtype (`t:dragon`) filtering, unified `PERMANENT_FAST_MANA_GCS` with `FLAG_GC` and `max_gc` (including Game Changer lands like `Ancient Tomb`), separated Spellbook `"S"`/`"C"` late-game 2-card combos (Bracket 3) from early-game Bracket 4+ combos, fixed false-positive attack-trigger nonbos on global/defensive triggers, fixed cold-boot Worker `"warming full index…"` stall, switched saved deck library to UUID keys with Rename/Duplicate, applied `preferredPrints` globally, fixed touch/mobile visibility and modal keyboard drill-stack, and saved ~2.3 MiB WASM linear memory (`32.63 MiB` total in Worker).
+
 ## [Unreleased]
 
 ### Added

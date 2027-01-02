@@ -59,6 +59,8 @@ interface WasmExports {
   similar(ptr: number, len: number): number;
   gaps(ptr: number, len: number): number;
   check_combos(ptr: number, len: number): number;
+  deck_cuts(ptr: number, len: number): number;
+  build_skeleton(ptr: number, len: number): number;
   tags(ptr: number, len: number): number;
   card_detail(ptr: number, len: number): number;
 }
@@ -79,7 +81,7 @@ export class EngineError extends Error {
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const USER_AGENT = "scrylens-mcp-worker/0.3 (+https://github.com/ale-grassi/scrylens)";
+const USER_AGENT = "scrylens-mcp-worker/0.4 (+https://scrylens.agras.si)";
 const MAX_REGEX_LEN = 120;
 const MAX_UNBOUNDED_QUANTIFIERS = 2;
 const MAX_TOTAL_VARIABLE_QUANTIFIERS = 3;
@@ -511,7 +513,7 @@ export class ScrylensWasmEngine {
   }
 
   private callJson<T = Record<string, unknown>>(
-    fnName: "find" | "discover" | "similar" | "gaps" | "check_combos" | "tags" | "card_detail",
+    fnName: "find" | "discover" | "similar" | "gaps" | "check_combos" | "deck_cuts" | "build_skeleton" | "tags" | "card_detail",
     payload: Record<string, unknown>
   ): T {
     const w = this.requireWasm();
@@ -648,6 +650,39 @@ export class ScrylensWasmEngine {
       throw new EngineError("Commander Spellbook combo pack is currently unavailable.", 503);
     }
     return this.callJson("check_combos", { deck: deckText, limit });
+  }
+
+  public async deckCuts(
+    deckText: string,
+    limit = 12,
+    waitUntil?: (p: Promise<unknown>) => void
+  ): Promise<Record<string, unknown>> {
+    await this.ensureReady(waitUntil);
+    const payload: Record<string, unknown> = { deck: deckText, limit };
+    const betaK = this.manifest?.models?.synergy?.beta_k;
+    if (typeof betaK === "number") {
+      payload.synergy_beta_k = betaK;
+    }
+    return this.callJson("deck_cuts", payload);
+  }
+
+  public async buildSkeleton(
+    req: {
+      commanders: string[];
+      budget_eur?: number;
+      no_gc?: boolean;
+      theme?: string;
+      beta_k?: number;
+    },
+    waitUntil?: (p: Promise<unknown>) => void
+  ): Promise<Record<string, unknown>> {
+    await this.ensureReady(waitUntil);
+    const payload: Record<string, unknown> = { ...req };
+    const betaK = this.manifest?.models?.synergy?.beta_k;
+    if (typeof betaK === "number" && payload.beta_k === undefined) {
+      payload.beta_k = betaK;
+    }
+    return this.callJson("build_skeleton", payload);
   }
 
   public async tags(

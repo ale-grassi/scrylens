@@ -12,7 +12,6 @@ from typing import Any
 
 from . import discovery as discover_mod
 from . import find as find_mod
-from . import gaps as gaps_mod
 from . import mcp_server as mcp_mod
 from . import refresh as refresh_mod
 from . import render as render_mod
@@ -165,11 +164,11 @@ def _cmd_refresh(args: argparse.Namespace) -> int:
             except Exception as exc:
                 if args.with_synergy:
                     raise
-                print(f"[warn] Skipping stale or invalid cached Synergy-128 artifact ({exc}).", file=sys.stderr)
+                print(f"[warn] Skipping stale or invalid cached ScryLens v4 artifact ({exc}).", file=sys.stderr)
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
-            syn_s = f", Synergy-128={'yes' if res.get('synergy_128') else 'no'}" if (args.with_synergy or res.get("synergy_128")) else ""
+            syn_s = f", ScryLens v4={'yes' if res.get('synergy_128') else 'no'}" if (args.with_synergy or res.get("synergy_128")) else ""
             print(
                 f"Rebuilt embeddings for {res['n_cards']:,} cards in {res.get('elapsed_s', 0)}s "
                 f"(SVD={res.get('svd_shape')}, Potion={'yes' if res.get('has_potion') else 'no'}{syn_s})."
@@ -388,6 +387,8 @@ def _cmd_discover(args: argparse.Namespace) -> int:
         exclude_all_combos=getattr(args, "no_combos", False),
         exclude_names=excl or None,
         previously_cut=prev_cut or None,
+        apply_deck_guardrails=not getattr(args, "no_guardrails", False),
+        synergy_cfg_gamma=float(getattr(args, "tactical_steer", 0.0) or 0.0),
         mv_min=args.mv_min,
         mv_max=args.mv_max,
         power_min=args.power_min,
@@ -656,7 +657,8 @@ def _cmd_similar(args: argparse.Namespace) -> int:
 
 def _cmd_gaps(args: argparse.Namespace) -> int:
     fresh = check_cache_freshness(strict=args.strict_freshness, warn=not args.json, cache_dir=args.cache_dir)
-    rep = gaps_mod.analyze_deck_gaps(args.deck, cache_dir=args.cache_dir, refresh_deck=args.refresh_deck)
+    client = Scrylens(cache_dir=args.cache_dir, load_dense=False, quiet=args.json)
+    rep = dict(client.gaps(args.deck, refresh_deck=args.refresh_deck))
     _attach_stale_meta(rep, fresh)
     if args.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False))
@@ -665,6 +667,29 @@ def _cmd_gaps(args: argparse.Namespace) -> int:
         render_mod.render_gaps_rich(rep)
     else:
         render_mod.render_gaps_plain(rep)
+    return 0
+
+
+def _cmd_cuts(args: argparse.Namespace) -> int:
+    fresh = check_cache_freshness(strict=args.strict_freshness, warn=not args.json, cache_dir=args.cache_dir)
+    client = Scrylens(cache_dir=args.cache_dir, load_dense=True, quiet=args.json)
+    rep = client.cuts(args.deck, limit=args.limit, refresh_deck=args.refresh_deck)
+    _attach_stale_meta(rep, fresh)
+    if args.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0
+    cmdr_s = " + ".join(rep.get("commanders") or ["Deck"])
+    print(f"=== ScryLens v4 Cut & Typicality Audit: {cmdr_s} ({rep.get('color_identity')}) ===")
+    if rep.get("self_nonbos"):
+        print(f"\n[Self-Nonbos ({len(rep['self_nonbos'])})]")
+        for item in rep["self_nonbos"]:
+            print(f"  ! {item['name']:32s} | {'; '.join(item.get('self_warnings') or [])}")
+    print(f"\n[Least Typical / Flex Cut Candidates ({len(rep.get('least_typical') or [])})]")
+    for i, item in enumerate(rep.get("least_typical") or [], 1):
+        print(
+            f"  {i:2d}. {item['name']:32s} | rank #{item['typicality_rank']:<4d} | "
+            f"{item['typicality_label']:21s} | {item['note']}"
+        )
     return 0
 
 
@@ -985,7 +1010,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rf.add_argument("--embeddings-only", action="store_true", help="Rebuild local embeddings without re-downloading Scryfall bulk data.")
     p_rf.add_argument("--with-combos", action="store_true", help="Also download Commander Spellbook bulk variants for instant offline combo screening.")
     p_rf.add_argument("--with-chronology", action="store_true", help="Also build true first-printing chronology table (first_printings.json) from Scryfall default_cards.")
-    p_rf.add_argument("--with-synergy", action="store_true", help="Also download & align Commander Synergy-128 deck recommendation model.")
+    p_rf.add_argument("--with-synergy", action="store_true", help="Also download & align ScryLens v4 deck recommendation model.")
     p_rf.add_argument("--json", action="store_true", help="Output JSON manifest.")
     p_rf.set_defaults(func=_cmd_refresh)
 
@@ -1076,6 +1101,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--concept", default=None, help="Free-text MTG rules/concept query (BM25 + TF-IDF + Potion + tag-PRF).")
     p_dc.add_argument("--like", nargs="+", default=[], help="Seed card name(s) for multi-view similarity.")
     p_dc.add_argument("--for-deck", default=None, help="Seed whole-deck synergy discovery from a file, Archidekt/Moxfield URL, or '-' for stdin.")
+    p_dc.add_argument(
+        "--tactical-steer",
+        type=float,
+        default=0.0,
+        help="ScryLens v4 Match Focus (-0.20 commander staples, 0 balanced, +0.25 your 99 first, +0.50 deep 99 synergy).",
+    )
+    p_dc.add_argument(
+        "--no-guardrails",
+        action="store_true",
+        help="Disable deterministic mechanical prerequisite & trigger-semantics guardrails.",
+    )
     p_dc.add_argument("--bge", action="store_true", help="Add Stage-2 BGE-small-en-v1.5 contextual reranking (requires scrylens[bge]).")
     p_dc.add_argument("--no-pop-tiebreak", action="store_true", help="Disable the new-release-protected playability tiebreaker.")
     p_dc.add_argument("--edhrec", default=None, help="EDHREC commander slug (e.g. atraxa-praetors-voice).")
@@ -1182,6 +1218,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_gp.add_argument("--strict-freshness", action="store_true")
     p_gp.add_argument("--json", action="store_true")
     p_gp.set_defaults(func=_cmd_gaps)
+
+    # cuts
+    p_ct = sub.add_parser("cuts", help="Run ScryLens v4 Leave-One-Out typicality & self-nonbo audit to identify flex cuts.")
+    _add_shared_cache_arg(p_ct)
+    p_ct.add_argument("deck", help="Decklist file path, Archidekt/Moxfield URL, or '-' for stdin.")
+    p_ct.add_argument("--limit", type=_non_negative_int, default=15, help="Max cut/least-typical candidates to show (default 15).")
+    p_ct.add_argument("--refresh-deck", action="store_true")
+    p_ct.add_argument("--strict-freshness", action="store_true")
+    p_ct.add_argument("--json", action="store_true")
+    p_ct.set_defaults(func=_cmd_cuts)
 
     # screen
     p_sc = sub.add_parser("screen", help="Screen candidate cards across Scryfall Oracle, EDHREC pages, and Commander Spellbook.")

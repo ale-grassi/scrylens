@@ -44,13 +44,13 @@ export function TagsView({
             type="search"
             value={query}
             onChange={(e) => onQueryChange(e.target.value)}
-            placeholder="Search 2,700+ card categories (e.g. ramp, card draw, sweeper, token, sacrifice)"
+            placeholder={`Search ${allTags.length > 0 ? allTags.length.toLocaleString() : "2,700+"} card categories (e.g. ramp, card draw, sweeper, token, sacrifice)`}
             aria-label="Filter card categories"
             className="pl-9 [&::-webkit-search-cancel-button]:hidden"
           />
         </div>
         <p className="mt-2 text-xs text-muted-foreground">
-          Click <strong>+ Add to filters</strong> to combine with your active Discover search, or{" "}
+          Click <strong>+ Add to filters</strong> to combine with your active search, or{" "}
           <strong>Search only</strong> to browse just that category.
         </p>
       </Card>

@@ -42,7 +42,32 @@ export const GAP_TITLES: Record<string, string> = {
   stack_counters: "Light on Counterspells",
   lifegain_offset: "Heavy Self Life Loss",
   game_changers_over_cap: "Bracket 4 Game Changer Count",
+  low_lands: "Low Land Count",
+  tapped_lands: "Many Always-Tapped Lands",
 };
+
+/** Exact hypergeometric probability P(X >= k) of drawing at least k successes in n draws from population N with K successes. */
+export function hypergeomAtLeast(N: number, K: number, n: number, k: number): number {
+  if (k <= 0) return 1;
+  if (N <= 0 || K < k || n < k) return 0;
+  const logComb = (a: number, b: number): number => {
+    if (b < 0 || b > a) return -Infinity;
+    let res = 0;
+    const m = Math.min(b, a - b);
+    for (let i = 1; i <= m; i++) {
+      res += Math.log(a - m + i) - Math.log(i);
+    }
+    return res;
+  };
+  const denom = logComb(N, n);
+  let prob = 0;
+  const maxX = Math.min(K, n);
+  for (let x = k; x <= maxX; x++) {
+    if (n - x > N - K) continue;
+    prob += Math.exp(logComb(K, x) + logComb(N - K, n - x) - denom);
+  }
+  return Math.max(0, Math.min(1, prob));
+}
 
 export const CI_ALIAS_MAP: Record<string, string> = {
   C: "C", COLORLESS: "C", COLOURLESS: "C",
@@ -91,14 +116,19 @@ export const SEARCH_DEFAULTS: SearchState = {
   powerMin: "",
   powerMax: "",
   toughMin: "",
+  toughMax: "",
   type: "",
   notTypes: [],
+  typeTerms: [],
+  notTypeTerms: [],
   trig: "",
   releasedAfter: "",
+  releasedBefore: "",
   sort: "rrf",
   noGc: false,
   noLands: true,
   no2c: false,
+  noAllCombos: false,
   newOnly: false,
   noPop: false,
   useDeck: true,
@@ -280,18 +310,23 @@ export function readStateFromUrl(): {
   next.powerMin = sanitizeNumParam(params.get("pmin"));
   next.powerMax = sanitizeNumParam(params.get("pmax"));
   next.toughMin = sanitizeNumParam(params.get("tmin"));
+  next.toughMax = sanitizeNumParam(params.get("tmax"));
   if (params.get("type")) next.type = params.get("type")!;
   if (params.get("not_types")) next.notTypes = splitList(params.get("not_types"), ",");
+  if (params.get("tterms")) next.typeTerms = splitList(params.get("tterms"), ",");
+  if (params.get("not_tterms")) next.notTypeTerms = splitList(params.get("not_tterms"), ",");
   if (params.get("trig")) next.trig = params.get("trig")!;
   next.releasedAfter = sanitizeIsoDate(params.get("after"));
+  next.releasedBefore = sanitizeIsoDate(params.get("before"));
   if (params.get("sort")) next.sort = params.get("sort")!;
   if (params.get("nogc") === "1") next.noGc = true;
   if (params.get("nolands") === "0") next.noLands = false;
   else if (params.get("nolands") === "1") next.noLands = true;
   if (params.get("no2c") === "1") next.no2c = true;
+  if (params.get("noallc") === "1") next.noAllCombos = true;
   if (params.get("new") === "1") next.newOnly = true;
   if (params.get("nopop") === "1") next.noPop = true;
-  next.useDeck = true;
+  next.useDeck = params.get("deck") !== "0";
   if (params.get("boost") === "1") next.boost = true;
   const rawSteer = parseFiniteNumber(params.get("steer"));
   if (rawSteer !== null) {
@@ -349,16 +384,22 @@ export function writeStateToUrl(
   if (state.powerMin) params.set("pmin", state.powerMin);
   if (state.powerMax) params.set("pmax", state.powerMax);
   if (state.toughMin) params.set("tmin", state.toughMin);
+  if (state.toughMax) params.set("tmax", state.toughMax);
   if (state.type) params.set("type", state.type);
   if (state.notTypes.length) params.set("not_types", state.notTypes.join(","));
+  if (state.typeTerms.length) params.set("tterms", state.typeTerms.join(","));
+  if (state.notTypeTerms.length) params.set("not_tterms", state.notTypeTerms.join(","));
   if (state.trig) params.set("trig", state.trig);
   if (state.releasedAfter) params.set("after", state.releasedAfter);
+  if (state.releasedBefore) params.set("before", state.releasedBefore);
   if (state.sort && state.sort !== "rrf") params.set("sort", state.sort);
   if (state.noGc) params.set("nogc", "1");
   if (!state.noLands) params.set("nolands", "0");
   if (state.no2c) params.set("no2c", "1");
+  if (state.noAllCombos) params.set("noallc", "1");
   if (state.newOnly) params.set("new", "1");
   if (state.noPop) params.set("nopop", "1");
+  if (!state.useDeck) params.set("deck", "0");
   if (state.boost) params.set("boost", "1");
   if (state.cfgGamma && Math.abs(state.cfgGamma) >= 0.01) {
     params.set("steer", String(Math.round(state.cfgGamma * 100) / 100));

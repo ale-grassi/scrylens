@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "scrylens": {
+      "serverUrl": "https://scrylens.agras.si/mcp"
+    }
+  }
+}

@@ -74,8 +74,8 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/ale-grassi/scrylens"
-Demo = "https://ale-grassi.github.io/scrylens/"
+Homepage = "https://scrylens.agras.si/"
+Demo = "https://scrylens.agras.si/"
 Repository = "https://github.com/ale-grassi/scrylens"
 Issues = "https://github.com/ale-grassi/scrylens/issues"
 Changelog = "https://github.com/ale-grassi/scrylens/blob/main/CHANGELOG.md"

@@ -11,6 +11,7 @@ from . import combos as combos_mod
 from . import discovery as discover_mod
 from . import find as find_mod
 from . import gaps as gaps_mod
+from . import guardrails as guardrails_mod
 from . import refresh as refresh_mod
 from . import screen as screen_mod
 from . import triage as triage_mod
@@ -297,10 +298,15 @@ class Scrylens:
         released_after: str | None = None,
         new_only: bool = False,
         no_gc: bool = False,
+        max_gc: int | None = None,
         exclude_lands: bool = False,
         exclude_two_card_combos: bool = False,
+        exclude_all_combos: bool = False,
         exclude_deck: Deck | Path | str | None = None,
         exclude_names: set[str] | None = None,
+        previously_cut: set[str] | list[str] | None = None,
+        apply_deck_guardrails: bool = True,
+        synergy_cfg_gamma: float = 0.0,
         use_bge: bool = False,
         pop_tiebreak_weight: float = DEFAULT_POP_TIEBREAK_WEIGHT,
         top: int = 30,
@@ -319,9 +325,14 @@ class Scrylens:
             sidx,
             ci=ci,
             no_gc=no_gc,
+            max_gc=max_gc,
             exclude_lands=exclude_lands,
             exclude_two_card_combos=exclude_two_card_combos,
+            exclude_all_combos=exclude_all_combos,
             exclude_names=excl or None,
+            previously_cut=set(previously_cut) if previously_cut else None,
+            apply_deck_guardrails=apply_deck_guardrails,
+            synergy_cfg_gamma=synergy_cfg_gamma,
             mv_min=mv_min,
             mv_max=mv_max,
             power_min=power_min,
@@ -455,6 +466,76 @@ class Scrylens:
             refresh_deck=False,
         )
         return GapReport.from_dict(raw)
+
+    def card_detail(self, name: str) -> dict[str, Any]:
+        """Look up full normalized Scryfall card metadata & tags for a single Commander card."""
+        sidx, _, tag_idx = self.engine.ensure_ready()
+        idx = discover_mod._lookup_card_idx(sidx, name)
+        if idx is None:
+            raise ValueError(f"Card not found in Commander index: {name!r}")
+        card = sidx.cards[idx]
+        rec = find_mod.format_card_row(card, tag_idx)
+        return dict(rec)
+
+    def cuts(
+        self,
+        deck: Deck | Path | str,
+        *,
+        limit: int = 15,
+        refresh_deck: bool = False,
+    ) -> dict[str, Any]:
+        """Run ScryLens v4 Leave-One-Out typicality + incumbent guardrail self-nonbo audit."""
+        sidx, _, _ = self.engine.ensure_ready()
+        resolved = resolve_deck(deck, cache_dir=self.cache_dir, refresh=refresh_deck)
+        cmdr_idxs: list[int] = []
+        all_main_idxs: list[int] = []
+        nonland_idxs: list[int] = []
+        ci_set: set[str] = set()
+        seen_nl: set[int] = set()
+        for nm in resolved.commanders:
+            i = discover_mod._lookup_card_idx(sidx, nm)
+            if i is not None:
+                cmdr_idxs.append(i)
+                seen_nl.add(i)
+                ci_set.update(sidx.cards[i].get("color_identity") or [])
+        for nm, _ in resolved.mainboard:
+            i = discover_mod._lookup_card_idx(sidx, nm)
+            if i is None:
+                continue
+            all_main_idxs.append(i)
+            if not cmdr_idxs:
+                ci_set.update(sidx.cards[i].get("color_identity") or [])
+            tl = (sidx.cards[i].get("type_line") or "").split(" // ")[0]
+            if "Land" not in tl and i not in seen_nl:
+                seen_nl.add(i)
+                nonland_idxs.append(i)
+
+        cmdr_cards = [sidx.cards[i] for i in cmdr_idxs]
+        main_cards = [sidx.cards[i] for i in all_main_idxs]
+        profile = guardrails_mod.build_deck_guardrail_profile(cmdr_cards, main_cards, deck_ci=ci_set)
+
+        self_nonbos: list[dict[str, Any]] = []
+        for i in nonland_idxs:
+            card = sidx.cards[i]
+            mult, warns = guardrails_mod.evaluate_card_guardrails(card, profile)
+            if mult < 0.999 and warns:
+                self_nonbos.append({
+                    "name": card["name"],
+                    "mana_cost": card.get("mana_cost") or "",
+                    "cmc": card.get("cmc") or 0,
+                    "self_warnings": warns,
+                    "multiplier": round(mult, 3),
+                })
+
+        valid_mask = sidx.valid_mask(ci="".join(sorted(ci_set)) or "C", exclude_lands=True)
+        audit = guardrails_mod.deck_typicality_audit(sidx, cmdr_idxs, nonland_idxs, valid_mask)
+        audit["commanders"] = resolved.commanders
+        audit["color_identity"] = "".join(c for c in "WUBRG" if c in ci_set) or "C"
+        audit["self_nonbo_count"] = len(self_nonbos)
+        audit["self_nonbos"] = self_nonbos
+        if limit > 0:
+            audit["least_typical"] = (audit.get("least_typical") or [])[:limit]
+        return audit
 
     def combos(
         self,

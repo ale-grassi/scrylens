@@ -1,0 +1,31 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "scrylens",
+  "displayName": "ScryLens",
+  "version": "0.4.0",
+  "description": "MTG Commander deck analyzer, ScryLens v4 whole-deck Set Transformer AI upgrades & cut audits, December 2026 Bracket checker, 130k+ Commander Spellbook combos, and interactive MCP Apps card widgets.",
+  "logo": "icon.png",
+  "suggestedPrompts": [
+    "Upgrade my Commander deck and show visual Cut -> Add swaps",
+    "Audit my Commander deck for self-nonbos, weakest fits, and Bracket compliance",
+    "Check my deck for Commander Spellbook combos and 1-card-away lines"
+  ],
+  "category": "Games",
+  "author": {
+    "name": "Alessandro Grassi",
+    "url": "https://github.com/ale-grassi"
+  },
+  "homepage": "https://scrylens.agras.si/",
+  "repository": "https://github.com/ale-grassi/scrylens",
+  "license": "MIT",
+  "keywords": [
+    "mtg",
+    "magic-the-gathering",
+    "commander",
+    "edh",
+    "deckbuilding",
+    "scryfall",
+    "combos",
+    "mcp-apps"
+  ]
+}

@@ -1,7 +1,7 @@
 import { cardKey } from "@/lib/deckCodec";
 import type { CardHit, CommittedDeck, DeckCardEntry } from "@/lib/types";
 
-export type ExportPlatform = "moxfield" | "archidekt" | "plain" | "arena";
+export type ExportPlatform = "moxfield" | "archidekt" | "plain" | "arena" | "csv" | "markdown";
 
 export const QUICK_DECK_TAGS = [
   "Ramp",
@@ -102,6 +102,8 @@ function parseAllDeckLines(deckText: string): ParsedDeckLine[] {
       if (kw.startsWith("commander")) section = "commander";
       else if (kw === "sideboard") section = "sideboard";
       else if (kw === "maybeboard" || kw === "considering") section = "maybeboard";
+      else if (kw === "tokens" || kw === "token") section = "tokens";
+      else if (kw === "companion") section = "companion";
       else section = "mainboard";
       out.push({ raw, section, qty: 0, name: "", setPart: "", tags: [], isCard: false });
       continue;
@@ -234,7 +236,7 @@ export function removeCardFromDeckText(
   return { text: deckText, removedQty: 0, wasCommander: false };
 }
 
-/** Assigns (or clears when empty) a Moxfield-style `#Tag` on a mainboard card in `deckText`. */
+/** Assigns (or clears when empty) the primary Moxfield-style `#Tag` on a mainboard card while preserving secondary tags. */
 export function setCardTagInDeckText(deckText: string, cardName: string, tag: string): string {
   const targetKey = cardKey(cardName);
   const cleanTag = tag.trim();
@@ -244,7 +246,14 @@ export function setCardTagInDeckText(deckText: string, cardName: string, tag: st
   for (let i = 0; i < parsed.length; i++) {
     const p = parsed[i];
     if (p.isCard && p.section === "mainboard" && cardKey(p.name) === targetKey) {
-      const nextTags = cleanTag ? [cleanTag] : [];
+      let nextTags: string[];
+      if (cleanTag) {
+        const rest = p.tags.slice(1).filter((t) => t.toLowerCase() !== cleanTag.toLowerCase());
+        nextTags = [cleanTag, ...rest];
+      } else {
+        // Clearing primary tag promotes any secondary tag or clears cleanly if single-tagged
+        nextTags = p.tags.length > 1 ? p.tags.slice(1) : [];
+      }
       lines[i] = formatEditedCardLine(p.qty, p.name, p.setPart, nextTags);
       return lines.join("\n").trim() + "\n";
     }
@@ -278,6 +287,7 @@ export function setCommandersInDeckText(
   const oldCommanders: string[] = [];
   const mainLines: string[] = [];
   const sideLines: string[] = [];
+  const maybeLines: string[] = [];
   const seenMainKeys = new Set<string>();
 
   for (const p of parsed) {
@@ -287,8 +297,15 @@ export function setCommandersInDeckText(
       if (!oldCommanders.some((x) => cardKey(x) === k)) oldCommanders.push(p.name);
       continue;
     }
-    if (p.section === "sideboard" || p.section === "maybeboard") {
+    if (p.section === "sideboard") {
       sideLines.push(formatEditedCardLine(p.qty, p.name, p.setPart, p.tags));
+      continue;
+    }
+    if (p.section === "maybeboard") {
+      maybeLines.push(formatEditedCardLine(p.qty, p.name, p.setPart, p.tags));
+      continue;
+    }
+    if (p.section === "tokens" || p.section === "companion") {
       continue;
     }
     if (newCmdrKeys.has(k)) continue;
@@ -317,6 +334,10 @@ export function setCommandersInDeckText(
   if (sideLines.length > 0) {
     out.push("", "Sideboard");
     out.push(...sideLines);
+  }
+  if (maybeLines.length > 0) {
+    out.push("", "Maybeboard");
+    out.push(...maybeLines);
   }
   return out.join("\n").trim() + "\n";
 }
@@ -629,7 +650,7 @@ export function autoFixLegalityInDeckText(
     );
     if (r.trimmedCopies > 0) {
       nextText = r.text;
-      parts.push(`deduplicated ${r.trimmedCopies} copy${r.trimmedCopies === 1 ? "" : "ies"}`);
+      parts.push(`deduplicated ${r.trimmedCopies} ${r.trimmedCopies === 1 ? "copy" : "copies"}`);
     }
   }
 
@@ -723,16 +744,72 @@ export function formatDeckForPlatform(
     return out.join("\n");
   }
 
+  if (platform === "csv") {
+    const escCsv = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
+    const out = ["Count,Name,Zone,Category,Mana Cost,MV,Price EUR,Price USD"];
+    for (const c of commanders) {
+      out.push(
+        [
+          "1",
+          escCsv(c.name),
+          "Commander",
+          "Commander",
+          escCsv(c.mana_cost || ""),
+          String(c.cmc ?? 0),
+          c.price_eur != null ? c.price_eur.toFixed(2) : "",
+          c.price_usd != null ? c.price_usd.toFixed(2) : "",
+        ].join(",")
+      );
+    }
+    for (const entry of sortedMain) {
+      const tag = resolveDeckCardTag(entry.card, customTags, roleByName);
+      out.push(
+        [
+          String(entry.qty),
+          escCsv(entry.card.name),
+          "Mainboard",
+          escCsv(tag),
+          escCsv(entry.card.mana_cost || ""),
+          String(entry.card.cmc ?? 0),
+          entry.card.price_eur != null ? entry.card.price_eur.toFixed(2) : "",
+          entry.card.price_usd != null ? entry.card.price_usd.toFixed(2) : "",
+        ].join(",")
+      );
+    }
+    return out.join("\n");
+  }
+
+  if (platform === "markdown") {
+    const cmdTitle = commanders.map((c) => c.name).join(" + ") || "Commander Deck";
+    const out = [
+      `# ${cmdTitle}`,
+      "",
+      "| Qty | Card | Category | Mana Cost | MV |",
+      "|---:|---|---|---|---:|",
+    ];
+    for (const c of commanders) {
+      out.push(`| 1 | **${c.name}** | Commander | \`${c.mana_cost || ""}\` | ${c.cmc ?? 0} |`);
+    }
+    for (const entry of sortedMain) {
+      const tag = resolveDeckCardTag(entry.card, customTags, roleByName);
+      out.push(
+        `| ${entry.qty} | ${entry.card.name} | ${tag} | \`${entry.card.mana_cost || ""}\` | ${entry.card.cmc ?? 0} |`
+      );
+    }
+    return out.join("\n");
+  }
+
   // Plain text / MTGO / ManaBox / EDHREC / TCGplayer universal format
   const out: string[] = [];
-  for (const entry of sortedMain) {
-    out.push(`${entry.qty} ${entry.card.name}`);
-  }
   if (commanders.length > 0) {
-    out.push("");
+    out.push("Commander");
     for (const c of commanders) {
       out.push(`1 ${c.name}`);
     }
+    out.push("");
+  }
+  for (const entry of sortedMain) {
+    out.push(`${entry.qty} ${entry.card.name}`);
   }
   return out.join("\n");
 }

@@ -206,7 +206,7 @@ def build_mcp_server(
         name="scrylens_discover",
         description=(
             "Multi-channel RRF Commander card discovery fusing free-text concepts, Scryfall tags, seed cards, "
-            "and whole-deck synergy. Use sort='sleeper' for low-rank gems or sort='newest' for recent printings."
+            "and whole-deck ScryLens v4 synergy. Use sort='sleeper' for low-rank gems or sort='newest' for recent printings."
         ),
         annotations=ro_net,
     )
@@ -215,26 +215,51 @@ def build_mcp_server(
         concept: str | None = None,
         tags: list[str] | None = None,
         any_tags: list[str] | None = None,
+        not_tags: list[str] | None = None,
         like: list[str] | None = None,
         for_deck: str | None = None,
         ci: str | None = None,
+        mv_min: float | None = None,
         mv_max: float | None = None,
         card_types: list[str] | None = None,
+        not_types: list[str] | None = None,
         no_gc: bool = False,
+        max_gc: int | None = None,
+        exclude_lands: bool = False,
+        exclude_two_card_combos: bool = False,
+        exclude_all_combos: bool = False,
+        previously_cut: list[str] | None = None,
+        apply_deck_guardrails: bool = True,
+        tactical_steer: float = 0.0,
+        new_only: bool = False,
+        strict_structured: bool = False,
         sort: Literal["rrf", "agreement", "sleeper", "newest", "mv"] = "rrf",
         top: int = DEFAULT_MCP_TOP,
     ) -> dict[str, Any]:
         safe_deck = _validate_mcp_deck(for_deck, param_name="for_deck")
+        steer = max(-0.35, min(0.75, float(tactical_steer)))
         res = client.discover(
             concept=concept,
             tags=tags,
             any_tags=[any_tags] if any_tags else None,
+            not_tags=not_tags,
             like=like,
             for_deck=safe_deck,
             ci=ci,
+            mv_min=mv_min,
             mv_max=mv_max,
             card_types=card_types,
+            not_types=not_types,
             no_gc=no_gc,
+            max_gc=max_gc,
+            exclude_lands=exclude_lands,
+            exclude_two_card_combos=exclude_two_card_combos,
+            exclude_all_combos=exclude_all_combos,
+            previously_cut=previously_cut,
+            apply_deck_guardrails=apply_deck_guardrails,
+            synergy_cfg_gamma=steer,
+            new_only=new_only,
+            strict_structured=strict_structured,
             sort_by=sort,
             top=_clamp_top(top),
         )
@@ -329,6 +354,76 @@ def build_mcp_server(
         assert safe_deck is not None
         rep = client.gaps(safe_deck)
         return dict(rep)
+
+    @server.tool(
+        name="scrylens_combos",
+        description=(
+            "Scan a Commander decklist against local Commander Spellbook combos (in-deck, conditional, and 1-card-away lines)."
+        ),
+        annotations=ro_net,
+    )
+    @_safe_tool
+    def scrylens_combos(deck: str, limit: int = 25) -> dict[str, Any]:
+        safe_deck = _validate_mcp_deck(deck, param_name="deck")
+        assert safe_deck is not None
+        return client.combos(safe_deck, limit=max(1, min(int(limit), 60)))
+
+    @server.tool(
+        name="scrylens_cuts",
+        description=(
+            "Run ScryLens v4 Leave-One-Out typicality & incumbent guardrail self-nonbo audit to identify flex cut candidates."
+        ),
+        annotations=ro_net,
+    )
+    @_safe_tool
+    def scrylens_cuts(deck: str, limit: int = 15) -> dict[str, Any]:
+        safe_deck = _validate_mcp_deck(deck, param_name="deck")
+        assert safe_deck is not None
+        return client.cuts(safe_deck, limit=max(1, min(int(limit), 40)))
+
+    @server.tool(
+        name="scrylens_card_detail",
+        description="Verify full Scryfall oracle text, mana cost, color identity, stats, EDHREC rank, Game Changer flag, and tags for a Commander-legal card.",
+        annotations=ro_local,
+    )
+    @_safe_tool
+    def scrylens_card_detail(card: str) -> dict[str, Any]:
+        return _slim_hit(client.card_detail(card))
+
+    @server.tool(
+        name="scrylens_show_swaps",
+        description=(
+            "Resolve and format concrete Cut -> Add Commander deck swaps with verified Scryfall card metadata and mana deltas."
+        ),
+        annotations=ro_local,
+    )
+    @_safe_tool
+    def scrylens_show_swaps(
+        swaps: list[dict[str, str]],
+        title: str = "Recommended Commander Deck Swaps",
+    ) -> dict[str, Any]:
+        if not swaps or len(swaps) > 12:
+            raise ValueError("`swaps` must contain between 1 and 12 {cut, add, reason} entries.")
+        resolved: list[dict[str, Any]] = []
+        for item in swaps:
+            cut_nm = str(item.get("cut") or "").strip()
+            add_nm = str(item.get("add") or "").strip()
+            reason = str(item.get("reason") or "").strip()
+            if not cut_nm or not add_nm or not reason:
+                raise ValueError("Each swap entry requires non-empty `cut`, `add`, and `reason`.")
+            try:
+                cut_meta = _slim_hit(client.card_detail(cut_nm))
+            except Exception:
+                cut_meta = {"name": cut_nm, "unresolved": True}
+            try:
+                add_meta = _slim_hit(client.card_detail(add_nm))
+            except Exception:
+                add_meta = {"name": add_nm, "unresolved": True}
+            entry: dict[str, Any] = {"cut": cut_meta, "add": add_meta, "reason": reason}
+            if item.get("category"):
+                entry["category"] = str(item["category"]).strip()
+            resolved.append(entry)
+        return {"title": title, "swap_count": len(resolved), "swaps": resolved}
 
     @server.tool(
         name="scrylens_upgrade",

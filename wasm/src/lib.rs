@@ -480,6 +480,58 @@ pub extern "C" fn gaps(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
+#[derive(Deserialize)]
+struct DeckCutsReq {
+    deck: String,
+    limit: Option<usize>,
+    synergy_beta_k: Option<f32>,
+}
+
+#[no_mangle]
+pub extern "C" fn deck_cuts(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let req: DeckCutsReq = match serde_json::from_slice(bytes) {
+            Ok(r) => r,
+            Err(e) => return s.set_err(&format!("Invalid deck_cuts JSON: {e}")),
+        };
+        let Some(ref p) = s.pack else {
+            return s.set_err("Pack not loaded");
+        };
+        match query::deck_cuts(
+            p,
+            &s.dense,
+            s.combos.as_ref(),
+            &req.deck,
+            req.limit.unwrap_or(12),
+            req.synergy_beta_k.unwrap_or(8.0),
+        ) {
+            Ok(val) => s.set_ok(&val),
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn build_skeleton(ptr: *const u8, len: usize) -> i32 {
+    let bytes = read_input_slice(ptr, len);
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let req: query::SkeletonRequest = match serde_json::from_slice(bytes) {
+            Ok(r) => r,
+            Err(e) => return s.set_err(&format!("Invalid build_skeleton JSON: {e}")),
+        };
+        let Some(ref p) = s.pack else {
+            return s.set_err("Pack not loaded");
+        };
+        match query::build_skeleton(p, s.index.as_ref(), &s.dense, &req) {
+            Ok(val) => s.set_ok(&val),
+            Err(e) => s.set_err(&e),
+        }
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn deck_cards(ptr: *const u8, len: usize) -> i32 {
     let bytes = read_input_slice(ptr, len);
@@ -1369,6 +1421,19 @@ mod tests {
             let expected = s_full[i] + gamma * (s_cold[i] - s_cm_only[i]);
             assert!((s_cfg[i] - expected).abs() < 1e-5, "CFG mismatch at {i}: {} vs {}", s_cfg[i], expected);
         }
+
+        // 5. Amortized LOO fit scoring + explainability (deckmates + signal_source)
+        let legal_mask = vec![true; n_r];
+        let loo = m.score_deck_loo(&[0], &[2, 3, 4], 0b00111, &legal_mask, 8.0);
+        assert_eq!(loo.len(), 3);
+        for item in &loo {
+            assert!(item.loo_score.is_finite());
+            assert!((0.0..=100.0).contains(&item.fit_percentile));
+        }
+        let mates = m.explain_candidate_deckmates(1, &[0], &[2, 3, 4], 3);
+        assert!(mates.len() <= 3);
+        let sig = m.explain_signal_source(1, &[0], &[2, 3, 4], 0b00111, 8.0);
+        assert!(matches!(sig, Some("commander" | "your_99" | "both")));
     }
 
     #[test]
@@ -1565,5 +1630,64 @@ mod tests {
         assert_eq!(rep.composition.priced_cards, 2);
         assert!((rep.composition.total_price_usd - 35.35).abs() < 0.01);
         assert!((rep.composition.total_price_eur - 28.30).abs() < 0.01);
+
+        // 4. New filters: toughness_max, released_before, type_terms & not_type_terms
+        let tterm_req = QueryRequest {
+            type_terms: Some(vec!["cleric".into()]),
+            top: Some(10),
+            ..Default::default()
+        };
+        let res_tt = query::run_find(&p, None, None, &tterm_req, None).expect("type_terms ok");
+        assert_eq!(res_tt.top.len(), 1);
+        assert_eq!(res_tt.top[0].name, "Tymna the Weaver");
+
+        let tmax_req = QueryRequest {
+            toughness_max: Some(2.0),
+            top: Some(10),
+            ..Default::default()
+        };
+        let res_tm = query::run_find(&p, None, None, &tmax_req, None).expect("toughness_max ok");
+        assert_eq!(res_tm.top.len(), 2);
+        assert!(res_tm.top.iter().any(|c| c.name == "Tymna the Weaver"));
+        assert!(res_tm.top.iter().all(|c| c.name != "Expensive Mythic"));
+
+        let rbef_req = QueryRequest {
+            released_before: Some("2020-01-01".into()),
+            top: Some(10),
+            ..Default::default()
+        };
+        let res_rb = query::run_find(&p, None, None, &rbef_req, None).expect("released_before ok");
+        assert!(res_rb.top.iter().all(|c| c.released_at <= "2020-01-01".to_string()));
+        assert!(res_rb.top.iter().any(|c| c.name == "Tymna the Weaver"));
+
+        // 5. deck_cuts & build_skeleton run cleanly on pack
+        let dm = DenseModels::new();
+        let cuts = query::deck_cuts(
+            &p,
+            &dm,
+            None,
+            "Commander\n1 Tymna the Weaver\n\nDeck\n1 Budget Counter\n1 Expensive Mythic\n1 Command Tower\n",
+            10,
+            8.0,
+        )
+        .expect("deck_cuts ok");
+        assert_eq!(cuts.total_scored, 2); // nonlands only
+
+        let skel = query::build_skeleton(
+            &p,
+            None,
+            &dm,
+            &query::SkeletonRequest {
+                commanders: vec!["Tymna the Weaver".into()],
+                budget_eur: Some(10.0),
+                no_gc: Some(true),
+                theme: None,
+                beta_k: Some(8.0),
+            },
+        )
+        .expect("build_skeleton ok");
+        assert_eq!(skel.commanders, vec!["Tymna the Weaver"]);
+        assert!(skel.deck_text.contains("Commander\n1 Tymna the Weaver"));
+        assert!(skel.deck_text.contains("Command Tower"));
     }
 }

@@ -1,0 +1,30 @@
+{
+  "name": "ScryLens — MTG Commander Deck Analyzer & AI",
+  "short_name": "ScryLens",
+  "description": "Zero-install local Rust/WASM Magic: The Gathering Commander deck studio, ScryLens v4 whole-deck AI upgrades & cut audits, Bracket checker, Goldfish playtest, and 130k+ Spellbook combos.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#090d16",
+  "categories": ["games", "entertainment", "utilities"],
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

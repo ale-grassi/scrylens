@@ -8,7 +8,7 @@ const decoder = new TextDecoder();
 
 let wasm = null;
 let currentManifest = null;
-let oracles = [];
+let oracles = null;
 let nCards = 0;
 
 let synergyLoaded = false;
@@ -213,6 +213,17 @@ async function ensureCombosLoaded() {
   }
 }
 
+function ensureOraclesLoaded() {
+  if (oracles !== null) return oracles;
+  if (wasm && wasm.get_oracles() === 0) {
+    const raw = decoder.decode(readOutputBytes());
+    oracles = raw.split("\x1e");
+  } else {
+    oracles = [];
+  }
+  return oracles;
+}
+
 function applyJsRegexMask(pattern) {
   if (!pattern || !pattern.trim()) {
     const ptr = wasm.alloc(1);
@@ -223,11 +234,12 @@ function applyJsRegexMask(pattern) {
     }
     return false;
   }
+  const list = ensureOraclesLoaded();
   const rx = new RegExp(pattern, "i");
   const byteLen = Math.ceil(nCards / 8);
   const bits = new Uint8Array(byteLen);
   for (let i = 0; i < nCards; i++) {
-    if (rx.test(oracles[i])) {
+    if (rx.test(list[i] || "")) {
       bits[i >> 3] |= 1 << (i & 7);
     }
   }
@@ -272,6 +284,7 @@ async function initEngine() {
     inst = res.instance;
   }
   wasm = inst.exports;
+  oracles = null;
   synergyLoaded = false;
   synergyLoadPromise = null;
   combosLoaded = false;
@@ -294,14 +307,10 @@ async function initEngine() {
   currentMeta = meta;
   nCards = meta.n_cards;
 
-  if (wasm.get_oracles() === 0) {
-    const raw = decoder.decode(readOutputBytes());
-    oracles = raw.split("\x1e");
-  }
-
-  // Unlock interactive light-mode immediately (~250ms). Defer full TF-IDF/BM25 build until
-  // after a deck is analyzed (`load_synergy`) so clicking Paste / Sample / Analyze is instant (<60ms)!
+  // Unlock interactive light-mode immediately (~250ms), and schedule full TF-IDF/BM25 build
+  // in the background so both deck and standalone search sessions warm cleanly without stalling.
   self.postMessage({ type: "pack_ready", manifest, meta });
+  scheduleFullIndexBuild(1800);
 }
 
 function scheduleFullIndexBuild(delayMs = 1500) {
@@ -381,13 +390,14 @@ self.onmessage = async (ev) => {
       if (hasRx) req.use_js_mask = true;
     }
     if (
-      op === "discover" &&
+      (op === "discover" || op === "deck_cuts" || op === "build_skeleton") &&
       currentManifest &&
       currentManifest.models &&
       currentManifest.models.synergy &&
       typeof currentManifest.models.synergy.beta_k === "number"
     ) {
-      req.synergy_beta_k = currentManifest.models.synergy.beta_k;
+      if (op === "build_skeleton") req.beta_k = currentManifest.models.synergy.beta_k;
+      else req.synergy_beta_k = currentManifest.models.synergy.beta_k;
     }
     const result = callJson(op, req);
     self.postMessage({ type: "result", id, result });

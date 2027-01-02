@@ -20,7 +20,6 @@ from scrylens.cards import (
     EXCLUDED_LAYOUTS,
     card_cache_key,
     card_cmc,
-    card_colors,
     card_is_new_release,
     card_is_sleeper,
     card_layout_label,
@@ -33,7 +32,8 @@ from scrylens.combos import build_slcb_bytes
 from scrylens.config import CachePaths
 from scrylens.decklist import _can_be_single_commander, _is_the_doctor, _partner_profile
 from scrylens.find import front_stat
-from scrylens.gaps import card_role_bitmask, card_trigger_bitmask
+from scrylens.gaps import card_role_bitmask, card_trigger_bitmask, is_permanent_fast_mana_gc
+from scrylens.guardrails import card_hand_colors
 from scrylens.tags import load_oracle_tags
 
 PACK_MAGIC = b"SLPK"
@@ -224,14 +224,14 @@ def build_pack_bytes(
         ci_bits_arr.append(cb)
 
         hb = 0
-        for col in card_colors(c):
+        for col in card_hand_colors(c):
             hb |= _CI_BITS.get(col, 0)
         color_bits_arr.append(hb)
 
         tl_full = str(c.get("type_line") or "")
         tl_front = tl_full.split(" // ")[0]
         lay = str(c.get("layout") or "normal")
-        is_gc = bool(c.get("game_changer", False))
+        is_gc = bool(c.get("game_changer", False)) or is_permanent_fast_mana_gc(c["name"])
         if is_gc:
             gc_count += 1
         is_mdfc_land = lay == "modal_dfc" and " // " in tl_full and "Land" in tl_full.split(" // ", 1)[1]

@@ -13,6 +13,25 @@ const MAX_DECK_BYTES: usize = 65_536;
 const MAX_DECK_LINES: usize = 1_000;
 const MAX_DECK_CARDS: usize = 500;
 
+/// Lightweight oracle-text fallback for Mass Land Denial on freshly spoiled cards not yet tagged on Scryfall.
+fn is_oracle_mld_fallback(oracle: &str) -> bool {
+    let ol = oracle.to_ascii_lowercase();
+    ol.contains("destroy all lands")
+        || ol.contains("exile all lands")
+        || ol.contains("nonbasic lands are mountains")
+        || ol.contains("nonbasic lands are plains")
+        || ol.contains("nonbasic lands are islands")
+        || ol.contains("nonbasic lands are swamps")
+        || ol.contains("nonbasic lands are forests")
+        || (ol.contains("lands don't untap during their controllers' untap steps") && !ol.contains("target land"))
+}
+
+/// Lightweight oracle-text fallback for extra-turn spells on freshly spoiled cards not yet tagged on Scryfall.
+fn is_oracle_extra_turn_fallback(oracle: &str) -> bool {
+    let ol = oracle.to_ascii_lowercase();
+    ol.contains("take an extra turn after this one") || ol.contains("takes an extra turn after this one")
+}
+
 /// Official December 14, 2026 Commander Brackets Permanent Fast Mana Game Changers (12 cards).
 /// Sol Ring is intentionally excluded per Wizards of the Coast guidelines.
 pub fn is_permanent_fast_mana_gc(name: &str) -> bool {
@@ -421,12 +440,19 @@ pub struct GapComposition {
     pub resolved: usize,
     pub lands: usize,
     pub mdfc_lands: usize,
+    pub untapped_lands: usize,
+    pub conditional_lands: usize,
+    pub always_tapped_lands: usize,
     pub creatures: usize,
     pub noncreatures: usize,
+    pub type_counts: BTreeMap<String, usize>,
     pub effective_four_drops: usize,
     pub color_counts: BTreeMap<String, usize>,
     pub mana_pips: BTreeMap<String, usize>,
     pub mana_sources: BTreeMap<String, usize>,
+    pub land_sources: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens_needed: Vec<String>,
     pub total_price_usd: f64,
     pub total_price_eur: f64,
     pub priced_cards: usize,
@@ -474,8 +500,16 @@ pub struct BracketEstimate {
     pub nonland_tutors: Vec<String>,
     pub two_card_combos_count: usize,
     pub two_card_combos: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub late_two_card_combos_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late_two_card_combos: Vec<String>,
     pub combos_checked: bool,
     pub reasons: Vec<String>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -569,8 +603,12 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
     // Composition & curve
     let mut lands = 0usize;
     let mut mdfc_lands = 0usize;
+    let mut untapped_lands = 0usize;
+    let mut conditional_lands = 0usize;
+    let mut always_tapped_lands = 0usize;
     let mut creatures = 0usize;
     let mut noncreatures = 0usize;
+    let mut type_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut eff_4 = 0usize;
     let mut mvs: Vec<f64> = Vec::new();
     let mut curve: BTreeMap<String, usize> = ["0-1", "2", "3", "4", "5", "6+"]
@@ -583,33 +621,97 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
         .collect();
     let mut gcs = Vec::new();
     let mut fast_mana_gcs = Vec::new();
-    let mut mana_pips: BTreeMap<String, usize> = BTreeMap::new();
+    let mut mana_pips_x2: BTreeMap<String, usize> = BTreeMap::new();
     let mut mana_sources: BTreeMap<String, usize> = BTreeMap::new();
+    let mut land_sources: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tokens_seen: HashSet<String> = HashSet::new();
+    let mut tokens_needed: Vec<String> = Vec::new();
     let mut total_usd_cents: u64 = 0;
     let mut total_eur_cents: u64 = 0;
     let mut priced_cards: usize = 0;
 
-    let count_pips = |cost: &str, pips: &mut BTreeMap<String, usize>| {
-        let front = cost.split(" // ").next().unwrap_or(cost);
-        let bytes = front.as_bytes();
-        let mut pos = 0usize;
-        while pos < bytes.len() {
-            if bytes[pos] == b'{' {
-                if let Some(end_rel) = front[pos + 1..].find('}') {
-                    let sym = &front[pos + 1..pos + 1 + end_rel];
-                    for ch in sym.chars() {
-                        match ch {
-                            'W' | 'U' | 'B' | 'R' | 'G' => {
-                                *pips.entry(ch.to_string()).or_insert(0) += 1;
+    // Hybrid-aware & DFC-aware mana pip counter (scaled x2 so {W/U} adds 0.5 per color instead of double-counting)
+    let count_pips = |cost: &str, pips_x2: &mut BTreeMap<String, usize>| {
+        for face in cost.split(" // ") {
+            let bytes = face.as_bytes();
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                if bytes[pos] == b'{' {
+                    if let Some(end_rel) = face[pos + 1..].find('}') {
+                        let sym = &face[pos + 1..pos + 1 + end_rel];
+                        let is_hybrid = sym.contains('/');
+                        let weight = if is_hybrid { 1usize } else { 2usize };
+                        for ch in sym.chars() {
+                            match ch {
+                                'W' | 'U' | 'B' | 'R' | 'G' => {
+                                    *pips_x2.entry(ch.to_string()).or_insert(0) += weight;
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
+                        pos = pos + 2 + end_rel;
+                        continue;
                     }
-                    pos = pos + 2 + end_rel;
-                    continue;
+                }
+                pos += 1;
+            }
+        }
+    };
+
+    let classify_land_etb = |oracle: &str| -> u8 {
+        // 0 = untapped, 1 = conditional tapped (shock/check/bond/fast/slow/verge/tango), 2 = always tapped
+        let ol = oracle.to_ascii_lowercase();
+        let mentions_tapped = ol.contains("enters tapped") || ol.contains("enters the battlefield tapped");
+        if !mentions_tapped {
+            return 0;
+        }
+        let is_cond = ol.contains("unless")
+            || ol.contains("you may pay")
+            || ol.contains("you may reveal")
+            || ol.contains("if you control")
+            || ol.contains("if you have")
+            || ol.contains("enters tapped unless");
+        if is_cond { 1 } else { 2 }
+    };
+
+    let extract_tokens = |oracle: &str, seen: &mut HashSet<String>, out: &mut Vec<String>| {
+        let ol = oracle.to_ascii_lowercase();
+        let mut start = 0usize;
+        while let Some(pos) = ol[start..].find("create ") {
+            let abs = start + pos;
+            let rest = &oracle[abs..];
+            let end_clause = rest.find(['.', '\n']).unwrap_or(rest.len());
+            let clause = &rest[..end_clause];
+            let cl_low = clause.to_ascii_lowercase();
+            if let Some(tpos) = cl_low.find(" token") {
+                let raw = clause[..tpos].trim();
+                // Strip leading "create a/an/two/three/X/that many"
+                let stripped = raw
+                    .strip_prefix("Create ")
+                    .or_else(|| raw.strip_prefix("create "))
+                    .unwrap_or(raw)
+                    .trim();
+                let mut clean = stripped;
+                for pfx in [
+                    "a ", "an ", "one ", "two ", "three ", "four ", "five ", "six ",
+                    "X ", "x ", "that many ", "tapped ", "untapped ", "attacking ",
+                ] {
+                    if let Some(next) = clean.strip_prefix(pfx) {
+                        clean = next.trim();
+                    }
+                }
+                let key = clean.to_ascii_lowercase();
+                let is_junk = key.is_empty()
+                    || matches!(key.as_str(), "tapped" | "untapped" | "attacking" | "blocking" | "copy" | "creature" | "artifact")
+                    || key.starts_with("copy of")
+                    || key.starts_with("token");
+                if clean.len() >= 3 && clean.len() <= 56 && !is_junk {
+                    if seen.insert(key) {
+                        out.push(clean.to_string());
+                    }
                 }
             }
-            pos += 1;
+            start = abs + 7;
         }
     };
 
@@ -623,12 +725,15 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
             total_eur_cents += eur as u64;
         }
         if pack.flags[i] & FLAG_IS_LAND == 0 {
-            count_pips(pack.mana_costs.get(i), &mut mana_pips);
+            count_pips(pack.mana_costs.get(i), &mut mana_pips_x2);
         }
+        extract_tokens(pack.oracles.get(i), &mut tokens_seen, &mut tokens_needed);
+
+        let is_land_or_mdfc = (pack.flags[i] & (FLAG_IS_LAND | FLAG_MDFC_LAND)) != 0;
         let pm_raw = pack.produced_mana_bits.get(i).copied().unwrap_or(0);
         let pm_eff = if pm_raw != 0 {
             pm_raw
-        } else if pack.flags[i] & FLAG_IS_LAND != 0 {
+        } else if is_land_or_mdfc {
             pack.ci_bits[i]
         } else {
             0
@@ -639,10 +744,16 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
             for (bit, label) in [(1u8, "W"), (2, "U"), (4, "B"), (8, "R"), (16, "G")] {
                 if colored & bit != 0 {
                     *mana_sources.entry(label.to_string()).or_insert(0) += 1;
+                    if is_land_or_mdfc {
+                        *land_sources.entry(label.to_string()).or_insert(0) += 1;
+                    }
                 }
             }
             if pm_eff & 32 != 0 {
                 *mana_sources.entry("C".to_string()).or_insert(0) += 1;
+                if is_land_or_mdfc {
+                    *land_sources.entry("C".to_string()).or_insert(0) += 1;
+                }
             }
         }
         if pack.flags[i] & FLAG_GC != 0 || is_permanent_fast_mana_gc(nm) {
@@ -655,9 +766,21 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
             }
         }
     }
+    let mana_pips: BTreeMap<String, usize> = mana_pips_x2
+        .into_iter()
+        .map(|(k, v)| (k, (v + 1) / 2))
+        .collect();
+    tokens_needed.sort();
+
     for &i in &main_idxs {
         if pack.flags[i] & FLAG_IS_LAND != 0 {
             lands += 1;
+            *type_counts.entry("Land".into()).or_insert(0) += 1;
+            match classify_land_etb(pack.oracles.get(i)) {
+                0 => untapped_lands += 1,
+                1 => conditional_lands += 1,
+                _ => always_tapped_lands += 1,
+            }
             continue;
         }
         if pack.flags[i] & FLAG_MDFC_LAND != 0 {
@@ -679,8 +802,22 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
         let tl_front = pack.type_lines.get(i).split(" // ").next().unwrap_or("");
         if tl_front.contains("Creature") {
             creatures += 1;
+            *type_counts.entry("Creature".into()).or_insert(0) += 1;
         } else {
             noncreatures += 1;
+            if tl_front.contains("Instant") {
+                *type_counts.entry("Instant".into()).or_insert(0) += 1;
+            } else if tl_front.contains("Sorcery") {
+                *type_counts.entry("Sorcery".into()).or_insert(0) += 1;
+            } else if tl_front.contains("Artifact") {
+                *type_counts.entry("Artifact".into()).or_insert(0) += 1;
+            } else if tl_front.contains("Enchantment") {
+                *type_counts.entry("Enchantment".into()).or_insert(0) += 1;
+            } else if tl_front.contains("Planeswalker") {
+                *type_counts.entry("Planeswalker".into()).or_insert(0) += 1;
+            } else {
+                *type_counts.entry("Other".into()).or_insert(0) += 1;
+            }
         }
         let cb = pack.color_bits[i];
         for (bit, label) in [(1u8, "W"), (2, "U"), (4, "B"), (8, "R"), (16, "G")] {
@@ -759,8 +896,12 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
         if t_ramp.contains(&i) { roles.get_mut("ramp").unwrap().push(nm.clone()); }
         if t_life.contains(&i) || t_drain.contains(&i) { roles.get_mut("lifegain").unwrap().push(nm.clone()); }
         if t_lpay.contains(&i) || rb & ROLE_SELF_LIFE_LOSS != 0 { roles.get_mut("self_life_loss").unwrap().push(nm.clone()); }
-        if t_mld.contains(&i) { mld_cards.push(nm.clone()); }
-        if t_extra_turn.contains(&i) { extra_turn_cards.push(nm.clone()); }
+        if t_mld.contains(&i) || is_oracle_mld_fallback(pack.oracles.get(i)) {
+            mld_cards.push(nm.clone());
+        }
+        if t_extra_turn.contains(&i) || is_oracle_extra_turn_fallback(pack.oracles.get(i)) {
+            extra_turn_cards.push(nm.clone());
+        }
         if t_tutor.contains(&i) && !t_tutor_land.contains(&i) && !t_ramp.contains(&i) && (pack.flags[i] & FLAG_IS_LAND == 0) {
             nonland_tutor_cards.push(nm.clone());
         }
@@ -947,6 +1088,53 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
             }),
         });
     }
+    if total_submitted >= 80 && lands + mdfc_lands < 34 {
+        gaps.push(GapFinding {
+            id: "low_lands".into(),
+            severity: "high".into(),
+            summary: format!(
+                "Only {} mana sources ({} lands + {} MDFCs) — Commander decks usually want 35–38 effective lands to hit turns 1–4 reliably.",
+                lands + mdfc_lands,
+                lands,
+                mdfc_lands
+            ),
+            query: Some(GapQuerySpec {
+                mode: "find".into(),
+                tags_all: None,
+                any_tag_groups: None,
+                card_types: Some(vec!["land".into()]),
+                mv_max: None,
+                ci: ci_str.clone(),
+                no_gc: true,
+                exclude_lands: false,
+                for_deck: false,
+            }),
+        });
+    }
+    if lands >= 20 && always_tapped_lands >= 10 && always_tapped_lands * 100 >= lands * 30 {
+        gaps.push(GapFinding {
+            id: "tapped_lands".into(),
+            severity: "medium".into(),
+            summary: format!(
+                "{} of {} lands always enter tapped ({}%) — swapping several for conditional untapped duals (bonds, verges, pains, shocks) speeds up your curve.",
+                always_tapped_lands,
+                lands,
+                (always_tapped_lands * 100) / lands.max(1)
+            ),
+            query: Some(GapQuerySpec {
+                mode: "find".into(),
+                tags_all: None,
+                any_tag_groups: None,
+                card_types: Some(vec!["land".into()]),
+                mv_max: None,
+                ci: ci_str.clone(),
+                no_gc: true,
+                exclude_lands: false,
+                for_deck: false,
+            }),
+        });
+    }
+
     if rc("self_life_loss") >= 15 && rc("lifegain") < 3 {
         gaps.push(GapFinding {
             id: "lifegain_offset".into(),
@@ -970,12 +1158,18 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
         });
     }
     // Estimate minimum Commander Bracket (December 14, 2026 official guidelines) with explicit justification.
-    let (combos_checked, two_card_combos_count, two_card_combos) = match combos {
+    let (combos_checked, two_card_combos_count, two_card_combos, late_two_card_count, late_two_card_combos) = match combos {
         Some(cidx) => {
             let sum = cidx.summarize_bracket_combos(pack, &all_idxs, &cmdr_idxs);
-            (true, sum.two_card_present_count, sum.two_card_combos)
+            (
+                true,
+                sum.two_card_present_count,
+                sum.two_card_combos,
+                sum.late_two_card_count,
+                sum.late_two_card_combos,
+            )
         }
-        None => (false, 0, Vec::new()),
+        None => (false, 0, Vec::new(), 0, Vec::new()),
     };
 
     let mut bracket_level: u8 = 2;
@@ -1036,7 +1230,7 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
         ));
     }
 
-    // 3. Two-card combos (full untruncated Spellbook scan) -> Bracket 4+
+    // 3. Two-card combos (full untruncated Spellbook scan) -> Early/High-Power Bracket 4+, Late-Game Bracket 3
     if combos_checked {
         if two_card_combos_count > 0 {
             bracket_level = bracket_level.max(4);
@@ -1047,14 +1241,29 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
                 String::new()
             };
             bracket_reasons.push(format!(
-                "{} two-card Spellbook combo{} detected ({}{}) — intentional two-card combos are Bracket 4+.",
+                "{} two-card Spellbook combo{} detected ({}{}) — intentional two-card infinite/win combos are Bracket 4+.",
                 two_card_combos_count,
                 if two_card_combos_count == 1 { "" } else { "s" },
                 shown,
                 extra
             ));
+        } else if late_two_card_count > 0 {
+            bracket_level = bracket_level.max(3);
+            let shown = late_two_card_combos.iter().take(2).cloned().collect::<Vec<_>>().join("; ");
+            let extra = if late_two_card_count > 2 {
+                format!(" (+{} more)", late_two_card_count - 2)
+            } else {
+                String::new()
+            };
+            bracket_reasons.push(format!(
+                "{} late-game two-card combo{} detected ({}{}) — allowed in Bracket 3 (Clash).",
+                late_two_card_count,
+                if late_two_card_count == 1 { "" } else { "s" },
+                shown,
+                extra
+            ));
         } else {
-            bracket_reasons.push("0 two-card combos detected in Commander Spellbook.".into());
+            bracket_reasons.push("0 two-card infinite/win combos detected in Commander Spellbook.".into());
         }
     } else {
         bracket_reasons.push(
@@ -1163,6 +1372,8 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
             nonland_tutors: nonland_tutor_cards,
             two_card_combos_count,
             two_card_combos,
+            late_two_card_combos_count: late_two_card_count,
+            late_two_card_combos,
             combos_checked,
             reasons: bracket_reasons,
         },
@@ -1171,12 +1382,18 @@ pub fn analyze_gaps(pack: &Pack, combos: Option<&ComboIndex>, deck_text: &str) -
             resolved: all_idxs.len(),
             lands,
             mdfc_lands,
+            untapped_lands,
+            conditional_lands,
+            always_tapped_lands,
             creatures,
             noncreatures,
+            type_counts,
             effective_four_drops: eff_4,
             color_counts,
             mana_pips,
             mana_sources,
+            land_sources,
+            tokens_needed,
             total_price_usd: (total_usd_cents as f64) / 100.0,
             total_price_eur: (total_eur_cents as f64) / 100.0,
             priced_cards,

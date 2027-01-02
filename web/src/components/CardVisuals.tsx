@@ -5,8 +5,34 @@ import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatEdhrecBadge } from "@/lib/edhrec";
+import { type PreferredPrint, resolveCardArt } from "@/lib/preferredPrints";
 import type { CardHit, TagItem, ViewMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+const PreferredPrintsContext = createContext<Record<string, PreferredPrint>>({});
+
+export function PreferredPrintsProvider({
+  prints,
+  children,
+}: {
+  prints: Record<string, PreferredPrint>;
+  children: ReactNode;
+}) {
+  return <PreferredPrintsContext.Provider value={prints}>{children}</PreferredPrintsContext.Provider>;
+}
+
+export function usePreferredPrints(): Record<string, PreferredPrint> {
+  return useContext(PreferredPrintsContext);
+}
+
+export function useResolvedCardArt(card: {
+  name: string;
+  image_url?: string | null;
+  back_image_url?: string | null;
+}) {
+  const prints = usePreferredPrints();
+  return resolveCardArt(card, prints);
+}
 
 /** Matches official physical MTG / Scryfall card corner geometry at every size (clips baked-in white JPEG corners). */
 export const MTG_CARD_RADIUS_CLS = "mtg-card-radius";
@@ -34,10 +60,10 @@ export const CARD_SAVED_RING_SUBTLE_CLS = "ring-1 ring-amber-500/70";
  * never leaves the card stuck in hover state after the cursor moves away.
  */
 export const CARD_OVERLAY_BAR_BASE_CLS =
-  "pointer-events-none absolute inset-x-0 bottom-0 z-20 flex min-w-0 translate-y-1 flex-col gap-1.5 bg-gradient-to-t from-black/95 via-black/80 to-transparent px-3 pb-3 pt-10 opacity-0 transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-has-[:focus-visible]:translate-y-0 group-has-[:focus-visible]:opacity-100 sm:px-3.5 sm:pb-3.5";
+  "pointer-events-none absolute inset-x-0 bottom-0 z-20 flex min-w-0 translate-y-1 flex-col gap-1.5 bg-gradient-to-t from-black/95 via-black/80 to-transparent px-3 pb-3 pt-10 opacity-0 transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-has-[:focus-visible]:translate-y-0 group-has-[:focus-visible]:opacity-100 [@media(pointer:coarse)]:translate-y-0 [@media(pointer:coarse)]:opacity-100 sm:px-3.5 sm:pb-3.5";
 
 export const CARD_RESTING_STRIP_CLS =
-  "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex min-w-0 flex-wrap items-end gap-1 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-3 pb-3 pt-5 transition-opacity duration-150 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0 sm:px-3.5 sm:pb-3.5";
+  "pointer-events-none absolute inset-x-0 bottom-0 z-10 flex min-w-0 flex-wrap items-end gap-1 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-3 pb-3 pt-5 transition-opacity duration-150 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0 [@media(pointer:coarse)]:opacity-0 sm:px-3.5 sm:pb-3.5";
 
 export type SemanticTone = "emerald" | "rose" | "amber" | "orange" | "sky" | "violet" | "fuchsia" | "neutral";
 

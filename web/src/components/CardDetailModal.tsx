@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
+  ArrowLeftRight,
   Check,
   ChevronLeft,
   ChevronRight,
+  Coins,
   Copy,
   Crown,
   ExternalLink,
   Images,
   Loader2,
   Sparkles,
+  Tag,
   X,
   ZoomIn,
 } from "lucide-react";
@@ -23,7 +26,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { useCardPreview } from "@/components/CardHoverPreview";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { CardName, useCardPreview } from "@/components/CardHoverPreview";
 import {
   CARD_GLASS_BTN_CLS,
   CARD_OVERLAY_BAR_BASE_CLS,
@@ -53,6 +57,7 @@ import {
   fetchCardPrintings,
   type PreferredPrint,
 } from "@/lib/preferredPrints";
+import { QUICK_DECK_TAGS } from "@/lib/deckEdit";
 import type { CardHit, Currency, TriageDecision, TriageRecord } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -71,7 +76,12 @@ interface CardDetailModalProps {
   onDecide: (card: CardHit, decision: TriageDecision, opts?: { reason?: string; toggleOff?: boolean }) => void;
   onAddToDeck?: (card: CardHit) => void;
   onRemoveFromDeck?: (card: CardHit) => void;
+  onSwapCard?: (card: CardHit) => void;
+  onFindCheaper?: (card: CardHit) => void;
+  onInspectDeckmate?: (cardName: string) => void;
   onSetAsCommander?: (card: CardHit) => void;
+  getCardTag?: (cardName: string) => string;
+  onSetCardTag?: (cardName: string, tag: string) => void;
   onAddTag: (slug: string) => void;
   onSimilar: (cardName: string) => void;
   fetchSimilarCards?: (cardName: string) => Promise<CardHit[]>;
@@ -92,7 +102,12 @@ export function CardDetailModal({
   onDecide,
   onAddToDeck,
   onRemoveFromDeck,
+  onSwapCard,
+  onFindCheaper,
+  onInspectDeckmate,
   onSetAsCommander,
+  getCardTag,
+  onSetCardTag,
   onAddTag,
   onSimilar,
   fetchSimilarCards,
@@ -120,8 +135,10 @@ export function CardDetailModal({
   const preview = useCardPreview();
 
   const rec = card ? getRecord(card.name) : undefined;
-  const isSaved = Boolean(rec && rec.decision !== "reject");
+  const isSaved = Boolean(rec && (rec.decision === "keep" || rec.decision === "spare"));
   const [note, setNote] = useState(rec?.reason || "");
+  const [tagPopoverOpen, setTagPopoverOpen] = useState(false);
+  const [tagDraft, setTagDraft] = useState("");
 
   // Clear similar drill-down stack when modal closes or outer index changes
   useEffect(() => {
@@ -231,7 +248,7 @@ export function CardDetailModal({
     }
   }, [open, cards, index]);
 
-  // Modal keyboard shortcuts: Left/Right, S/K to save, Z to toggle zoom, F to flip double-faced cards
+  // Modal keyboard shortcuts: Left/Right, D for deck, S/K to save, Z to toggle zoom, F to flip double-faced cards
   useEffect(() => {
     if (!open || !card) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -239,26 +256,55 @@ export function CardDetailModal({
       const tag = (document.activeElement?.tagName || "").toUpperCase();
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
-      if (e.key === "ArrowLeft" && index > 0 && !zoomOpen) {
-        e.preventDefault();
-        onIndexChange(index - 1);
-      } else if (e.key === "ArrowRight" && index < cards.length - 1 && !zoomOpen) {
+      if (e.key === "ArrowLeft" && !zoomOpen) {
+        if (drillStack.length > 0) {
+          e.preventDefault();
+          setDrillStack((s) => s.slice(0, -1));
+        } else if (index > 0) {
+          e.preventDefault();
+          onIndexChange(index - 1);
+        }
+      } else if (e.key === "ArrowRight" && drillStack.length === 0 && index < cards.length - 1 && !zoomOpen) {
         e.preventDefault();
         onIndexChange(index + 1);
       } else if ((e.key.toLowerCase() === "s" || e.key.toLowerCase() === "k") && !zoomOpen) {
         e.preventDefault();
         onDecide(card, "keep", { toggleOff: true });
+      } else if (e.key.toLowerCase() === "d" && !zoomOpen) {
+        const isIn = Boolean(deckCardKeys?.has(cardKey(card.name)));
+        const isCmd = Boolean(commanderKeys?.has(cardKey(card.name)));
+        if (isIn && !isCmd && onRemoveFromDeck) {
+          e.preventDefault();
+          onRemoveFromDeck(card);
+        } else if (!isIn && onAddToDeck) {
+          e.preventDefault();
+          onAddToDeck(card);
+        }
       } else if (e.key.toLowerCase() === "z") {
         e.preventDefault();
         setZoomOpen((z) => !z);
-      } else if (e.key.toLowerCase() === "f" && card.back_image_url) {
+      } else if (e.key.toLowerCase() === "f" && (card.back_image_url || preferredPrint?.(card.name)?.back)) {
         e.preventDefault();
         setBackFace((b) => !b);
       }
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [open, card, index, cards.length, zoomOpen, onIndexChange, onDecide]);
+  }, [
+    open,
+    card,
+    index,
+    cards.length,
+    drillStack.length,
+    zoomOpen,
+    deckCardKeys,
+    commanderKeys,
+    onIndexChange,
+    onDecide,
+    onAddToDeck,
+    onRemoveFromDeck,
+    preferredPrint,
+  ]);
 
   if (!card) return null;
 
@@ -341,6 +387,9 @@ export function CardDetailModal({
             if (zoomOpen) {
               e.preventDefault();
               setZoomOpen(false);
+            } else if (drillStack.length > 0) {
+              e.preventDefault();
+              setDrillStack((s) => s.slice(0, -1));
             }
           }}
           onPointerDownOutside={(e) => {
@@ -460,6 +509,7 @@ export function CardDetailModal({
                                 onSelectPrinting?.(card.name, {
                                   id: p.id,
                                   set: p.set,
+                                  collector_number: p.collector_number,
                                   front: p.front,
                                   back: p.back,
                                 });
@@ -581,6 +631,113 @@ export function CardDetailModal({
                     onToggleSave={(c) => onDecide(c, "keep", { toggleOff: true })}
                     className="h-8 shrink-0 px-2.5"
                   />
+                  {!inActiveDeck && onSwapCard && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        onClose();
+                        onSwapCard(card);
+                      }}
+                      title={`Compare ${card.name} side-by-side against cards to cut in your 99`}
+                      className="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
+                    >
+                      <ArrowLeftRight className="size-3.5 text-primary" />
+                      Swap…
+                    </Button>
+                  )}
+                  {onFindCheaper &&
+                    ((currency === "usd" ? card.price_usd : card.price_eur) ?? 0) >= 3 && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          onClose();
+                          onFindCheaper(card);
+                        }}
+                        title={`Find mechanically similar budget alternatives under ${currency === "usd" ? "$2" : "€2"}`}
+                        className="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
+                      >
+                        <Coins className="size-3.5 text-amber-500" />
+                        Cheaper Alt
+                      </Button>
+                    )}
+                  {inActiveDeck && !isCommander && onSetCardTag && (
+                    <Popover
+                      open={tagPopoverOpen}
+                      onOpenChange={(nextOpen) => {
+                        setTagPopoverOpen(nextOpen);
+                        if (nextOpen) setTagDraft(getCardTag?.(card.name) || "");
+                      }}
+                    >
+                      <PopoverTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          title="Assign a custom Moxfield #Tag category to this card"
+                          className="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
+                        >
+                          <Tag className="size-3.5" />
+                          {getCardTag?.(card.name) ? `#${getCardTag(card.name)}` : "Tag"}
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent align="start" className="w-60 space-y-2 p-2.5 text-xs">
+                        <div className="font-medium text-foreground">Deck category tag</div>
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            onSetCardTag(card.name, tagDraft.trim());
+                            setTagPopoverOpen(false);
+                          }}
+                          className="flex gap-1"
+                        >
+                          <Input
+                            value={tagDraft}
+                            onChange={(e) => setTagDraft(e.target.value)}
+                            placeholder="e.g. Ramp, Wincon…"
+                            className="h-7 text-xs"
+                          />
+                          <Button type="submit" size="xs" className="h-7 px-2 text-xs">
+                            Save
+                          </Button>
+                        </form>
+                        <div className="flex flex-wrap gap-1">
+                          {QUICK_DECK_TAGS.map((t) => (
+                            <Button
+                              key={t}
+                              type="button"
+                              variant="secondary"
+                              size="xs"
+                              onClick={() => {
+                                onSetCardTag(card.name, t);
+                                setTagPopoverOpen(false);
+                              }}
+                              className="h-6 px-2 text-[11px]"
+                            >
+                              #{t}
+                            </Button>
+                          ))}
+                          {getCardTag?.(card.name) && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => {
+                                onSetCardTag(card.name, "");
+                                setTagPopoverOpen(false);
+                              }}
+                              className="h-6 px-2 text-[11px] text-destructive"
+                            >
+                              Clear
+                            </Button>
+                          )}
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                  )}
                   {card.can_be_commander && !isCommander && onSetAsCommander && (
                     <Button
                       type="button"
@@ -620,6 +777,70 @@ export function CardDetailModal({
                   className="h-8 min-w-[160px] flex-1 text-xs"
                 />
               </div>
+
+              {/* ScryLens v4 Explainability ("Why ScryLens picked this card") */}
+              {card.why &&
+                (card.why.signal_source ||
+                  (card.why.top_deckmates && card.why.top_deckmates.length > 0) ||
+                  (card.why.shared_tags && card.why.shared_tags.length > 0)) && (
+                  <div className="space-y-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06] px-3 py-2.5 text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Sparkles className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      <span className="font-semibold text-foreground">Why ScryLens v4 picked this</span>
+                      {card.why.signal_source && (
+                        <CardSignalBadge
+                          tone={
+                            card.why.signal_source === "your_99"
+                              ? "inDeck"
+                              : card.why.signal_source === "commander"
+                              ? "saved"
+                              : "sleeper"
+                          }
+                          appearance="surface"
+                        >
+                          {card.why.signal_source === "your_99"
+                            ? "Matches your 99"
+                            : card.why.signal_source === "commander"
+                            ? "Commander staple"
+                            : "Commander + your 99"}
+                        </CardSignalBadge>
+                      )}
+                    </div>
+                    {card.why.top_deckmates && card.why.top_deckmates.length > 0 && (
+                      <div className="text-muted-foreground">
+                        Strongest synergy with{" "}
+                        {card.why.top_deckmates.map((mate, mi) => (
+                          <span key={mate}>
+                            {mi > 0 && (mi === card.why!.top_deckmates!.length - 1 ? " & " : ", ")}
+                            <CardName
+                              name={mate}
+                              onInspect={onInspectDeckmate ? () => onInspectDeckmate(mate) : undefined}
+                              className="font-medium text-foreground"
+                            />
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {card.why.shared_tags && card.why.shared_tags.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+                        <span>Shared themes:</span>
+                        {card.why.shared_tags.map((slug) => (
+                          <FunctionalTagBadge
+                            key={slug}
+                            slug={slug}
+                            label={slug.replace(/-/g, " ")}
+                            variant="outline"
+                            className="h-5 px-1.5 text-[10px]"
+                            onClick={() => {
+                              onClose();
+                              onAddTag(slug);
+                            }}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
 
               {/* Oracle Text */}
               <div className="rounded-lg border bg-background/70 p-3.5">
@@ -698,7 +919,7 @@ export function CardDetailModal({
                         const simThumb = smallImageUrl(simCard.image_url) || simCard.image_url || "";
                         const simInDeck = Boolean(deckCardKeys?.has(cardKey(simCard.name)));
                         const simRec = getRecord(simCard.name);
-                        const simSaved = Boolean(simRec && simRec.decision !== "reject");
+                        const simSaved = Boolean(simRec && (simRec.decision === "keep" || simRec.decision === "spare"));
                         return (
                           <button
                             key={simCard.name}

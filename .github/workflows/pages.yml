@@ -123,10 +123,20 @@ jobs:
           VITE_SCRYLENS_MCP_URL: ${{ vars.SCRYLENS_MCP_URL }}
         run: |
           npm ci
+          npm run typecheck
+          npm test
           npm run build
 
       - name: Build static pack & GitHub Pages bundle (ScryLens v4 only)
         run: uv run python web/pack_builder.py --out web/dist --synergy-only
+
+      - name: Run Worker MCP, MCP Apps, Bracket & Memory Ceiling gate against built web/dist
+        working-directory: worker
+        run: |
+          npm ci --no-audit --no-fund
+          npm run sync-wasm
+          npm run typecheck
+          npm test
 
       - name: Verify ScryLens v4 & Spellbook combos were exported
         run: |

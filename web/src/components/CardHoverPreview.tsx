@@ -10,7 +10,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { CardArtworkImg } from "@/components/CardVisuals";
+import { CardArtworkImg, usePreferredPrints } from "@/components/CardVisuals";
 import { cardKey } from "@/lib/deckCodec";
 import type { CardHit } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -78,6 +78,10 @@ export function CardPreviewProvider({
   const resolveRef = useRef(resolveCardDetail);
   resolveRef.current = resolveCardDetail;
 
+  const preferredPrints = usePreferredPrints();
+  const preferredPrintsRef = useRef(preferredPrints);
+  preferredPrintsRef.current = preferredPrints;
+
   const [hover, setHover] = useState<HoverState | null>(null);
   const [previewVisible, setPreviewVisible] = useState(false);
 
@@ -103,7 +107,8 @@ export function CardPreviewProvider({
     activeKeyRef.current = key;
     if (changed) setPreviewVisible(false);
 
-    const cleanDirect = normalizePreviewUrl(directImageUrl);
+    const pref = preferredPrintsRef.current[key]?.front;
+    const cleanDirect = normalizePreviewUrl(pref || directImageUrl);
     if (cleanDirect) {
       cacheRef.current.set(key, cleanDirect);
     }

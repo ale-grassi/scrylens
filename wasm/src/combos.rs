@@ -603,6 +603,8 @@ impl ComboIndex {
 
         let mut two_card_present_count = 0usize;
         let mut two_card_combos: Vec<String> = Vec::new();
+        let mut late_two_card_count = 0usize;
+        let mut late_two_card_combos: Vec<String> = Vec::new();
         let mut pos = 0usize;
         for i in 0..self.n_variants {
             let k = self.n_pieces[i] as usize;
@@ -628,21 +630,39 @@ impl ComboIndex {
             if !ok {
                 continue;
             }
-            two_card_present_count += 1;
-            if two_card_combos.len() < 4 {
-                let a = pack.names.get(pieces[0] as usize);
-                let b = pack.names.get(pieces[1] as usize);
-                let res = self.results.get(self.rids[i] as usize).map(String::as_str).unwrap_or("");
-                if res.is_empty() {
-                    two_card_combos.push(format!("{a} + {b}"));
-                } else {
-                    two_card_combos.push(format!("{a} + {b} ({res})"));
+            let a = pack.names.get(pieces[0] as usize);
+            let b = pack.names.get(pieces[1] as usize);
+            let res = self.results.get(self.rids[i] as usize).map(String::as_str).unwrap_or("");
+            let card_names = vec![a.to_string(), b.to_string()];
+            let kind = classify_combo_kind(res, &card_names);
+            // Non-infinite synergies & bounded one-shot bursts are not 2-card infinite game-ending combos
+            if matches!(kind, "synergy" | "finite_burst") {
+                continue;
+            }
+            let label = if res.is_empty() {
+                format!("{a} + {b}")
+            } else {
+                format!("{a} + {b} ({res})")
+            };
+            let btag = bracket_str((fl >> 4) & 0x0F);
+            // Spellbook "S" (Spicy) & "C" (Core) denote late-game 2-card combos allowed in Bracket 3 (Clash)
+            if matches!(btag, "S" | "C") {
+                late_two_card_count += 1;
+                if late_two_card_combos.len() < 4 {
+                    late_two_card_combos.push(label);
+                }
+            } else {
+                two_card_present_count += 1;
+                if two_card_combos.len() < 4 {
+                    two_card_combos.push(label);
                 }
             }
         }
         ComboBracketSummary {
             two_card_present_count,
             two_card_combos,
+            late_two_card_count,
+            late_two_card_combos,
         }
     }
 }
@@ -651,4 +671,6 @@ impl ComboIndex {
 pub struct ComboBracketSummary {
     pub two_card_present_count: usize,
     pub two_card_combos: Vec<String>,
+    pub late_two_card_count: usize,
+    pub late_two_card_combos: Vec<String>,
 }

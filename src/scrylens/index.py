@@ -589,7 +589,7 @@ class CardSearchIndex:
         self._load_synergy_cache()
 
     def _load_synergy_cache(self) -> None:
-        """Load optional aligned Commander Synergy-128 embeddings if present (or rebuild from local `synergy-v1.npz`)."""
+        """Load optional aligned ScryLens v4 synergy embeddings if present (or rebuild from local `synergy-v4.npz`)."""
         card_keys_sha12 = hashlib.sha256("\n".join(self.card_keys).encode("utf-8")).hexdigest()[:12]
         tags_sig = (
             f"{self.tags_path.stat().st_size}:{int(self.tags_path.stat().st_mtime)}"
@@ -657,7 +657,7 @@ class CardSearchIndex:
                 )
                 _try_load()
             except Exception as exc:
-                print(f"[warn] Skipping optional Synergy-128 embeddings ({exc}).", file=sys.stderr)
+                print(f"[warn] Skipping optional ScryLens v4 embeddings ({exc}).", file=sys.stderr)
 
     def resolve_card(self, name: str) -> int:
         if name in self.name_to_idx:
@@ -687,6 +687,7 @@ class CardSearchIndex:
         perm_types = ("creature", "artifact", "enchantment", "planeswalker", "battle")
 
         from .find import matches_trigger_subject
+        from .gaps import is_permanent_fast_mana_gc
 
         for i, c in enumerate(self.cards):
             bits = 0
@@ -694,7 +695,7 @@ class CardSearchIndex:
                 bits |= _CI_BIT_MAP.get(col, 0)
             ci_bits[i] = bits
             cmc_arr[i] = card_cmc(c)
-            gc_arr[i] = bool(c.get("game_changer", False))
+            gc_arr[i] = bool(c.get("game_changer", False)) or is_permanent_fast_mana_gc(c.get("name") or "")
             reprint_arr[i] = bool(c.get("reprint", False))
             rel_arr[i] = str(c.get("released_at") or "")[:10]
             ot = card_oracle_text(c)

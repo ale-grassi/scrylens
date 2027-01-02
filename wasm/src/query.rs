@@ -2,7 +2,7 @@
 
 use crate::combos::ComboIndex;
 use crate::dense::DenseModels;
-use crate::gaps::parse_decklist_text;
+use crate::gaps::{is_permanent_fast_mana_gc, parse_decklist_text};
 use crate::guardrails::{evaluate_card_guardrails, DeckGuardrailProfile};
 use crate::index::{
     quality_tiebreak_order_pack, rrf_fuse, top_indices, SearchIndex, DEFAULT_POP_TIEBREAK_WEIGHT, DEFAULT_RRF_K,
@@ -63,10 +63,14 @@ pub struct QueryRequest {
     pub power_min: Option<f32>,
     pub power_max: Option<f32>,
     pub toughness_min: Option<f32>,
+    pub toughness_max: Option<f32>,
     pub card_types: Option<Vec<String>>,
     pub not_types: Option<Vec<String>>,
+    pub type_terms: Option<Vec<String>>,
+    pub not_type_terms: Option<Vec<String>>,
     pub trigger_subject: Option<String>,
     pub released_after: Option<String>,
+    pub released_before: Option<String>,
     pub new_only: Option<bool>,
     pub no_gc: Option<bool>,
     pub max_gc: Option<usize>,
@@ -85,6 +89,16 @@ pub struct QueryRequest {
     pub potion_token_ids: Option<Vec<u32>>,
     pub synergy_beta_k: Option<f32>,
     pub synergy_cfg_gamma: Option<f32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CardExplainOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal_source: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_deckmates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_tags: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -138,6 +152,8 @@ pub struct CardHitOut {
     pub two_card_combo_with: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guardrail_warnings: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<CardExplainOut>,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,6 +172,16 @@ pub struct TagSearchItem {
     pub slug: String,
     pub cards: usize,
     pub description: String,
+}
+
+fn type_line_has_word(type_line_lower: &str, term: &str) -> bool {
+    let t = term.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return true;
+    }
+    type_line_lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .any(|tok| tok == t)
 }
 
 fn matches_type(type_line: &str, want: &[String]) -> bool {
@@ -634,6 +660,7 @@ pub fn format_hit(pack: &Pack, idx_opt: Option<&SearchIndex>, i: usize) -> CardH
         edhrec_pages: None,
         two_card_combo_with: None,
         guardrail_warnings: None,
+        why: None,
     }
 }
 
@@ -655,6 +682,10 @@ fn build_mask(
         _ => None,
     };
     let rel_floor = match &req.released_after {
+        Some(d) if !d.trim().is_empty() => Some(parse_date_floor(d)?),
+        _ => None,
+    };
+    let rel_ceil = match &req.released_before {
         Some(d) if !d.trim().is_empty() => Some(parse_date_floor(d)?),
         _ => None,
     };
@@ -839,7 +870,7 @@ fn build_mask(
             mask[i] = false;
             continue;
         }
-        if no_gc && (fl & FLAG_GC != 0) {
+        if no_gc && ((fl & FLAG_GC != 0) || is_permanent_fast_mana_gc(pack.names.get(i))) {
             mask[i] = false;
             continue;
         }
@@ -907,6 +938,12 @@ fn build_mask(
                 continue;
             }
         }
+        if let Some(rc) = rel_ceil {
+            if pack.released_u32[i] == 0 || pack.released_u32[i] > rc {
+                mask[i] = false;
+                continue;
+            }
+        }
         if req.power_min.is_some() || req.power_max.is_some() {
             let px = pack.power_x2[i];
             if px == i16::MIN {
@@ -919,9 +956,16 @@ fn build_mask(
                 continue;
             }
         }
-        if let Some(tmin) = req.toughness_min {
+        if req.toughness_min.is_some() || req.toughness_max.is_some() {
             let tx = pack.toughness_x2[i];
-            if tx == i16::MIN || (tx as f32) * 0.5 < tmin {
+            if tx == i16::MIN {
+                mask[i] = false;
+                continue;
+            }
+            let tv = (tx as f32) * 0.5;
+            if req.toughness_min.is_some_and(|lo| tv < lo)
+                || req.toughness_max.is_some_and(|hi| tv > hi)
+            {
                 mask[i] = false;
                 continue;
             }
@@ -936,6 +980,23 @@ fn build_mask(
             if !bt.is_empty() && matches_type(pack.type_lines.get(i), bt) {
                 mask[i] = false;
                 continue;
+            }
+        }
+        if req.type_terms.as_ref().is_some_and(|v| !v.is_empty())
+            || req.not_type_terms.as_ref().is_some_and(|v| !v.is_empty())
+        {
+            let tl_low = pack.type_lines.get(i).to_ascii_lowercase();
+            if let Some(terms) = &req.type_terms {
+                if !terms.iter().all(|t| type_line_has_word(&tl_low, t)) {
+                    mask[i] = false;
+                    continue;
+                }
+            }
+            if let Some(nterms) = &req.not_type_terms {
+                if nterms.iter().any(|t| type_line_has_word(&tl_low, t)) {
+                    mask[i] = false;
+                    continue;
+                }
             }
         }
         if let Some(sub) = &name_sub {
@@ -1286,12 +1347,17 @@ pub fn run_discover(
     let guardrail_profile: Option<DeckGuardrailProfile> = if !deck_all_idxs.is_empty() {
         let deck_ci_bits = ci_auto.unwrap_or_else(|| {
             let mut bits = 0u8;
-            for &idx in &deck_nonlands_vec {
+            for &idx in &deck_all_idxs {
                 bits |= pack.ci_bits[idx];
             }
             bits
         });
-        let prof = DeckGuardrailProfile::from_deck(pack, &deck_cmdr_vec, &deck_nonlands_vec, deck_ci_bits);
+        let deck_main_all: Vec<usize> = deck_all_idxs
+            .iter()
+            .copied()
+            .filter(|i| !deck_cmdr_idxs.contains(i))
+            .collect();
+        let prof = DeckGuardrailProfile::from_deck(pack, &deck_cmdr_vec, &deck_main_all, deck_ci_bits);
         if let Some(cap) = req.max_gc {
             if prof.deck_gc_count >= cap {
                 adj_req.no_gc = Some(true);
@@ -1452,7 +1518,7 @@ pub fn run_discover(
             }
             bits
         });
-        let s_syn_opt = dense.score_deck_synergy(
+        let mut s_syn_opt = dense.score_deck_synergy(
             &deck_cmdr_vec,
             &deck_nonlands_vec,
             deck_ci_bits,
@@ -1460,7 +1526,7 @@ pub fn run_discover(
             syn_beta_k,
             syn_cfg_gamma,
         );
-        if let Some(ref s_syn) = s_syn_opt {
+        if let Some(ref mut s_syn) = s_syn_opt {
             add_active_model("synergy");
             let d_max = s_d
                 .iter()
@@ -1476,6 +1542,17 @@ pub fn run_discover(
                 .map(|(_, &v)| v.max(0.0))
                 .fold(0.0f32, f32::max)
                 .max(1e-6);
+            // Zero-norm cold-start fallback for freshly spoiled cards not yet present in the synergy matrix
+            for i in 0..pack.n_cards {
+                if vmask[i]
+                    && (pack.flags[i] & FLAG_IS_LAND) == 0
+                    && (pack.flags[i] & FLAG_NEW_RELEASE) != 0
+                    && dense.is_synergy_zero_norm(i)
+                    && s_d[i] > 0.0
+                {
+                    s_syn[i] = (s_d[i] / d_max) * syn_max * 0.72;
+                }
+            }
             for i in 0..pack.n_cards {
                 rel_score[i] += 0.35 * (s_d[i].max(0.0) / d_max) + 0.65 * (s_syn[i].max(0.0) / syn_max);
             }
@@ -1798,6 +1875,28 @@ pub fn run_discover(
         ranked.truncate(lim);
     }
 
+    // Build deck-level functional tag frequency map once for <1ms card explainability
+    let has_deck_explain = !deck_cmdr_vec.is_empty() || !deck_nonlands_vec.is_empty();
+    let explain_ci_bits = ci_auto.unwrap_or_else(|| {
+        let mut bits = 0u8;
+        for &idx in &deck_nonlands_vec {
+            bits |= pack.ci_bits[idx];
+        }
+        bits
+    });
+    let explain_beta_k = adj_req.synergy_beta_k.unwrap_or(8.0);
+    let deck_tag_counts: HashMap<u32, usize> = if has_deck_explain {
+        let mut counts = HashMap::new();
+        for &d_idx in deck_cmdr_vec.iter().chain(deck_nonlands_vec.iter()) {
+            for &tid in &pack.card_direct_tags[d_idx] {
+                *counts.entry(tid).or_insert(0) += 1;
+            }
+        }
+        counts
+    } else {
+        HashMap::new()
+    };
+
     let rows: Vec<CardHitOut> = ranked
         .into_iter()
         .map(|(i, sc, grps)| {
@@ -1815,6 +1914,45 @@ pub fn run_discover(
             }
             if let Some(gw) = guardrail_warnings_map.get(&i) {
                 hit.guardrail_warnings = Some(gw.clone());
+            }
+            if has_deck_explain {
+                let mates: Vec<String> = dense
+                    .explain_candidate_deckmates(i, &deck_cmdr_vec, &deck_nonlands_vec, 3)
+                    .into_iter()
+                    .map(|(d_idx, _)| pack.names.get(d_idx).to_string())
+                    .collect();
+                let sig_src = dense.explain_signal_source(
+                    i,
+                    &deck_cmdr_vec,
+                    &deck_nonlands_vec,
+                    explain_ci_bits,
+                    explain_beta_k,
+                );
+                let mut shared: Vec<(u32, f32)> = pack.card_direct_tags[i]
+                    .iter()
+                    .filter_map(|&tid| {
+                        let cnt = deck_tag_counts.get(&tid).copied().unwrap_or(0);
+                        if cnt >= 2 {
+                            let idf = tag_idf_light(pack, tid);
+                            Some((tid, (cnt as f32).ln_1p() * idf))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                shared.sort_by(|a, b| b.1.total_cmp(&a.1));
+                shared.truncate(3);
+                let shared_tags: Vec<String> = shared
+                    .into_iter()
+                    .map(|(tid, _)| pack.tag_slugs.get(tid as usize).to_string())
+                    .collect();
+                if sig_src.is_some() || !mates.is_empty() || !shared_tags.is_empty() {
+                    hit.why = Some(CardExplainOut {
+                        signal_source: sig_src,
+                        top_deckmates: mates,
+                        shared_tags,
+                    });
+                }
             }
             hit
         })
@@ -1914,4 +2052,611 @@ pub fn card_detail(pack: &Pack, idx_opt: Option<&SearchIndex>, name_or_idx: &str
         .or_else(|| pack.lookup_card(base_name(name_or_idx)))
         .ok_or_else(|| format!("Card not found: '{name_or_idx}'"))?;
     Ok(format_hit(pack, idx_opt, i))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CutCandidateOut {
+    pub idx: usize,
+    pub name: String,
+    pub mana_cost: String,
+    pub cmc: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_eur: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_usd: Option<f32>,
+    pub fit_percentile: f32,
+    pub loo_score: f32,
+    pub alpha_in: f32,
+    /// `"self_nonbo"` | `"cut_candidate"` | `"spice"` | `"core"`
+    pub classification: &'static str,
+    pub cut_priority: f32,
+    pub roles: Vec<String>,
+    pub is_combo_piece: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub self_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeckCutsOut {
+    pub model_loaded: bool,
+    pub total_scored: usize,
+    pub self_nonbo_count: usize,
+    pub top_cuts: Vec<CutCandidateOut>,
+    pub self_nonbos: Vec<CutCandidateOut>,
+    pub scores: Vec<CutCandidateOut>,
+}
+
+/// Amortized Leave-One-Out ScryLens v4 cut-candidate & incumbent guardrail self-audit (<5ms).
+pub fn deck_cuts(
+    pack: &Pack,
+    dense: &DenseModels,
+    combos: Option<&ComboIndex>,
+    deck_text: &str,
+    limit: usize,
+    beta_k: f32,
+) -> Result<DeckCutsOut, String> {
+    let parsed = parse_decklist_text(deck_text)?;
+    let mut cmdr_idxs: Vec<usize> = Vec::new();
+    let mut all_main_idxs: Vec<usize> = Vec::new();
+    let mut nonland_idxs: Vec<usize> = Vec::new();
+    let mut ci_bits = 0u8;
+    let mut seen_nl: HashSet<usize> = HashSet::new();
+
+    for nm in &parsed.commanders {
+        if let Some(i) = pack.lookup_card(nm).or_else(|| pack.lookup_card(base_name(nm))) {
+            cmdr_idxs.push(i);
+            seen_nl.insert(i);
+            ci_bits |= pack.ci_bits[i];
+        }
+    }
+    for (nm, _) in &parsed.mainboard {
+        if let Some(i) = pack.lookup_card(nm).or_else(|| pack.lookup_card(base_name(nm))) {
+            all_main_idxs.push(i);
+            if cmdr_idxs.is_empty() {
+                ci_bits |= pack.ci_bits[i];
+            }
+            if (pack.flags[i] & FLAG_IS_LAND) == 0 && seen_nl.insert(i) {
+                nonland_idxs.push(i);
+            }
+        }
+    }
+
+    let profile = DeckGuardrailProfile::from_deck(pack, &cmdr_idxs, &all_main_idxs, ci_bits);
+
+    // Role sets for redundancy / sole-provider protection
+    let tag_docs = |slug: &str| -> HashSet<usize> {
+        pack.resolve_tag(slug)
+            .map(|tid| pack.docs_for_tag(tid, true))
+            .unwrap_or_default()
+    };
+    let role_specs: [(&str, HashSet<usize>); 6] = [
+        ("ramp", tag_docs("ramp")),
+        ("draw", {
+            let mut s = tag_docs("draw-engine");
+            s.extend(tag_docs("repeatable-draw"));
+            s
+        }),
+        ("removal", {
+            let mut s = tag_docs("spot-removal");
+            s.extend(tag_docs("removal-creature"));
+            s
+        }),
+        ("wipe", tag_docs("sweeper")),
+        ("counter", tag_docs("counterspell")),
+        ("gy_hate", {
+            let mut s = tag_docs("hate-graveyard");
+            s.extend(tag_docs("sweeper-graveyard"));
+            s
+        }),
+    ];
+    let mut role_totals: HashMap<&str, usize> = HashMap::new();
+    let mut card_roles: HashMap<usize, Vec<String>> = HashMap::new();
+    for &idx in cmdr_idxs.iter().chain(nonland_idxs.iter()) {
+        for (rname, rset) in &role_specs {
+            if rset.contains(&idx) {
+                *role_totals.entry(*rname).or_insert(0) += 1;
+                card_roles.entry(idx).or_default().push((*rname).to_string());
+            }
+        }
+    }
+
+    // Live in-deck combo pieces (protected against naive cut recommendations)
+    let mut combo_piece_names: HashSet<String> = HashSet::new();
+    if let Some(cidx) = combos {
+        if let Ok(crep) = cidx.scan_deck_text(pack, deck_text, 40) {
+            for hit in crep.present {
+                for nm in hit.cards {
+                    combo_piece_names.insert(base_name(&nm).to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    // Legal nonland mask for LOO percentile calibration
+    let mut legal_nl_mask = vec![false; pack.n_cards];
+    for i in 0..pack.n_cards {
+        if (pack.flags[i] & FLAG_IS_LAND) == 0 && (pack.ci_bits[i] & !ci_bits) == 0 {
+            legal_nl_mask[i] = true;
+        }
+    }
+
+    let loo_map: HashMap<usize, crate::dense::LooCardScore> = dense
+        .score_deck_loo(&cmdr_idxs, &nonland_idxs, ci_bits, &legal_nl_mask, beta_k)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.idx, s))
+        .collect();
+    let model_loaded = !loo_map.is_empty();
+
+    // High-MV crowding check
+    let four_drops = nonland_idxs
+        .iter()
+        .filter(|&&i| pack.cmc_x2[i] >= 8 && pack.cmc_x2[i] <= 9)
+        .count();
+
+    let mut scores: Vec<CutCandidateOut> = Vec::with_capacity(nonland_idxs.len());
+    for &idx in &nonland_idxs {
+        let name = pack.names.get(idx).to_string();
+        let cmc = (pack.cmc_x2[idx] as f32) * 0.5;
+        let usd_c = pack.price_usd_cents.get(idx).copied().unwrap_or(0);
+        let eur_c = pack.price_eur_cents.get(idx).copied().unwrap_or(0);
+        let roles = card_roles.get(&idx).cloned().unwrap_or_default();
+        let is_combo_piece = combo_piece_names.contains(&base_name(&name).to_ascii_lowercase());
+
+        // Incumbent guardrail self-audit!
+        let (g_mult, self_warnings) = evaluate_card_guardrails(pack, idx, &profile, false);
+
+        let (fit_pct, loo_score, alpha_in) = match loo_map.get(&idx) {
+            Some(s) => (s.fit_percentile, s.loo_score, s.alpha_in),
+            None => (50.0, 0.0, 0.0),
+        };
+
+        let is_sole_critical = roles.iter().any(|r| {
+            let tot = role_totals.get(r.as_str()).copied().unwrap_or(0);
+            (r == "wipe" && tot <= 2) || (r == "gy_hate" && tot <= 1) || (r == "ramp" && tot <= 6)
+        });
+
+        let mut reasons: Vec<String> = Vec::new();
+        for w in &self_warnings {
+            reasons.push(w.clone());
+        }
+        if model_loaded {
+            if fit_pct < 52.0 {
+                reasons.push(format!("Lower whole-deck synergy fit ({fit_pct:.0}% fit score)"));
+            } else if fit_pct < 70.0 {
+                reasons.push(format!("Moderate whole-deck synergy ({fit_pct:.0}% fit score)"));
+            } else if fit_pct >= 82.0 {
+                reasons.push(format!("Strong whole-deck synergy ({fit_pct:.0}% fit score)"));
+            }
+        }
+        if cmc >= 5.0 && fit_pct < 70.0 {
+            reasons.push(format!("High mana cost ({cmc:.0} MV) for its deck synergy"));
+        } else if cmc >= 4.0 && cmc < 5.0 && four_drops >= 12 && fit_pct < 68.0 {
+            reasons.push("Competes in a crowded 4-mana slot".into());
+        }
+        if is_combo_piece {
+            reasons.push("Active combo piece (protected)".into());
+        }
+        if is_sole_critical {
+            reasons.push("Low-redundancy deck fundamental (replace like-for-like)".into());
+        }
+        if alpha_in >= 0.55 && fit_pct < 60.0 && self_warnings.is_empty() {
+            reasons.push("High-distinctiveness build-around / meta spice".into());
+        }
+
+        // Composite cut priority (0..100, higher = safer/better cut)
+        let mut priority = (100.0 - fit_pct) * 0.85;
+        if !self_warnings.is_empty() {
+            priority += (1.0 - g_mult) * 75.0 + 28.0;
+        }
+        if fit_pct < 72.0 {
+            if cmc >= 6.0 {
+                priority += 8.0;
+            } else if cmc >= 4.0 && four_drops >= 12 {
+                priority += 4.0;
+            }
+            if roles.is_empty() {
+                priority += 4.0;
+            }
+        }
+        if is_combo_piece {
+            priority -= 32.0;
+        }
+        if is_sole_critical {
+            priority -= 18.0;
+        }
+        if alpha_in >= 0.55 && self_warnings.is_empty() {
+            priority -= 14.0;
+        }
+        let cut_priority = (priority.clamp(0.0, 100.0) * 10.0).round() / 10.0;
+
+        let classification: &'static str = if !self_warnings.is_empty() {
+            "self_nonbo"
+        } else if !is_combo_piece && (cut_priority >= 44.0 || (model_loaded && fit_pct < 50.0 && alpha_in < 0.55)) {
+            "cut_candidate"
+        } else if model_loaded && fit_pct < 62.0 && alpha_in >= 0.55 {
+            "spice"
+        } else {
+            "core"
+        };
+
+        scores.push(CutCandidateOut {
+            idx,
+            name,
+            mana_cost: pack.mana_costs.get(idx).to_string(),
+            cmc,
+            price_eur: if eur_c > 0 { Some((eur_c as f32) / 100.0) } else { None },
+            price_usd: if usd_c > 0 { Some((usd_c as f32) / 100.0) } else { None },
+            fit_percentile: fit_pct,
+            loo_score: (loo_score * 10000.0).round() / 10000.0,
+            alpha_in: (alpha_in * 1000.0).round() / 1000.0,
+            classification,
+            cut_priority,
+            roles,
+            is_combo_piece,
+            self_warnings,
+            reasons,
+        });
+    }
+
+    scores.sort_by(|a, b| {
+        b.cut_priority
+            .total_cmp(&a.cut_priority)
+            .then_with(|| a.fit_percentile.total_cmp(&b.fit_percentile))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let self_nonbos: Vec<CutCandidateOut> = scores
+        .iter()
+        .filter(|s| s.classification == "self_nonbo")
+        .cloned()
+        .collect();
+    let self_nonbo_count = self_nonbos.len();
+    let lim = if limit == 0 { 12 } else { limit };
+    let top_cuts: Vec<CutCandidateOut> = scores
+        .iter()
+        .filter(|s| !s.is_combo_piece)
+        .take(lim)
+        .cloned()
+        .collect();
+
+    Ok(DeckCutsOut {
+        model_loaded,
+        total_scored: scores.len(),
+        self_nonbo_count,
+        top_cuts,
+        self_nonbos,
+        scores,
+    })
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SkeletonRequest {
+    pub commanders: Vec<String>,
+    pub budget_eur: Option<f32>,
+    pub no_gc: Option<bool>,
+    pub theme: Option<String>,
+    pub beta_k: Option<f32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SkeletonOut {
+    pub commanders: Vec<String>,
+    pub color_identity: String,
+    pub total_cards: usize,
+    pub nonlands: usize,
+    pub lands: usize,
+    pub deck_text: String,
+}
+
+/// Iterative ScryLens v4 wave-based 100-card Commander starter skeleton generator (`k=0` -> waves -> budget mana base).
+pub fn build_skeleton(
+    pack: &Pack,
+    sidx_opt: Option<&SearchIndex>,
+    dense: &DenseModels,
+    req: &SkeletonRequest,
+) -> Result<SkeletonOut, String> {
+    if req.commanders.is_empty() || req.commanders.len() > 2 {
+        return Err("Provide 1 or 2 Commander names to build a starter deck.".into());
+    }
+    let mut cmdr_idxs: Vec<usize> = Vec::new();
+    let mut cmdr_names: Vec<String> = Vec::new();
+    let mut ci_bits = 0u8;
+    for raw in &req.commanders {
+        let i = pack
+            .lookup_card(raw)
+            .or_else(|| pack.lookup_card(base_name(raw)))
+            .ok_or_else(|| format!("Commander not found: '{raw}'"))?;
+        cmdr_idxs.push(i);
+        cmdr_names.push(pack.names.get(i).to_string());
+        ci_bits |= pack.ci_bits[i];
+    }
+
+    let ci_str = format_ci(ci_bits);
+    let no_gc = req.no_gc.unwrap_or(true);
+    let budget_cents = req
+        .budget_eur
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v * 100.0).round() as u32);
+    let beta_k = req.beta_k.unwrap_or(8.0);
+
+    let mut picked: Vec<usize> = Vec::new();
+    let mut picked_set: HashSet<usize> = cmdr_idxs.iter().copied().collect();
+    let mut picked_tags: HashMap<usize, &'static str> = HashMap::new();
+
+    let is_eligible = |i: usize, want_land: bool, used: &HashSet<usize>| -> bool {
+        if used.contains(&i) {
+            return false;
+        }
+        if (pack.ci_bits[i] & !ci_bits) != 0 {
+            return false;
+        }
+        let is_land = (pack.flags[i] & FLAG_IS_LAND) != 0;
+        if is_land != want_land {
+            return false;
+        }
+        if no_gc && ((pack.flags[i] & FLAG_GC) != 0 || is_permanent_fast_mana_gc(pack.names.get(i))) {
+            return false;
+        }
+        if let Some(cap) = budget_cents {
+            let p = pack.price_eur_cents.get(i).copied().unwrap_or(0);
+            if p > cap {
+                return false;
+            }
+        }
+        true
+    };
+
+    let tag_docs = |slug: &str| -> HashSet<usize> {
+        pack.resolve_tag(slug)
+            .map(|tid| pack.docs_for_tag(tid, true))
+            .unwrap_or_default()
+    };
+
+    // Optional free-text theme boost
+    let theme_scores: Option<Vec<f32>> = req
+        .theme
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|qt| {
+            let exp = expand_concept_query(pack, qt);
+            let qt_bm = normalize_query_for_bm25(qt);
+            match sidx_opt {
+                Some(sidx) => sidx.score_bm25(&qt_bm),
+                None => score_bm25_light(pack, &qt_bm, &exp.extra_terms, 0.45, None),
+            }
+        });
+
+    let score_pool = |cur_nonlands: &[usize], used: &HashSet<usize>| -> Vec<f32> {
+        let mut mask = vec![false; pack.n_cards];
+        for i in 0..pack.n_cards {
+            mask[i] = is_eligible(i, false, used);
+        }
+        let mut scores = dense
+            .score_deck_synergy(&cmdr_idxs, cur_nonlands, ci_bits, Some(&mask), beta_k, 0.0)
+            .unwrap_or_else(|| {
+                let mut seeds = cmdr_idxs.clone();
+                seeds.extend_from_slice(cur_nonlands);
+                score_tag_seeds_light(pack, &seeds)
+            });
+        if let Some(ref ts) = theme_scores {
+            let tmax = ts.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+            let smax = scores.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+            for i in 0..pack.n_cards {
+                if mask[i] && ts[i] > 0.0 {
+                    scores[i] += 0.35 * (ts[i] / tmax) * smax;
+                }
+            }
+        }
+        scores
+    };
+
+    let pick_bucket = |scores: &[f32],
+                       allowed: Option<&HashSet<usize>>,
+                       max_mv: Option<f32>,
+                       count: usize,
+                       label: &'static str,
+                       picked: &mut Vec<usize>,
+                       used: &mut HashSet<usize>,
+                       tags: &mut HashMap<usize, &'static str>| {
+        let mut cands: Vec<(usize, f32)> = (0..pack.n_cards)
+            .filter(|&i| {
+                if !is_eligible(i, false, used) {
+                    return false;
+                }
+                if let Some(set) = allowed {
+                    if !set.contains(&i) {
+                        return false;
+                    }
+                }
+                if let Some(cap) = max_mv {
+                    if (pack.cmc_x2[i] as f32) * 0.5 > cap {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|i| {
+                let rk = pack.edhrec_rank[i];
+                let tie = if rk > 0 { 1.0 / (rk as f32 + 50.0) } else { 0.0 };
+                (i, scores[i] + 0.05 * tie)
+            })
+            .collect();
+        cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (idx, _) in cands.into_iter().take(count) {
+            if used.insert(idx) {
+                picked.push(idx);
+                tags.insert(idx, label);
+            }
+        }
+    };
+
+    let t_ramp = tag_docs("ramp");
+    let mut t_draw = tag_docs("draw-engine");
+    t_draw.extend(tag_docs("repeatable-draw"));
+    let mut t_rem = tag_docs("spot-removal");
+    t_rem.extend(tag_docs("removal-creature"));
+    let t_wipe = tag_docs("sweeper");
+    let mut t_prot = tag_docs("protects-all");
+    t_prot.extend(tag_docs("protects-creature"));
+    t_prot.extend(tag_docs("phasing"));
+    if (ci_bits & (1 << 1)) != 0 {
+        t_prot.extend(tag_docs("counterspell"));
+    }
+
+    let target_nonlands = 100usize.saturating_sub(cmdr_idxs.len()).saturating_sub(36);
+
+    // Wave 1 (k=0): Commander-seeded Ramp (10) + Card Draw (10)
+    let s1 = score_pool(&picked, &picked_set);
+    pick_bucket(&s1, Some(&t_ramp), Some(3.5), 10, "Ramp", &mut picked, &mut picked_set, &mut picked_tags);
+    pick_bucket(&s1, Some(&t_draw), Some(5.0), 10, "Card-Draw", &mut picked, &mut picked_set, &mut picked_tags);
+
+    // Wave 2: Removal (8) + Wipes (3) + Protection/Counters (4)
+    let s2 = score_pool(&picked, &picked_set);
+    pick_bucket(&s2, Some(&t_rem), Some(4.0), 8, "Removal", &mut picked, &mut picked_set, &mut picked_tags);
+    pick_bucket(&s2, Some(&t_wipe), Some(6.0), 3, "Board-Wipes", &mut picked, &mut picked_set, &mut picked_tags);
+    pick_bucket(&s2, Some(&t_prot), Some(4.0), 4, "Protection", &mut picked, &mut picked_set, &mut picked_tags);
+
+    // Wave 3 & Wave 4: Two iterative ScryLens v4 Synergy waves to lock onto emergent sub-themes!
+    let rem_total = target_nonlands.saturating_sub(picked.len());
+    let w3_n = rem_total / 2;
+    let s3 = score_pool(&picked, &picked_set);
+    pick_bucket(&s3, None, None, w3_n, "Synergy", &mut picked, &mut picked_set, &mut picked_tags);
+
+    let w4_n = target_nonlands.saturating_sub(picked.len());
+    let s4 = score_pool(&picked, &picked_set);
+    pick_bucket(&s4, None, None, w4_n, "Synergy", &mut picked, &mut picked_set, &mut picked_tags);
+
+    // Deterministic color-pip-matched budget mana base (fills remaining slots to exactly 100)
+    let target_lands = 100usize.saturating_sub(cmdr_idxs.len()).saturating_sub(picked.len());
+    let mut pip_counts = [0usize; 5];
+    for &idx in cmdr_idxs.iter().chain(picked.iter()) {
+        let mc = pack.mana_costs.get(idx);
+        for b in mc.bytes() {
+            match b {
+                b'W' => pip_counts[0] += 1,
+                b'U' => pip_counts[1] += 1,
+                b'B' => pip_counts[2] += 1,
+                b'R' => pip_counts[3] += 1,
+                b'G' => pip_counts[4] += 1,
+                _ => {}
+            }
+        }
+    }
+
+    let mut land_lines: Vec<String> = Vec::new();
+    let mut lands_added = 0usize;
+    let active_colors: Vec<usize> = (0..5).filter(|&c| (ci_bits & (1u8 << c)) != 0).collect();
+
+    // Pick top budget-eligible nonbasic fixing lands (preferring multi-color producers & low EDHREC rank)
+    let nonbasic_cap = if active_colors.len() <= 1 {
+        target_lands.min(6)
+    } else if active_colors.len() == 2 {
+        target_lands.min(18)
+    } else {
+        target_lands.min(24)
+    };
+    let mut land_cands: Vec<(usize, f32)> = (0..pack.n_cards)
+        .filter(|&i| {
+            if !is_eligible(i, true, &picked_set) {
+                return false;
+            }
+            let tl = pack.type_lines.get(i);
+            if tl.contains("Basic Land") {
+                return false;
+            }
+            let pm = pack.produced_mana_bits.get(i).copied().unwrap_or(0) & ci_bits;
+            active_colors.len() <= 1 || pm.count_ones() >= 2
+        })
+        .map(|i| {
+            let pm = pack.produced_mana_bits.get(i).copied().unwrap_or(0) & ci_bits;
+            let colors_hit = pm.count_ones() as f32;
+            let rk = pack.edhrec_rank[i];
+            let pop = if rk > 0 { 1.0 / ((rk as f32).ln_1p() + 1.0) } else { 0.0 };
+            let ol = pack.oracles.get(i).to_ascii_lowercase();
+            let always_tapped = (ol.contains("enters tapped") || ol.contains("enters the battlefield tapped"))
+                && !ol.contains("unless")
+                && !ol.contains("you may pay");
+            let pen = if always_tapped { -0.18 } else { 0.0 };
+            (i, colors_hit * 0.25 + pop + pen)
+        })
+        .collect();
+    land_cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (idx, _) in land_cands.into_iter().take(nonbasic_cap) {
+        if picked_set.insert(idx) {
+            land_lines.push(format!("1 {} #Lands", pack.names.get(idx)));
+            lands_added += 1;
+        }
+    }
+
+    // Fill remainder with proportional basic lands (or Wastes for colorless)
+    let rem_basics = target_lands.saturating_sub(lands_added);
+    if rem_basics > 0 {
+        let basic_names = ["Plains", "Island", "Swamp", "Mountain", "Forest"];
+        if active_colors.is_empty() {
+            land_lines.push(format!("{rem_basics} Wastes #Lands"));
+            lands_added += rem_basics;
+        } else {
+            let tot_pips: usize = active_colors.iter().map(|&c| pip_counts[c].max(1)).sum();
+            let mut allocated = 0usize;
+            let mut counts = [0usize; 5];
+            for &c in &active_colors {
+                let share = ((rem_basics * pip_counts[c].max(1)) as f64 / (tot_pips.max(1) as f64)).floor() as usize;
+                counts[c] = share.max(1);
+                allocated += counts[c];
+            }
+            while allocated < rem_basics {
+                let best_c = *active_colors
+                    .iter()
+                    .max_by_key(|&&c| (pip_counts[c] * 100) / (counts[c] + 1))
+                    .unwrap_or(&active_colors[0]);
+                counts[best_c] += 1;
+                allocated += 1;
+            }
+            while allocated > rem_basics {
+                let max_c = *active_colors
+                    .iter()
+                    .max_by_key(|&&c| counts[c])
+                    .unwrap_or(&active_colors[0]);
+                if counts[max_c] > 0 {
+                    counts[max_c] -= 1;
+                    allocated -= 1;
+                } else {
+                    break;
+                }
+            }
+            for &c in &active_colors {
+                if counts[c] > 0 {
+                    land_lines.push(format!("{} {} #Lands", counts[c], basic_names[c]));
+                    lands_added += counts[c];
+                }
+            }
+        }
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    out_lines.push("Commander".into());
+    for nm in &cmdr_names {
+        out_lines.push(format!("1 {nm}"));
+    }
+    out_lines.push(String::new());
+    out_lines.push("Deck".into());
+    for &idx in &picked {
+        let tag = picked_tags.get(&idx).copied().unwrap_or("Synergy");
+        out_lines.push(format!("1 {} #{tag}", pack.names.get(idx)));
+    }
+    out_lines.extend(land_lines);
+
+    let total_cards = cmdr_names.len() + picked.len() + lands_added;
+    Ok(SkeletonOut {
+        commanders: cmdr_names,
+        color_identity: ci_str,
+        total_cards,
+        nonlands: picked.len(),
+        lands: lands_added,
+        deck_text: out_lines.join("\n") + "\n",
+    })
 }

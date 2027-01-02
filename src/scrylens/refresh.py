@@ -471,7 +471,7 @@ def refresh_all(
             if with_synergy:
                 raise
             print(
-                f"[warn] Skipping stale or invalid cached Synergy-128 artifact ({exc}); "
+                f"[warn] Skipping stale or invalid cached ScryLens v4 artifact ({exc}); "
                 "re-download with `scrylens refresh --with-synergy`.",
                 file=sys.stderr,
             )

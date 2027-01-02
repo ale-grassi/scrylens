@@ -3,6 +3,7 @@
 //! Suppresses practically unsupported cards (e.g. Kederekt Parasite needing a red permanent in WUB)
 //! via heavy soft penalties + explicit warnings without falsely marking them Commander-illegal.
 
+use crate::gaps::is_permanent_fast_mana_gc;
 use crate::pack::{Pack, FLAG_GC, FLAG_IS_LAND, ROLE_OPP_DRAW_TRIGGER};
 
 const COLOR_WORDS: [(&str, u8, &str); 5] = [
@@ -119,8 +120,11 @@ fn parse_cmdr_cheat_types(ot_lower: &str) -> (bool, Vec<String>) {
         return (false, Vec::new());
     };
     let prefix = &ot_lower[..end_pos];
-    let start_pos = prefix.rfind("put a").unwrap_or(0);
-    let snippet = &prefix[start_pos..];
+    let clause_start = prefix
+        .rfind("put a")
+        .or_else(|| prefix.rfind(['.', '\n']).map(|i| i + 1))
+        .unwrap_or(0);
+    let snippet = &prefix[clause_start..];
     let mut found: Vec<String> = Vec::new();
     for word in snippet.split(|c: char| !c.is_ascii_alphabetic()) {
         if KNOWN_SUBTYPES.contains(&word) && !found.iter().any(|x| x == word) {
@@ -128,6 +132,59 @@ fn parse_cmdr_cheat_types(ot_lower: &str) -> (bool, Vec<String>) {
         }
     }
     (true, found)
+}
+
+fn has_scoped_off_turn_opp_draw(ot_lower: &str) -> bool {
+    if ot_lower.contains("each player may draw a card")
+        || ot_lower.contains("you and target opponent each draw")
+    {
+        return true;
+    }
+    ot_lower.split(['.', '\n']).any(|clause| {
+        (clause.contains("beginning of your end step")
+            || clause.contains("beginning of your upkeep")
+            || clause.contains("beginning of your combat"))
+            && clause.contains("opponent")
+            && clause.contains("draw")
+    })
+}
+
+/// True when `ot_lower` contains a self-attack trigger ("Whenever ~ attacks" / "Whenever this creature attacks")
+/// that fails to trigger when cheated onto the battlefield already attacking — excluding global/defensive triggers
+/// such as "Whenever a creature attacks you", "Whenever a player attacks", or "Whenever one or more creatures attack".
+fn has_self_only_attack_trigger(ot_lower: &str) -> bool {
+    ot_lower.lines().any(|ln| {
+        let s = ln.trim();
+        let Some(wpos) = s.find("whenever ") else {
+            return false;
+        };
+        let rest = &s[wpos + "whenever ".len()..];
+        let Some(apos) = rest.find(" attacks") else {
+            return false;
+        };
+        if s.contains("enters") {
+            return false;
+        }
+        let subj = rest[..apos].trim();
+        if subj.is_empty() || subj.len() > 56 || subj.matches(',').count() > 1 {
+            return false;
+        }
+        let after = &rest[apos + " attacks".len()..];
+        if after.starts_with(" you") || after.starts_with(" a player") || after.starts_with(" an opponent") {
+            return false;
+        }
+        let is_global_subj = subj.starts_with("a ")
+            || subj.starts_with("an ")
+            || subj.starts_with("another ")
+            || subj.starts_with("one or more ")
+            || subj.starts_with("any ")
+            || subj.starts_with("each ")
+            || subj.starts_with("target ")
+            || subj.contains("player")
+            || subj.contains("opponent")
+            || subj.contains("creatures");
+        !is_global_subj
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -168,18 +225,14 @@ impl DeckGuardrailProfile {
                     }
                 }
             }
-            if ot.contains("each player may draw a card")
-                || ot.contains("you and target opponent each draw")
-                || (ot.contains("beginning of your end step") && ot.contains("opponent") && ot.contains("draw"))
-                || (ot.contains("beginning of your upkeep") && ot.contains("opponent") && ot.contains("draw"))
-            {
+            if has_scoped_off_turn_opp_draw(&ot) {
                 p.cmdr_off_turn_opp_draw = true;
             }
         }
 
         let mut mv_sum = 0.0f32;
         for &idx in cmdr_idxs.iter().chain(nonland_idxs.iter()) {
-            if (pack.flags[idx] & FLAG_GC) != 0 {
+            if (pack.flags[idx] & FLAG_GC) != 0 || is_permanent_fast_mana_gc(pack.names.get(idx)) {
                 p.deck_gc_count += 1;
             }
             let ot = strip_reminder(pack.oracles.get(idx)).to_ascii_lowercase();
@@ -289,11 +342,7 @@ pub fn evaluate_card_guardrails(
                 mult *= 0.70;
                 warnings.push("Commander is already on the battlefield when cheated".into());
             } else if mv >= 4.0 {
-                let has_pure_attack_trig = ot_l.lines().any(|ln| {
-                    let s = ln.trim();
-                    s.contains("whenever ") && s.contains(" attacks") && !s.contains("enters")
-                });
-                if has_pure_attack_trig {
+                if has_self_only_attack_trigger(&ot_l) {
                     mult *= 0.85;
                     warnings.push("Enters attacking ≠ attacks (attack trigger misses when cheated)".into());
                 }
@@ -398,5 +447,22 @@ mod tests {
         assert!(types.contains(&"angel".to_string()));
         assert!(types.contains(&"demon".to_string()));
         assert!(types.contains(&"dragon".to_string()));
+    }
+
+    #[test]
+    fn self_only_attack_trigger_ignores_global_and_defensive_triggers() {
+        assert!(has_self_only_attack_trigger("flying\nwhenever aurelia, the warleader attacks for the first time each turn, untap all creatures."));
+        assert!(has_self_only_attack_trigger("whenever this creature attacks, draw a card."));
+        assert!(!has_self_only_attack_trigger("whenever a player attacks with three or more creatures, draw a card."));
+        assert!(!has_self_only_attack_trigger("whenever a creature attacks you, you gain 1 life."));
+        assert!(!has_self_only_attack_trigger("whenever one or more creatures attack an opponent, create a treasure."));
+        assert!(!has_self_only_attack_trigger("whenever this creature enters or attacks, draw a card."));
+    }
+
+    #[test]
+    fn scoped_off_turn_opp_draw_requires_same_clause() {
+        assert!(has_scoped_off_turn_opp_draw("at the beginning of your combat, target opponent draws a card."));
+        assert!(has_scoped_off_turn_opp_draw("at the beginning of your end step, each opponent may draw a card."));
+        assert!(!has_scoped_off_turn_opp_draw("at the beginning of your end step, create a token.\nwhenever an opponent casts a spell, draw a card."));
     }
 }

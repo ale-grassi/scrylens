@@ -10,7 +10,16 @@
  */
 
 export interface DetectedDeckUrl {
-  provider: "scrylens" | "moxfield" | "archidekt" | "mtggoldfish" | "deckstats" | "tappedout" | "other";
+  provider:
+    | "scrylens"
+    | "moxfield"
+    | "archidekt"
+    | "scryfall"
+    | "mtggoldfish"
+    | "deckstats"
+    | "tappedout"
+    | "manabox"
+    | "other";
   providerLabel: string;
   url: string;
   steps: string;
@@ -43,6 +52,7 @@ export async function fetchDecklistFromUrl(deckUrl: string): Promise<{ name: str
 export interface NormalizedDeckImport {
   text: string;
   detectedFormat: string | null;
+  maybeboard?: string[];
 }
 
 export function detectDeckUrl(raw: string): DetectedDeckUrl | null {
@@ -52,7 +62,15 @@ export function detectDeckUrl(raw: string): DetectedDeckUrl | null {
     .map((l) => l.trim())
     .filter(Boolean);
   if (lines.length !== 1) return null;
-  const candidate = lines[0];
+  let candidate = lines[0];
+  if (
+    !/^https?:\/\//i.test(candidate) &&
+    /^(?:www\.)?(?:archidekt\.com|moxfield\.com|mtggoldfish\.com|deckstats\.net|tappedout\.net|scryfall\.com|manabox\.app|scrylens\.agras\.si)\/\S+$/i.test(
+      candidate
+    )
+  ) {
+    candidate = `https://${candidate}`;
+  }
   if (!/^https?:\/\/\S+$/i.test(candidate)) return null;
 
   try {
@@ -94,31 +112,73 @@ export function detectDeckUrl(raw: string): DetectedDeckUrl | null {
         canDirectImport: hasDeckId,
       };
     }
+    if (host === "scryfall.com" || host === "www.scryfall.com") {
+      const hasDeckUuid = /\/decks\/[0-9a-f-]{32,36}(?:[/?#]|$)/i.test(u.pathname);
+      return {
+        provider: "scryfall",
+        providerLabel: "Scryfall Decks",
+        url: candidate,
+        steps: hasDeckUuid
+          ? 'Click "Import Link" to pull this public Scryfall deck directly.'
+          : "Open the deck → Export → Text, then paste directly.",
+        reason: hasDeckUuid
+          ? "Public Scryfall decks can be imported directly in 1 click."
+          : "Paste a specific Scryfall deck URL (/decks/<id>) or export text.",
+        canDirectImport: hasDeckUuid,
+      };
+    }
     if (host === "mtggoldfish.com" || host === "www.mtggoldfish.com") {
+      const hasDeckId = /^\/deck\/\d+(?:[/?#]|$)/i.test(u.pathname);
       return {
         provider: "mtggoldfish",
         providerLabel: "MTGGoldfish",
         url: candidate,
-        steps: 'Open the deck → click "Export" → "Copy to Clipboard" (or Download .txt), then click Paste & Analyze.',
-        reason: "MTGGoldfish blocks direct browser fetches from static sites.",
+        steps: hasDeckId
+          ? 'Click "Import Link" to pull this public MTGGoldfish deck directly.'
+          : 'Open the deck → click "Export" → "Copy to Clipboard", then click Paste & Analyze.',
+        reason: hasDeckId
+          ? "Public MTGGoldfish decks can be imported directly in 1 click via ScryLens."
+          : "Paste a specific MTGGoldfish deck URL (/deck/<id>) or export text.",
+        canDirectImport: hasDeckId,
       };
     }
     if (host === "deckstats.net" || host === "www.deckstats.net") {
+      const hasDeckId = /^\/decks\/\d+\/\d+/i.test(u.pathname);
       return {
         provider: "deckstats",
         providerLabel: "Deckstats",
         url: candidate,
-        steps: 'Open the deck → click "Export / Download" → copy plain text, then click Paste & Analyze.',
-        reason: "Deckstats blocks direct browser fetches from static sites.",
+        steps: hasDeckId
+          ? 'Click "Import Link" to pull this public Deckstats deck directly.'
+          : 'Open the deck → click "Export / Download" → copy plain text, then click Paste & Analyze.',
+        reason: hasDeckId
+          ? "Public Deckstats decks can be imported directly in 1 click via ScryLens."
+          : "Paste a specific Deckstats deck URL or export text.",
+        canDirectImport: hasDeckId,
       };
     }
     if (host === "tappedout.net" || host === "www.tappedout.net") {
+      const hasSlug = /^\/mtg-decks\/[A-Za-z0-9_-]+/i.test(u.pathname);
       return {
         provider: "tappedout",
         providerLabel: "TappedOut",
         url: candidate,
-        steps: 'Open the deck → copy the text export list, then click Paste & Analyze.',
-        reason: "TappedOut blocks direct browser fetches from static sites.",
+        steps: hasSlug
+          ? 'Click "Import Link" to pull this public TappedOut deck directly.'
+          : "Open the deck → copy the text export list, then click Paste & Analyze.",
+        reason: hasSlug
+          ? "Public TappedOut decks can be imported directly in 1 click via ScryLens."
+          : "Paste a specific TappedOut deck URL (/mtg-decks/<slug>) or export text.",
+        canDirectImport: hasSlug,
+      };
+    }
+    if (host === "manabox.app" || host === "www.manabox.app") {
+      return {
+        provider: "manabox",
+        providerLabel: "ManaBox",
+        url: candidate,
+        steps: 'In ManaBox: open the deck → Share / Export → "Text" or "CSV", then click Paste & Analyze or drop the file here.',
+        reason: "ManaBox share links require app export — text and CSV exports import cleanly with tags.",
       };
     }
     return {
@@ -220,6 +280,7 @@ function tryConvertJsonDeck(raw: string): NormalizedDeckImport | null {
     }
     const commanders: string[] = [];
     const mainboard: Array<{ qty: number; name: string }> = [];
+    const maybeboard: string[] = [];
     for (const entry of data.cards) {
       if (!entry || typeof entry !== "object") continue;
       const obj = entry as Record<string, unknown>;
@@ -233,8 +294,12 @@ function tryConvertJsonDeck(raw: string): NormalizedDeckImport | null {
         ? obj.categories.map((x) => String(x).trim().toLowerCase()).filter(Boolean)
         : [];
       const isCmdr = cats.some((c) => c === "commander" || c === "commanders" || c.startsWith("commander{"));
-      const isSkip = cats.some((c) => excludedCats.has(c) || c.includes("maybeboard") || c.includes("sideboard"));
-      if (isSkip && !isCmdr) continue;
+      const isMaybe = cats.some((c) => c.includes("maybeboard") || c.includes("considering") || c.includes("sideboard"));
+      const isSkip = cats.some((c) => excludedCats.has(c) || isMaybe);
+      if (isSkip && !isCmdr) {
+        if (isMaybe && !maybeboard.includes(name)) maybeboard.push(name);
+        continue;
+      }
       if (isCmdr) {
         for (let i = 0; i < qty; i++) commanders.push(name);
       } else {
@@ -242,7 +307,7 @@ function tryConvertJsonDeck(raw: string): NormalizedDeckImport | null {
       }
     }
     if (commanders.length > 0 || mainboard.length > 0) {
-      return { text: formatStandardDeck(commanders, mainboard), detectedFormat: "Archidekt JSON" };
+      return { text: formatStandardDeck(commanders, mainboard), detectedFormat: "Archidekt JSON", maybeboard };
     }
   }
 
@@ -271,8 +336,12 @@ function tryConvertJsonDeck(raw: string): NormalizedDeckImport | null {
   };
   const moxCmdrs = extractMoxBoard("commanders").flatMap((x) => Array(x.qty).fill(x.name) as string[]);
   const moxMain = extractMoxBoard("mainboard");
+  const moxMaybe = [
+    ...extractMoxBoard("maybeboard"),
+    ...extractMoxBoard("sideboard"),
+  ].map((x) => x.name);
   if (moxCmdrs.length > 0 || moxMain.length > 0) {
-    return { text: formatStandardDeck(moxCmdrs, moxMain), detectedFormat: "Moxfield JSON" };
+    return { text: formatStandardDeck(moxCmdrs, moxMain), detectedFormat: "Moxfield JSON", maybeboard: moxMaybe };
   }
 
   return null;
@@ -330,6 +399,7 @@ function tryConvertCsvDeck(raw: string, filename?: string): NormalizedDeckImport
 
   const commanders: string[] = [];
   const mainboard: Array<{ qty: number; name: string }> = [];
+  const maybeboard: string[] = [];
 
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i];
@@ -344,10 +414,14 @@ function tryConvertCsvDeck(raw: string, filename?: string): NormalizedDeckImport
       .filter(Boolean);
 
     const isCmdr = catParts.some((c) => c === "commander" || c === "commanders" || c.startsWith("commander{"));
-    const isSkip = catParts.some(
-      (c) => c.includes("sideboard") || c.includes("maybeboard") || c.includes("considering") || c === "tokens"
+    const isMaybe = catParts.some(
+      (c) => c.includes("sideboard") || c.includes("maybeboard") || c.includes("considering")
     );
-    if (isSkip && !isCmdr) continue;
+    const isSkip = isMaybe || catParts.some((c) => c === "tokens");
+    if (isSkip && !isCmdr) {
+      if (isMaybe && !maybeboard.includes(name)) maybeboard.push(name);
+      continue;
+    }
     if (isCmdr) {
       for (let k = 0; k < qty; k++) commanders.push(name);
     } else {
@@ -363,7 +437,7 @@ function tryConvertCsvDeck(raw: string, filename?: string): NormalizedDeckImport
     : headers.includes("categories") || headers.includes("category")
     ? "Archidekt CSV"
     : "CSV";
-  return { text: formatStandardDeck(commanders, mainboard), detectedFormat: label };
+  return { text: formatStandardDeck(commanders, mainboard), detectedFormat: label, maybeboard };
 }
 
 export function normalizeImportedDeckText(raw: string, filename?: string): NormalizedDeckImport {
@@ -376,5 +450,39 @@ export function normalizeImportedDeckText(raw: string, filename?: string): Norma
   const csvRes = tryConvertCsvDeck(raw, filename);
   if (csvRes) return csvRes;
 
-  return { text: raw, detectedFormat: null };
+  // Also extract Maybeboard / Considering section entries from plain-text decklists so the Considering drawer auto-seeds them
+  const maybeboard: string[] = [];
+  let inMaybe = false;
+  for (const rawLine of raw.replace(/\r\n?/g, "\n").split("\n")) {
+    const line = rawLine.trim();
+    if (!line) {
+      inMaybe = false;
+      continue;
+    }
+    const sec = line.replace(/:$/, "").toLowerCase();
+    if (sec === "maybeboard" || sec === "considering") {
+      inMaybe = true;
+      continue;
+    }
+    if (
+      sec === "commander" ||
+      sec === "commanders" ||
+      sec === "deck" ||
+      sec === "mainboard" ||
+      sec === "main" ||
+      sec === "sideboard" ||
+      sec === "tokens" ||
+      sec === "companion"
+    ) {
+      inMaybe = false;
+      continue;
+    }
+    if (inMaybe) {
+      const m = line.match(/^(?:\d+x?\s+)?(.+?)(?:\s+\([A-Z0-9]{2,6}\)\s*\S*)?(?:\s+\[[^\]]+\])?$/i);
+      const name = m ? m[1].trim() : line;
+      if (name && !maybeboard.includes(name)) maybeboard.push(name);
+    }
+  }
+
+  return { text: raw, detectedFormat: null, ...(maybeboard.length > 0 ? { maybeboard } : {}) };
 }

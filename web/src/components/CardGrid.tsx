@@ -1,5 +1,7 @@
 import { memo, useState } from "react";
+import { ArrowLeftRight } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { useCardPreview } from "@/components/CardHoverPreview";
 import {
@@ -17,6 +19,7 @@ import {
   MtgCardBack,
   SaveCardButton,
   SimilarCardButton,
+  useResolvedCardArt,
 } from "@/components/CardVisuals";
 import { ManaSymbols, OracleText } from "@/components/ManaText";
 import { cardKey, formatCardPrice, formatChannelSummary, smallImageUrl } from "@/lib/deckCodec";
@@ -63,8 +66,9 @@ export function GridCardTile({
   onRemoveFromDeck?: (card: CardHit) => void;
 }) {
   const [back, setBack] = useState(false);
+  const art = useResolvedCardArt(card);
 
-  const hasBackFace = Boolean(card.back_image_url);
+  const hasBackFace = Boolean(art.back);
   const hasSignalBadges = hasCardSignalBadges(card, inDeck, {
     qty,
     customTag,
@@ -75,8 +79,8 @@ export function GridCardTile({
   return (
     <FlipCardArt
       name={card.name}
-      frontUrl={card.image_url}
-      backUrl={card.back_image_url}
+      frontUrl={art.front}
+      backUrl={art.back}
       flipped={back}
       sizing="aspect"
       imgLoading={index >= 12 ? "lazy" : "eager"}
@@ -154,6 +158,7 @@ export function ListCardRow({
   onToggleSave,
   onAddToDeck,
   onRemoveFromDeck,
+  onSwapCard,
   onAddTag,
 }: {
   card: CardHit;
@@ -170,10 +175,12 @@ export function ListCardRow({
   onToggleSave: (card: CardHit) => void;
   onAddToDeck?: (card: CardHit) => void;
   onRemoveFromDeck?: (card: CardHit) => void;
+  onSwapCard?: (card: CardHit) => void;
   onAddTag: (slug: string) => void;
 }) {
   const preview = useCardPreview();
-  const thumb = smallImageUrl(card.image_url) || card.image_url || "";
+  const art = useResolvedCardArt(card);
+  const thumb = smallImageUrl(art.front) || art.front || "";
   const metaBits = [card.type_line];
   if (card.stats) metaBits.push(card.stats);
   if (card.edhrec_rank) metaBits.push(`Rank #${card.edhrec_rank.toLocaleString()}`);
@@ -198,7 +205,7 @@ export function ListCardRow({
         }}
         onPointerEnter={(e) => {
           if (e.pointerType !== "touch") {
-            preview?.showPreview(card.name, e.currentTarget.getBoundingClientRect(), card.image_url);
+            preview?.showPreview(card.name, e.currentTarget.getBoundingClientRect(), art.front);
           }
         }}
         onPointerLeave={() => preview?.hidePreview()}
@@ -245,6 +252,12 @@ export function ListCardRow({
 
         <OracleText text={card.oracle} className="text-xs text-foreground/85 sm:text-sm" />
 
+        {card.why?.top_deckmates && card.why.top_deckmates.length > 0 && (
+          <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+            Pairs with <span className="font-medium">{card.why.top_deckmates.join(", ")}</span>
+          </p>
+        )}
+
         {card.functional_tags.length > 0 && (
           <div className="flex flex-wrap gap-1 pt-0.5">
             {card.functional_tags.slice(0, 5).map((slug) => (
@@ -267,6 +280,18 @@ export function ListCardRow({
           onAddToDeck={onAddToDeck}
           onRemoveFromDeck={onRemoveFromDeck}
         />
+        {!inDeck && onSwapCard && (
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={() => onSwapCard(card)}
+            className="h-7 gap-1 text-xs"
+          >
+            <ArrowLeftRight className="size-3 text-primary" />
+            Swap…
+          </Button>
+        )}
         <SaveCardButton card={card} isSaved={isSaved} onToggleSave={onToggleSave} />
         <SimilarCardButton cardName={card.name} onSimilar={onSimilar} />
       </div>
@@ -296,6 +321,7 @@ export const CardResultsView = memo(function CardResultsView({
   onDecide,
   onAddToDeck,
   onRemoveFromDeck,
+  onSwapCard,
   onAddTag,
   emptyState,
 }: {
@@ -310,6 +336,7 @@ export const CardResultsView = memo(function CardResultsView({
   onDecide: (card: CardHit, decision: TriageDecision) => void;
   onAddToDeck?: (card: CardHit) => void;
   onRemoveFromDeck?: (card: CardHit) => void;
+  onSwapCard?: (card: CardHit) => void;
   onAddTag: (slug: string) => void;
   emptyState?: React.ReactNode;
 }) {
@@ -349,6 +376,7 @@ export const CardResultsView = memo(function CardResultsView({
             onToggleSave={handleToggleSave}
             onAddToDeck={onAddToDeck}
             onRemoveFromDeck={onRemoveFromDeck}
+            onSwapCard={onSwapCard}
             onAddTag={onAddTag}
           />
         ))}

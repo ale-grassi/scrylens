@@ -119,8 +119,21 @@ assert.equal(deckJson.gaps.bracket.level, 4, `Expected Bracket 4, got ${JSON.str
 assert.ok(deckJson.gaps.bracket.label.includes("High-Power"));
 assert.ok(deckJson.gaps.bracket.fast_mana_game_changers.includes("Ancient Tomb"));
 assert.ok(deckJson.gaps.bracket.combos_checked === true);
-assert.ok(deckJson.gaps.bracket.two_card_combos_count >= 1);
+assert.ok(
+  (deckJson.gaps.bracket.two_card_combos_count || 0) + (deckJson.gaps.bracket.late_two_card_combos_count || 0) >= 1,
+  `Expected Kaalia + Master of Cruelties to be detected as a 2-card combo: ${JSON.stringify(deckJson.gaps.bracket)}`
+);
+assert.equal(deckJson.gaps.bracket.late_two_card_combos_count, 1, "Kaalia + Master of Cruelties is a Spellbook 'S' late-game combo");
 assert.ok(!deckJson.gaps.bracket.reasons.some((r) => r.includes("Battlecruiser")), "Must not include contradictory Battlecruiser line");
+
+// Early-game 2-card infinite/win combo (Thassa's Oracle + Demonic Consultation) must force Bracket 4+
+const earlyComboResp = await (
+  await callApi("POST", "/api/gaps", {
+    deck: "Commander\n1 Tymna the Weaver\n1 Thrasios, Triton Hero\n\nDeck\n1 Thassa's Oracle\n1 Demonic Consultation\n1 Island\n",
+  })
+).json();
+assert.ok(earlyComboResp.bracket.level >= 4, `Early 2-card win combo must force Bracket 4+, got ${JSON.stringify(earlyComboResp.bracket)}`);
+assert.ok(earlyComboResp.bracket.two_card_combos_count >= 1, `Expected early two_card_combos_count >= 1, got ${JSON.stringify(earlyComboResp.bracket)}`);
 
 // MLD alone forces Bracket 5 (Unlimited) under December 14, 2026 rules (H4)
 const mldResp = await (
@@ -354,6 +367,76 @@ const discCall = await (
 ).json();
 assert.equal(discCall.result.isError, false);
 assert.ok(discCall.result.structuredContent.top[0].image_url.startsWith("https://cards.scryfall.io/"));
+assert.ok(discCall.result.structuredContent.ui_input?.for_deck, "Expected ui_input on scrylens_discover UI payload");
 assert.ok(!discCall.result.content[0].text.includes("cards.scryfall.io"));
 
-console.log("ALL WORKER MCP + MCP-APPS + HTTP + MEMORY + BRACKET + STRICT-FILTER + OPUS-AUDIT TESTS PASSED!");
+// 12. Phase 4 MCP tools (scrylens_cuts, scrylens_upgrade), prompts/list & prompts/get, fault-tolerant swaps, and new REST APIs
+const protoResp = await postMcp({ jsonrpc: "2.0", id: 107, method: "initialize", params: { protocolVersion: "2026-01-26" } });
+assert.equal(protoResp.headers.get("MCP-Protocol-Version"), "2026-01-26");
+assert.equal(protoResp.headers.get("X-Content-Type-Options"), "nosniff");
+const protoJson = await protoResp.json();
+assert.ok(protoJson.result.capabilities.prompts, "Expected prompts capability");
+
+const promptsList = await (await postMcp({ jsonrpc: "2.0", id: 108, method: "prompts/list" })).json();
+assert.ok(promptsList.result.prompts.length >= 5, "Expected at least 5 guided prompts");
+const promptGet = await (
+  await postMcp({
+    jsonrpc: "2.0",
+    id: 109,
+    method: "prompts/get",
+    params: { name: "upgrade-deck", arguments: { deck: sampleDeck, target_bracket: "3" } },
+  })
+).json();
+assert.ok(promptGet.result.messages[0].content.text.includes("scrylens_upgrade"));
+
+const cutsCall = await (
+  await postMcp({
+    jsonrpc: "2.0",
+    id: 110,
+    method: "tools/call",
+    params: { name: "scrylens_cuts", arguments: { deck: sampleDeck, limit: 6 } },
+  })
+).json();
+assert.equal(cutsCall.result.isError, false);
+assert.ok(Array.isArray(cutsCall.result.structuredContent.top_cuts));
+
+const upgradeCall = await (
+  await postMcp({
+    jsonrpc: "2.0",
+    id: 111,
+    method: "tools/call",
+    params: { name: "scrylens_upgrade", arguments: { deck: sampleDeck, per_gap: 3, top: 6, max_gc: 3 } },
+  })
+).json();
+assert.equal(upgradeCall.result.isError, false);
+assert.ok(Array.isArray(upgradeCall.result.structuredContent.synergy_picks));
+
+// Fault-tolerant scrylens_show_swaps must not fail entire widget on 1 misspelled card
+const typoSwap = await (
+  await postMcp({
+    jsonrpc: "2.0",
+    id: 112,
+    method: "tools/call",
+    params: {
+      name: "scrylens_show_swaps",
+      arguments: {
+        swaps: [{ cut: "Definitely Not A Real MTG Card XYZ", add: "Sol Ring", reason: "Resilience check." }],
+      },
+    },
+  })
+).json();
+assert.equal(typoSwap.result.isError, false);
+assert.equal(typoSwap.result.structuredContent.swaps[0].add.name, "Sol Ring");
+
+// New REST endpoints: /api/cuts, /api/upgrade, /api/skeleton
+const apiCuts = await (await callApi("POST", "/api/cuts", { deck: sampleDeck, limit: 5 })).json();
+assert.ok(Array.isArray(apiCuts.top_cuts));
+const apiUpgrade = await (await callApi("POST", "/api/upgrade", { deck: sampleDeck, per_gap: 3, top: 5 })).json();
+assert.ok(Array.isArray(apiUpgrade.synergy_picks));
+const apiSkel = await (
+  await callApi("POST", "/api/skeleton", { commanders: ["Kaalia of the Vast"], no_gc: true })
+).json();
+assert.equal(apiSkel.total_cards, 100);
+assert.ok(apiSkel.deck_text.includes("Kaalia of the Vast"));
+
+console.log("ALL WORKER MCP + MCP-APPS + PROMPTS + CUTS + UPGRADE + SKELETON + HTTP + MEMORY + BRACKET + STRICT-FILTER TESTS PASSED!");

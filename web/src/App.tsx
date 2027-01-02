@@ -56,6 +56,7 @@ import {
   BracketBadge,
   formatTagDescriptionPlain,
   MtgCardBack,
+  PreferredPrintsProvider,
   TagCatalogProvider,
   ViewModeToggle,
 } from "@/components/CardVisuals";
@@ -63,6 +64,7 @@ import { computeEffectiveBracket, DeckGapsView, ROLE_GROUP_PRIORITY } from "@/co
 import { ExportDeckDialog } from "@/components/ExportDeckDialog";
 import { ManaSymbols } from "@/components/ManaText";
 import { SampleHandDialog } from "@/components/SampleHandDialog";
+import { SwapWorkbenchDialog } from "@/components/SwapWorkbenchDialog";
 import { TagsView } from "@/components/TagsView";
 import { type ComboOption, TokenCombobox } from "@/components/TokenCombobox";
 import { TriageSheet } from "@/components/TriageSheet";
@@ -100,6 +102,7 @@ import {
   autoFixLegalityInDeckText,
   computeDeckDiff,
   deduplicateDeckText,
+  extractDeckCustomTags,
   type LegalitySummary,
   parseLegalitySummary,
   removeCardFromDeckText,
@@ -109,6 +112,7 @@ import {
 } from "@/lib/deckEdit";
 import {
   deckIdentityKey,
+  duplicateSavedDeck,
   loadDeckLibrary,
   removeSavedDeck,
   type SavedDeckEntry,
@@ -125,11 +129,13 @@ import type {
   Currency,
   DeckCardsResponse,
   DeckCombosReport,
+  DeckCutsReport,
   EdhrecPageData,
   GapQuerySpec,
   GapReport,
   SearchResponse,
   SearchState,
+  SkeletonResponse,
   TabId,
   TriageDecision,
   ViewMode,
@@ -498,7 +504,6 @@ export function App() {
   const hasSearchedOnceRef = useRef(false);
 
   const handleSynergyReady = useCallback(() => {
-    if (!hasSearchedOnceRef.current) return;
     onSynergyReadyRef.current();
   }, []);
 
@@ -516,8 +521,12 @@ export function App() {
   const [askAiOpen, setAskAiOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [sampleHandOpen, setSampleHandOpen] = useState(false);
+  const [swapTarget, setSwapTarget] = useState<CardHit | null>(null);
+  const [deckCuts, setDeckCuts] = useState<DeckCutsReport | null>(null);
+  const cutsSeqRef = useRef(0);
   const [deckBaselineText, setDeckBaselineText] = useState<string>("");
   const [deckUndoStack, setDeckUndoStack] = useState<string[]>([]);
+  const [deckRedoStack, setDeckRedoStack] = useState<string[]>([]);
   const [mobileQuickFiltersOpen, setMobileQuickFiltersOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [tagsDialogOpen, setTagsDialogOpen] = useState(false);
@@ -619,6 +628,8 @@ export function App() {
       : "";
   const deckCommanderEdhSpecRef = useRef<string>("");
   deckCommanderEdhSpecRef.current = deckCommanderEdhSpec;
+  const triageItemsRef = useRef(triage.items);
+  triageItemsRef.current = triage.items;
   const searchRef = useRef<SearchState>(search);
   searchRef.current = search;
 
@@ -739,16 +750,7 @@ export function App() {
       const t0 = performance.now();
 
       const activeDeck = deckOverride !== undefined ? deckOverride : committedDeckRef.current;
-      // Deck-first architecture: Find Upgrades ALWAYS requires a loaded Commander deck
-      if (!activeDeck?.text) {
-        setDiscoverLoading(false);
-        setDiscoverLoadingMore(false);
-        setDiscoverLoadingLabel("");
-        setDiscoverItems([]);
-        setDiscoverMeta(null);
-        return;
-      }
-      const useDeck = true;
+      const useDeck = Boolean(activeDeck?.text && st.useDeck);
 
       // Fetch any requested EDHREC pages on the main thread (CORS *, capped, deduped by resolved page)
       const fetchedEdhrec: EdhrecPageData[] = [];
@@ -800,10 +802,11 @@ export function App() {
       const pMinVal = parseFiniteNumber(st.powerMin);
       const pMaxVal = parseFiniteNumber(st.powerMax);
       const tMinVal = parseFiniteNumber(st.toughMin);
+      const tMaxVal = parseFiniteNumber(st.toughMax);
 
       const effectiveExcludeLands = st.type === "land" ? null : st.noLands ? true : null;
       const rejectedInDeck = useDeck
-        ? triage.items.filter((it) => it.decision === "reject").map((it) => it.name)
+        ? triageItemsRef.current.filter((it) => it.decision === "reject").map((it) => it.name)
         : [];
 
       const payload = {
@@ -812,15 +815,16 @@ export function App() {
         any_tags: st.any.length ? st.any : null,
         not_tags: st.notTags.length ? st.notTags : null,
         like: st.like.length ? st.like : null,
-        for_deck_text: useDeck ? activeDeck.text : null,
-        combo_deck_text: activeDeck.text,
-        exclude_two_card_combos: Boolean(st.no2c),
+        for_deck_text: useDeck && activeDeck ? activeDeck.text : null,
+        combo_deck_text: activeDeck ? activeDeck.text : null,
+        exclude_two_card_combos: Boolean(activeDeck && st.no2c),
+        exclude_all_combos: Boolean(activeDeck && st.noAllCombos),
         previously_cut: rejectedInDeck.length ? rejectedInDeck : null,
         edhrec: fetchedEdhrec.length ? fetchedEdhrec : null,
         edhrec_top: 60,
         oracle_regex: st.rx || null,
         name_contains: st.name || null,
-        ci: activeDeck.report.color_identity || null,
+        ci: activeDeck ? activeDeck.report.color_identity || null : st.ci || null,
         ci_filter: st.ciFilter || null,
         ci_mode: st.ciMode || null,
         colors: st.colors || null,
@@ -837,10 +841,14 @@ export function App() {
         power_min: pMinVal,
         power_max: pMaxVal,
         toughness_min: tMinVal,
+        toughness_max: tMaxVal,
         card_types: st.type ? [st.type] : null,
         not_types: st.notTypes.length ? st.notTypes : null,
+        type_terms: st.typeTerms.length ? st.typeTerms : null,
+        not_type_terms: st.notTypeTerms.length ? st.notTypeTerms : null,
         trigger_subject: st.trig || null,
         released_after: sanitizeIsoDate(st.releasedAfter) || null,
+        released_before: sanitizeIsoDate(st.releasedBefore) || null,
         no_gc: st.noGc,
         exclude_lands: effectiveExcludeLands,
         new_only: st.newOnly,
@@ -863,13 +871,18 @@ export function App() {
         !useDeck &&
         !st.newOnly &&
         !st.releasedAfter &&
+        !st.releasedBefore &&
         !st.trig &&
         mvMinVal === null &&
         pMinVal === null &&
         pMaxVal === null &&
         tMinVal === null &&
+        tMaxVal === null &&
         st.notTypes.length === 0 &&
+        st.typeTerms.length === 0 &&
+        st.notTypeTerms.length === 0 &&
         !st.no2c &&
+        !st.noAllCombos &&
         st.sort === "rrf";
 
       const op = isPureSimilar ? "similar" : hasRankChannel ? "discover" : "find";
@@ -1023,7 +1036,12 @@ export function App() {
       const finalText = normalized.text.trim();
       if (normalized.detectedFormat && !silentEdit) {
         setDeckText(finalText);
-        toast.success(`Imported ${normalized.detectedFormat} decklist.`);
+        const mbCount = normalized.maybeboard?.length || 0;
+        toast.success(
+          mbCount > 0
+            ? `Imported ${normalized.detectedFormat} decklist (+ ${mbCount} Maybeboard card${mbCount === 1 ? "" : "s"} saved to Considering).`
+            : `Imported ${normalized.detectedFormat} decklist.`
+        );
       }
       engine.setEngineError("");
       const analysisSeq = ++deckAnalysisSeqRef.current;
@@ -1042,20 +1060,29 @@ export function App() {
         if (!silentEdit) {
           setDeckBaselineText(finalText);
           setDeckUndoStack([]);
+          setDeckRedoStack([]);
         }
-        const deckId = deckIdentityKey(rep.commanders, preferredTitle || "");
-        setActiveDeckId(deckId);
+        let resolvedEntryId = activeDeckId;
         setSavedDecks((prev) => {
-          const { list } = upsertSavedDeck(prev, {
+          const { list, entry } = upsertSavedDeck(prev, {
             commanders: rep.commanders,
             colorIdentity: rep.color_identity,
             cardCount: rep.composition.total,
             bracketLevel: rep.bracket?.level,
             text: finalText,
             preferredTitle,
+            activeId: silentEdit ? activeDeckId : undefined,
           });
+          resolvedEntryId = entry.id;
           return list;
         });
+        const finalDeckId = resolvedEntryId || deckIdentityKey(rep.commanders, preferredTitle || "");
+        setActiveDeckId(finalDeckId);
+        if (normalized.maybeboard && normalized.maybeboard.length > 0 && !silentEdit) {
+          for (const mbName of normalized.maybeboard.slice(0, 60)) {
+            triage.setDecision({ name: mbName }, "spare", { toggleOff: false });
+          }
+        }
         try {
           localStorage.setItem(LAST_DECK_KEY, finalText);
         } catch {
@@ -1067,6 +1094,13 @@ export function App() {
           lastAppliedHashRef.current = "";
         }
         runDeckCombos(finalText);
+        const cutSeq = ++cutsSeqRef.current;
+        engine
+          .call<DeckCutsReport>("deck_cuts", { deck: finalText, limit: 15 })
+          .then((cr) => {
+            if (cutSeq === cutsSeqRef.current) setDeckCuts(cr);
+          })
+          .catch(() => {});
         // Load ScryLens v4 & pre-warm deck-matched Find Upgrades immediately so switching tabs is instant!
         engine.loadSynergyBackground();
         if (!fromHash) {
@@ -1190,8 +1224,18 @@ export function App() {
   }, [engine.readyCount]);
 
   onSynergyReadyRef.current = () => {
-    if (committedDeckRef.current) {
-      executeDiscover(searchRef.current, discoverLimit);
+    const cur = committedDeckRef.current;
+    if (cur) {
+      if (hasSearchedOnceRef.current) {
+        executeDiscover(searchRef.current, discoverLimit);
+      }
+      const cutSeq = ++cutsSeqRef.current;
+      engine
+        .call<DeckCutsReport>("deck_cuts", { deck: cur.text, limit: 15 })
+        .then((cr) => {
+          if (cutSeq === cutsSeqRef.current) setDeckCuts(cr);
+        })
+        .catch(() => {});
     }
   };
 
@@ -1245,21 +1289,51 @@ export function App() {
     };
   }, [engine.isReady, executeDiscover, loadDeckFromHash, syncDraftsFromState]);
 
-  // Global `/` shortcut to focus Find Upgrades search input (or Tag dialog input when open)
+  // Global shortcuts: `/` focuses search/filter, `Ctrl/Cmd+Z` undoes deck edits, `Ctrl/Cmd+Shift+Z` redoes
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || modalOpen) return;
+      if (e.repeat || modalOpen) return;
       const tag = (document.activeElement?.tagName || "").toUpperCase();
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "z") {
+        if (!committedDeckRef.current) return;
+        if (e.shiftKey) {
+          if (deckRedoStack.length > 0) {
+            e.preventDefault();
+            const nextText = deckRedoStack[deckRedoStack.length - 1];
+            const curText = committedDeckRef.current.text;
+            setDeckRedoStack((st) => st.slice(0, -1));
+            setDeckUndoStack((st) => [...st.slice(-24), curText]);
+            setDeckText(nextText);
+            analyzeDeckText(nextText, { silentEdit: true });
+            toast.info("Redid deck change.");
+          }
+        } else if (deckUndoStack.length > 0) {
+          e.preventDefault();
+          const prevText = deckUndoStack[deckUndoStack.length - 1];
+          const curText = committedDeckRef.current.text;
+          setDeckUndoStack((st) => st.slice(0, -1));
+          setDeckRedoStack((st) => [...st.slice(-24), curText]);
+          setDeckText(prevText);
+          analyzeDeckText(prevText, { silentEdit: true });
+          toast.info("Undid last deck change.");
+        }
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === "/") {
         e.preventDefault();
         if (tagsDialogOpen) tagsInputRef.current?.focus();
-        else if (committedDeckRef.current && activeTab === "upgrades") conceptInputRef.current?.focus();
+        else if (activeTab === "upgrades") conceptInputRef.current?.focus();
+        else if (activeTab === "cards" || activeTab === "combos") {
+          const el = document.querySelector<HTMLInputElement>(`[data-deck-filter="${activeTab}"]`);
+          el?.focus();
+        }
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [activeTab, modalOpen, tagsDialogOpen]);
+  }, [activeTab, analyzeDeckText, deckRedoStack, deckUndoStack, modalOpen, tagsDialogOpen]);
 
   // Helpers for comboboxes
   const searchTagsCombo = useCallback(
@@ -1409,8 +1483,15 @@ export function App() {
     if (nextTab !== "overview" && nextTab !== "cards" && nextTab !== "combos" && nextTab !== "upgrades") return;
     setActiveTab(nextTab);
     writeStateToUrl(search, nextTab, viewMode, [], false);
-    if (nextTab === "upgrades" && committedDeckRef.current && !hasSearchedOnceRef.current && engine.isReady) {
-      executeDiscover(searchRef.current, DISCOVER_PAGE_SIZE);
+    if (nextTab === "upgrades" && engine.isReady) {
+      if (committedDeckRef.current && !hasSearchedOnceRef.current) {
+        executeDiscover(searchRef.current, DISCOVER_PAGE_SIZE);
+      } else if (!committedDeckRef.current && !hasSearchedOnceRef.current) {
+        const exploreState: SearchState = { ...searchRef.current, useDeck: false, noLands: false };
+        setSearchState(exploreState);
+        syncDraftsFromState(exploreState);
+        executeDiscover(exploreState, DISCOVER_PAGE_SIZE, { deckOverride: null });
+      }
     }
   };
 
@@ -1542,6 +1623,7 @@ export function App() {
       const prevText = committedDeckRef.current?.text || "";
       if (opts.pushUndo !== false && prevText && prevText !== nextText) {
         setDeckUndoStack((st) => [...st.slice(-24), prevText]);
+        setDeckRedoStack([]);
       }
       setDeckText(nextText);
       const res = await analyzeDeckText(nextText, { silentEdit: true });
@@ -1574,6 +1656,117 @@ export function App() {
       applyLiveDeckEdit(nextText, `Added ${name} to deck`);
     },
     [applyLiveDeckEdit]
+  );
+
+  const handleApplySwap = useCallback(
+    (cutCardName: string, addCard: CardHit) => {
+      const cur = committedDeckRef.current;
+      if (!cur) return;
+      const { text: withoutCut } = removeCardFromDeckText(cur.text, cutCardName, cur.report.commanders);
+      const nextText = addCardToDeckText(withoutCut, addCard.name, 1);
+      applyLiveDeckEdit(nextText, `Swapped: Cut ${cutCardName} → Add ${addCard.name}`);
+    },
+    [applyLiveDeckEdit]
+  );
+
+  const handleOpenSwapByName = useCallback(
+    async (cardName: string) => {
+      if (!engine.isReady || !committedDeckRef.current) return;
+      try {
+        const hit = await engine.call<CardHit>("card_detail", { name: cardName });
+        setSwapTarget(hit);
+      } catch {
+        toast.error(`Could not load details for ${cardName}.`);
+      }
+    },
+    [engine]
+  );
+
+  const handleFindCheaper = useCallback(
+    (card: CardHit) => {
+      const priceCap = "2";
+      const patch: Partial<SearchState> =
+        currency === "usd"
+          ? { like: [card.name], usdMax: priceCap, noLands: true, sort: "rrf" }
+          : { like: [card.name], eurMax: priceCap, noLands: true, sort: "rrf" };
+      updateSearch(patch, { reset: true, push: true, tab: "upgrades", scrollToTop: true });
+    },
+    [currency, updateSearch]
+  );
+
+  const handleFindManaUpgrades = useCallback(
+    (maxPrice: number | null) => {
+      const pricePatch: Partial<SearchState> =
+        maxPrice == null
+          ? {}
+          : currency === "usd"
+          ? { usdMax: String(maxPrice) }
+          : { eurMax: String(maxPrice) };
+      updateSearch(
+        {
+          type: "land",
+          noLands: false,
+          notOracle: ["enters tapped"],
+          ...pricePatch,
+          sort: "rrf",
+        },
+        { reset: true, push: true, tab: "upgrades", scrollToTop: true }
+      );
+    },
+    [currency, updateSearch]
+  );
+
+  const handleBuildFromCommander = useCallback(
+    async (
+      commanders: string[],
+      opts: { generateSkeleton: boolean; theme?: string; budgetEur?: number }
+    ) => {
+      if (!engine.isReady || commanders.length === 0) return;
+      if (!opts.generateSkeleton) {
+        const emptyText = `Commander\n${commanders.map((c) => `1 ${c}`).join("\n")}\n\nDeck\n`;
+        setDeckText(emptyText);
+        clearDeckHashFromUrl();
+        const res = await analyzeDeckText(emptyText);
+        if (res.ok) {
+          setActiveTab("upgrades");
+          toast.success(`Started new deck around ${commanders.join(" + ")} — browse ScryLens v4 picks!`);
+        }
+        return;
+      }
+      try {
+        const skel = await engine.call<SkeletonResponse>("build_skeleton", {
+          commanders,
+          theme: opts.theme || null,
+          budget_eur: opts.budgetEur ?? null,
+          no_gc: true,
+        });
+        setDeckText(skel.deck_text);
+        clearDeckHashFromUrl();
+        const res = await analyzeDeckText(skel.deck_text);
+        if (res.ok) {
+          setActiveTab("overview");
+          toast.success(
+            `Generated ${skel.total_cards}-card starter deck (${skel.nonlands} spells + ${skel.lands} lands) with ScryLens v4!`
+          );
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not generate starter deck.");
+      }
+    },
+    [analyzeDeckText, engine]
+  );
+
+  const handleDuplicateSavedDeck = useCallback(
+    (id: string) => {
+      setSavedDecks((prev) => {
+        const { list, entry } = duplicateSavedDeck(prev, id);
+        if (entry) {
+          toast.success(`Duplicated deck as "${entry.title}".`);
+        }
+        return list;
+      });
+    },
+    []
   );
 
   const handleRemoveCardFromDeck = useCallback(
@@ -1611,9 +1804,11 @@ export function App() {
   );
 
   const handleUndoDeckEdit = useCallback(() => {
+    const curText = committedDeckRef.current?.text || "";
     setDeckUndoStack((st) => {
       if (st.length === 0) return st;
       const prevText = st[st.length - 1];
+      if (curText) setDeckRedoStack((rd) => [...rd.slice(-24), curText]);
       setDeckText(prevText);
       analyzeDeckText(prevText, { silentEdit: true });
       toast.info("Undid last deck change.");
@@ -1947,23 +2142,15 @@ export function App() {
   const handleAddSavedToDeck = async (names: string[]) => {
     const cur = committedDeckRef.current;
     if (!cur || names.length === 0) return;
-    const prevText = cur.text;
-    const appended = names.map((nm) => `1 ${nm}`).join("\n");
-    const nextText = `${prevText.trimEnd()}\n${appended}`;
-    setDeckText(nextText);
-    setActiveTab("overview");
-    const res = await analyzeDeckText(nextText);
-    if (res.ok) {
-      toast.success(`Added ${names.length} saved card${names.length === 1 ? "" : "s"} to My Deck for testing.`, {
-        action: {
-          label: "Undo",
-          onClick: () => {
-            setDeckText(prevText);
-            analyzeDeckText(prevText);
-          },
-        },
-      });
+    let nextText = cur.text;
+    for (const nm of names) {
+      nextText = addCardToDeckText(nextText, nm, 1);
     }
+    setActiveTab("overview");
+    await applyLiveDeckEdit(
+      nextText,
+      `Added ${names.length} saved card${names.length === 1 ? "" : "s"} to deck.`
+    );
   };
 
   const handleLoadSampleDeck = async () => {
@@ -2176,10 +2363,13 @@ export function App() {
     (search.ciFilter ? 1 : 0) +
     search.notOracle.length +
     (search.powerMin || search.powerMax ? 1 : 0) +
-    (search.toughMin ? 1 : 0) +
+    (search.toughMin || search.toughMax ? 1 : 0) +
     search.notTypes.length +
+    search.typeTerms.length +
+    search.notTypeTerms.length +
     (search.trig ? 1 : 0) +
-    (search.releasedAfter ? 1 : 0) +
+    (search.releasedAfter || search.releasedBefore ? 1 : 0) +
+    (search.noAllCombos ? 1 : 0) +
     (search.noPop ? 1 : 0) +
     (search.boost ? 1 : 0);
 
@@ -2362,6 +2552,7 @@ export function App() {
   return (
     <TooltipProvider delayDuration={180}>
       <TagCatalogProvider tags={engine.allTags}>
+        <PreferredPrintsProvider prints={preferredPrints}>
         <CardPreviewProvider resolveCardDetail={resolveHoverCard}>
       <Tabs
         value={activeTab}
@@ -2439,7 +2630,17 @@ export function App() {
               </TabsList>
             ) : restoringDeck ? (
               <Skeleton className="order-3 h-9 w-full rounded-lg sm:order-2 sm:w-[340px]" />
-            ) : null}
+            ) : (
+              <TabsList className="order-3 grid w-full grid-cols-2 sm:order-2 sm:w-auto">
+                <TabsTrigger value="overview" data-tab="overview" className="px-3.5 text-xs sm:text-sm">
+                  My Deck
+                </TabsTrigger>
+                <TabsTrigger value="upgrades" data-tab="upgrades" className="gap-1.5 px-3.5 text-xs sm:text-sm">
+                  <Search className="size-3.5 text-primary" />
+                  <span>Explore Cards</span>
+                </TabsTrigger>
+              </TabsList>
+            )}
 
             {/* Right actions */}
             <div className="order-2 flex items-center gap-1.5 sm:order-3">
@@ -2625,8 +2826,8 @@ export function App() {
               </Card>
             </div>
           ) : (
-            /* LANDING GATE (when no deck loaded) OR DECK OVERVIEW / DECKLIST / COMBOS */
-            (!committedDeck || activeTab !== "upgrades") && (
+            /* LANDING GATE (when no deck loaded on My Deck) OR DECK OVERVIEW / DECKLIST / COMBOS */
+            activeTab !== "upgrades" && (
               <DeckGapsView
               activeSection={activeTab === "cards" || activeTab === "combos" ? activeTab : "overview"}
               onSectionChange={(sec) => handleTabChange(sec)}
@@ -2636,6 +2837,7 @@ export function App() {
               onDeckTextChange={setDeckText}
               committedDeck={committedDeck}
               deckCombos={deckCombos}
+              deckCuts={deckCuts}
               savedCards={triage.items}
               savedDecks={savedDecks}
               activeDeckId={activeDeckId}
@@ -2653,7 +2855,18 @@ export function App() {
               }}
               onLoadFile={handleLoadDeckFile}
               onLoadSample={handleLoadSampleDeck}
+              onBuildFromCommander={handleBuildFromCommander}
+              onExploreAllCards={() => {
+                const exploreState: SearchState = { ...SEARCH_DEFAULTS, noLands: false, useDeck: false };
+                setSearchState(exploreState);
+                syncDraftsFromState(exploreState);
+                handleTabChange("upgrades");
+                executeDiscover(exploreState, DISCOVER_PAGE_SIZE, {
+                  deckOverride: null,
+                });
+              }}
               onSelectSavedDeck={handleSelectSavedDeck}
+              onDuplicateSavedDeck={handleDuplicateSavedDeck}
               onDeleteSavedDeck={handleDeleteSavedDeck}
               onClearDeck={handleClearDeck}
               onOpenExport={() => setExportOpen(true)}
@@ -2670,6 +2883,8 @@ export function App() {
               onDeckDiscoveryShortcut={handleDeckDiscoveryShortcut}
               onDeckEdhrecShortcut={handleDeckEdhrecShortcut}
               onDeckEdhrecTheme={handleDeckEdhrecTheme}
+              onFindCheaper={handleFindCheaper}
+              onFindManaUpgrades={handleFindManaUpgrades}
               onInspectRoleCards={inspectCardNames}
               onInspectCardHits={(cards, idx, el) => openModalFrom("custom", idx, el, cards)}
               getRecord={triage.getRecord}
@@ -2686,8 +2901,8 @@ export function App() {
             )
           )}
 
-          {/* FIND UPGRADES TAB (Always deck-matched with ScryLens v4, commander colors locked, current cards hidden!) */}
-          {committedDeck && activeTab === "upgrades" && (
+          {/* FIND UPGRADES (deck-matched with ScryLens v4) OR EXPLORE ALL CARDS (no-deck standalone search!) */}
+          {activeTab === "upgrades" && (
             <div className="space-y-4">
               <Card className="p-3.5 sm:p-4">
                 <form
@@ -2717,7 +2932,11 @@ export function App() {
                       fetchOptions={fetchMainQueryOptions}
                       minChars={0}
                       debounceMs={60}
-                      placeholder={`Search upgrades for ${activeCommanderShort} — e.g. draw engine, t:creature mv<=3, similar:"Rhystic Study"`}
+                      placeholder={
+                        committedDeck
+                          ? `Search upgrades for ${activeCommanderShort} — e.g. draw engine, t:creature mv<=3, similar:"Rhystic Study"`
+                          : `Search all ${engine.manifest?.n_cards ? engine.manifest.n_cards.toLocaleString() : "32,650+"} Commander cards — e.g. t:dragon mv<=5, eur<=2, similar:"Rhystic Study"`
+                      }
                       ariaLabel="Search upgrades using concepts or Scryfall syntax"
                       className="min-w-0 flex-1"
                       inputClassName="h-10 pl-9 pr-10 text-sm [&::-webkit-search-cancel-button]:hidden"
@@ -2731,7 +2950,7 @@ export function App() {
                             variant="ghost"
                             size="icon-xs"
                             aria-label="Clear search query"
-                            onClick={() => updateSearch({ noLands: false }, { reset: true, push: true })}
+                            onClick={() => updateSearch({}, { reset: true, push: true })}
                             className="absolute right-2 top-1/2 z-10 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                           >
                             <X className="size-3.5" />
@@ -3476,7 +3695,7 @@ export function App() {
                       {discoverMeta.activeModels.length > 0 && (
                         <span
                           id="discover-active-models"
-                          title="ScryLens AI reads all 100 cards in your deck and scores all 32,654 Commander-legal cards — not just generic commander staples."
+                          title={`ScryLens AI reads all 100 cards in your deck and scores all ${engine.manifest?.n_cards ? engine.manifest.n_cards.toLocaleString() : "32,650+"} Commander-legal cards — not just generic commander staples.`}
                           className="inline-block shrink-0 whitespace-nowrap font-medium text-emerald-700 dark:text-emerald-400 sm:w-[148px]"
                         >
                           ·{" "}
@@ -3563,7 +3782,7 @@ export function App() {
                       <Loader2 className="size-3.5 animate-spin text-primary" />
                       <span>
                         {engine.status === "loading"
-                          ? "Loading 32,650+ Commander cards…"
+                          ? `Loading ${engine.manifest?.n_cards ? engine.manifest.n_cards.toLocaleString() : "32,650+"} Commander cards…`
                           : "Preparing your card results…"}
                       </span>
                     </div>
@@ -3580,8 +3799,9 @@ export function App() {
                     onOpen={handleOpenDiscoverCard}
                     onSimilar={jumpToSimilar}
                     onDecide={handleCardDecide}
-                    onAddToDeck={handleAddCardToDeck}
-                    onRemoveFromDeck={handleRemoveCardFromDeck}
+                    onAddToDeck={committedDeck ? handleAddCardToDeck : undefined}
+                    onRemoveFromDeck={committedDeck ? handleRemoveCardFromDeck : undefined}
+                    onSwapCard={committedDeck ? (c) => setSwapTarget(c) : undefined}
                     onAddTag={addTagToSearch}
                     emptyState={discoverEmptyState}
                   />
@@ -3625,7 +3845,7 @@ export function App() {
                 Browse Scryfall Functional Tags
               </DialogTitle>
               <DialogDescription className="text-xs">
-                Add any tag straight into your active Discover search, or click Search only to browse just that tag.
+                Add any tag straight into your active search, or click Search only to browse just that tag.
               </DialogDescription>
             </DialogHeader>
             <div className="min-h-0 flex-1 overflow-y-auto pr-1">
@@ -3669,12 +3889,31 @@ export function App() {
           onClose={closeModalAndRestoreFocus}
           getRecord={triage.getRecord}
           onDecide={(card, dec, opts) => triage.setDecision(card, dec, opts)}
-          onAddToDeck={handleAddCardToDeck}
-          onRemoveFromDeck={handleRemoveCardFromDeck}
+          onAddToDeck={committedDeck ? handleAddCardToDeck : undefined}
+          onRemoveFromDeck={committedDeck ? handleRemoveCardFromDeck : undefined}
+          onSwapCard={committedDeck ? (c) => setSwapTarget(c) : undefined}
+          onFindCheaper={handleFindCheaper}
+          onInspectDeckmate={(nm) => inspectCardNames([nm], 0, null)}
           onSetAsCommander={committedDeck ? handleSetAsCommander : undefined}
+          getCardTag={committedDeck ? (nm) => extractDeckCustomTags(committedDeck.text).get(cardKey(nm))?.[0] || "" : undefined}
+          onSetCardTag={committedDeck ? handleSetCardTag : undefined}
           onAddTag={addTagToSearch}
           onSimilar={jumpToSimilar}
           fetchSimilarCards={fetchModalSimilarCards}
+        />
+
+        {/* Side-by-Side Swap Workbench (Cut -> Add) */}
+        <SwapWorkbenchDialog
+          open={Boolean(swapTarget)}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setSwapTarget(null);
+          }}
+          incomingCard={swapTarget}
+          committedDeck={committedDeck}
+          deckCuts={deckCuts}
+          currency={currency}
+          onApplySwap={handleApplySwap}
+          onAddWithoutCut={handleAddCardToDeck}
         />
 
         {/* Sample Opening Hand & London Mulligan Simulator */}
@@ -3683,7 +3922,6 @@ export function App() {
           onOpenChange={setSampleHandOpen}
           committedDeck={committedDeck}
           onInspectCard={(cards, idx, el) => {
-            setSampleHandOpen(false);
             openModalFrom("custom", idx, el, cards);
           }}
         />
@@ -3722,7 +3960,10 @@ export function App() {
           activeDeckLabel={activeCommanderShort}
           currency={currency}
           deckCardKeys={deckCardKeys}
+          deckCuts={deckCuts}
           onAddSavedToDeck={handleAddSavedToDeck}
+          onSwapSavedCard={handleOpenSwapByName}
+          onCutCardFromDeck={handleRemoveCardFromDeck}
           onDecide={(card, dec, opts) => triage.setDecision(card, dec, opts)}
           onClearAll={triage.clearAll}
           onClearScoped={triage.clearScoped}
@@ -3736,6 +3977,7 @@ export function App() {
         <Toaster theme={theme} position="bottom-center" />
       </Tabs>
     </CardPreviewProvider>
+    </PreferredPrintsProvider>
     </TagCatalogProvider>
     </TooltipProvider>
   );

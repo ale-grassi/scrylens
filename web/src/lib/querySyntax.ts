@@ -112,11 +112,17 @@ export function formatUnifiedQuery(
   if (s.type) {
     parts.push(`t:${s.type}`);
   }
+  for (const tt of s.typeTerms || []) {
+    parts.push(`t:${quoteIfNeeded(tt)}`);
+  }
   if (s.noLands && s.type !== "land" && !s.notTypes.includes("land")) {
     parts.push("-t:land");
   }
   for (const nt of s.notTypes) {
     parts.push(`-t:${nt}`);
+  }
+  for (const ntt of s.notTypeTerms || []) {
+    parts.push(`-t:${quoteIfNeeded(ntt)}`);
   }
   if (s.mvMin && s.mv && s.mvMin === s.mv) {
     parts.push(`mv=${s.mv}`);
@@ -156,8 +162,11 @@ export function formatUnifiedQuery(
     if (s.powerMin) parts.push(`pow>=${s.powerMin}`);
     if (s.powerMax) parts.push(`pow<=${s.powerMax}`);
   }
-  if (s.toughMin) {
-    parts.push(`tou>=${s.toughMin}`);
+  if (s.toughMin && s.toughMax && s.toughMin === s.toughMax) {
+    parts.push(`tou=${s.toughMin}`);
+  } else {
+    if (s.toughMin) parts.push(`tou>=${s.toughMin}`);
+    if (s.toughMax) parts.push(`tou<=${s.toughMax}`);
   }
   for (const tag of s.tags) {
     parts.push(`otag:${tag}`);
@@ -187,13 +196,18 @@ export function formatUnifiedQuery(
   if (s.releasedAfter) {
     parts.push(`date>=${s.releasedAfter}`);
   }
+  if (s.releasedBefore) {
+    parts.push(`date<=${s.releasedBefore}`);
+  }
   if (s.newOnly) {
     parts.push("is:firstprint");
   }
   if (s.noGc) {
     parts.push("-is:gamechanger");
   }
-  if (s.no2c) {
+  if (s.noAllCombos) {
+    parts.push("-is:anycombo");
+  } else if (s.no2c) {
     parts.push("-is:combo");
   }
   for (const spec of s.edhrec) {
@@ -249,6 +263,8 @@ export function parseUnifiedQuery(
     like: [],
     edhrec: [],
     notTypes: [],
+    typeTerms: [],
+    notTypeTerms: [],
     rarities: [],
     notRarities: [],
     notOracle: [],
@@ -258,6 +274,7 @@ export function parseUnifiedQuery(
     noPop: base.noPop,
     useDeck: base.useDeck,
     boost: base.boost,
+    cfgGamma: base.cfgGamma,
   };
 
   let src = raw.trim();
@@ -323,11 +340,23 @@ export function parseUnifiedQuery(
               addUnique(next.notTypes, valLow);
               return " ";
             }
+            if (/^[a-z0-9'-]{2,32}$/.test(valLow)) {
+              addUnique(next.notTypeTerms, valLow);
+              return " ";
+            }
             return full;
           }
           if (VALID_TYPES.has(valLow)) {
-            next.type = valLow;
+            if (!next.type) {
+              next.type = valLow;
+            } else if (next.type !== valLow) {
+              addUnique(next.typeTerms, valLow);
+            }
             if (valLow === "land") next.noLands = false;
+            return " ";
+          }
+          if (/^[a-z0-9'-]{2,32}$/.test(valLow)) {
+            addUnique(next.typeTerms, valLow);
             return " ";
           }
           return full;
@@ -448,8 +477,15 @@ export function parseUnifiedQuery(
         case "toughness": {
           const num = Number(val);
           if (!Number.isFinite(num)) return full;
-          if (op === ">") next.toughMin = sanitizeNumParam(String(num + 1));
-          else next.toughMin = sanitizeNumParam(String(num));
+          if (op === "<=") next.toughMax = sanitizeNumParam(String(num));
+          else if (op === "<") next.toughMax = sanitizeNumParam(String(num - 1));
+          else if (op === ">=") next.toughMin = sanitizeNumParam(String(num));
+          else if (op === ">") next.toughMin = sanitizeNumParam(String(num + 1));
+          else {
+            const s = sanitizeNumParam(String(num));
+            next.toughMin = s;
+            next.toughMax = s;
+          }
           return " ";
         }
 
@@ -480,6 +516,14 @@ export function parseUnifiedQuery(
           if (valLow === "gc" || valLow === "gamechanger" || valLow === "game-changer") {
             if (isNeg) {
               next.noGc = true;
+              return " ";
+            }
+            return full;
+          }
+          if (valLow === "anycombo" || valLow === "allcombos" || valLow === "all-combos") {
+            if (isNeg) {
+              next.noAllCombos = true;
+              next.no2c = true;
               return " ";
             }
             return full;
@@ -519,12 +563,28 @@ export function parseUnifiedQuery(
         case "year": {
           if (/^\d{4}$/.test(val)) {
             const yr = Number(val);
-            next.releasedAfter = `${op === ">" ? yr + 1 : yr}-01-01`;
+            if (op === "<=") {
+              next.releasedBefore = `${yr}-12-31`;
+            } else if (op === "<") {
+              next.releasedBefore = `${Math.max(1993, yr - 1)}-12-31`;
+            } else if (op === "=") {
+              next.releasedAfter = `${yr}-01-01`;
+              next.releasedBefore = `${yr}-12-31`;
+            } else {
+              next.releasedAfter = `${op === ">" ? yr + 1 : yr}-01-01`;
+            }
             return " ";
           }
           const iso = sanitizeIsoDate(val);
           if (iso) {
-            next.releasedAfter = iso;
+            if (op === "<=" || op === "<") {
+              next.releasedBefore = iso;
+            } else if (op === "=") {
+              next.releasedAfter = iso;
+              next.releasedBefore = iso;
+            } else {
+              next.releasedAfter = iso;
+            }
             return " ";
           }
           return full;

@@ -26,13 +26,31 @@ export interface Env {
 
 const DEFAULT_PAGES_BASE_URL = "https://ale-grassi.github.io/scrylens";
 
-// Strict allowlist of static Web UI + pack paths proxied from GitHub Pages (blocks path traversal / open proxy)
+// Strict allowlist of static Web UI + pack + PWA/SEO paths proxied from GitHub Pages (blocks path traversal / open proxy)
 export const STATIC_WEB_PATH_RE =
-  /^\/(?:$|(?:index\.html|manifest\.json|worker\.js|sample-deck\.txt|favicon\.[a-z0-9]+|(?:pack|synergy|combos|svd|potion)-[a-f0-9]+\.bin\.gz|scrylens-[a-f0-9]+\.wasm|assets\/[A-Za-z0-9._-]+))$/;
+  /^\/(?:$|(?:index\.html|manifest\.json|site\.webmanifest|sw\.js|robots\.txt|sitemap\.xml|worker\.js|sample-deck\.txt|favicon\.[a-z0-9]+|og-image\.png|apple-touch-icon\.png|icon-(?:192|512)\.png|(?:pack|synergy|combos|svd|potion)-[a-f0-9]+\.bin\.gz|scrylens-[a-f0-9]+\.wasm|assets\/[A-Za-z0-9._-]+))$/;
 const IMMUTABLE_ASSET_RE =
   /^\/(?:assets\/|(?:pack|synergy|combos|svd|potion)-[a-f0-9]+\.bin\.gz$|scrylens-[a-f0-9]+\.wasm$)/;
 const PROXY_TIMEOUT_MS = 15_000;
-const CACHEABLE_API_PATHS = new Set(["/api/card", "/api/cards", "/api/search", "/api/similar", "/api/tags"]);
+const CACHEABLE_API_PATHS = new Set([
+  "/api/status",
+  "/api/card",
+  "/api/cards",
+  "/api/search",
+  "/api/similar",
+  "/api/tags",
+  "/llms.txt",
+  "/openapi.json",
+]);
+
+function canonicalCacheUrl(url: URL): string {
+  const entries = [...url.searchParams.entries()].sort(([ak, av], [bk, bv]) =>
+    ak === bk ? av.localeCompare(bv) : ak.localeCompare(bk)
+  );
+  const clean = new URL(url.origin + url.pathname);
+  for (const [k, v] of entries) clean.searchParams.append(k, v);
+  return clean.toString();
+}
 
 let cachedEngine: ScrylensWasmEngine | null = null;
 let cachedKey = "";
@@ -54,7 +72,7 @@ async function proxyStaticWebAsset(request: Request, pathname: string, pagesBase
   const isImmutable = IMMUTABLE_ASSET_RE.test(pathname);
   const edgeTtl = isImmutable ? 86400 * 30 : 300;
   const reqHeaders: Record<string, string> = {
-    "User-Agent": "scrylens-worker/0.3 (+https://scrylens.agras.si)",
+    "User-Agent": "scrylens-worker/0.4 (+https://scrylens.agras.si)",
   };
   const inm = request.headers.get("If-None-Match");
   if (inm) reqHeaders["If-None-Match"] = inm;
@@ -148,93 +166,133 @@ function gatewayInfoJson(origin: string, pagesSource: string, engine: ScrylensWa
 export default {
   async fetch(request: Request, env: Env, ctx?: { waitUntil?: (p: Promise<unknown>) => void }): Promise<Response> {
     const url = new URL(request.url);
-    const pagesBase = (env.PAGES_BASE_URL || DEFAULT_PAGES_BASE_URL).trim();
-    const engine = getEngine(env);
-    const waitUntil = ctx?.waitUntil ? ctx.waitUntil.bind(ctx) : undefined;
+    try {
+      const pagesBase = (env.PAGES_BASE_URL || DEFAULT_PAGES_BASE_URL).trim();
+      const engine = getEngine(env);
+      const waitUntil = ctx?.waitUntil ? ctx.waitUntil.bind(ctx) : undefined;
 
-    if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
-      return handleMcpRequest(request, engine, { allowedOrigins: env.ALLOWED_ORIGINS, waitUntil });
-    }
-
-    const isCacheableGetApi = request.method === "GET" && CACHEABLE_API_PATHS.has(url.pathname);
-    const edgeCache =
-      isCacheableGetApi && typeof caches !== "undefined"
-        ? (caches as unknown as { default?: Cache }).default
-        : undefined;
-    const cacheKey = edgeCache ? new Request(url.toString(), { method: "GET" }) : undefined;
-    if (edgeCache && cacheKey) {
-      const hit = await edgeCache.match(cacheKey);
-      if (hit) return hit;
-    }
-
-    const apiResp = await handleHttpApiRequest(request, url, engine, waitUntil, {
-      moxfieldUserAgent: env.MOXFIELD_USER_AGENT,
-    });
-    if (apiResp !== null) {
-      if (edgeCache && cacheKey && apiResp.ok) {
-        const toCache = apiResp.clone();
-        const putP = edgeCache.put(cacheKey, toCache).catch(() => {});
-        if (waitUntil) waitUntil(putP);
+      if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
+        return await handleMcpRequest(request, engine, {
+          allowedOrigins: env.ALLOWED_ORIGINS,
+          waitUntil,
+          moxfieldUserAgent: env.MOXFIELD_USER_AGENT,
+        });
       }
-      return apiResp;
-    }
 
-    if (url.pathname === "/health") {
-      if (url.searchParams.get("warm") === "1") {
-        try {
-          await engine.ensureReady(waitUntil);
-        } catch (err) {
-          const status = err instanceof EngineError ? err.status : 503;
-          return new Response(
-            JSON.stringify({ ok: false, error: String((err as Error)?.message || err), ...engine.getStatus() }),
-            {
-              status,
-              headers: { ...PUBLIC_CORS_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" },
-            }
-          );
-        }
+      const isCacheableGetApi = request.method === "GET" && CACHEABLE_API_PATHS.has(url.pathname);
+      const edgeCache =
+        isCacheableGetApi && typeof caches !== "undefined"
+          ? (caches as unknown as { default?: Cache }).default
+          : undefined;
+      const cacheKey = edgeCache ? new Request(canonicalCacheUrl(url), { method: "GET" }) : undefined;
+      if (edgeCache && cacheKey) {
+        const hit = await edgeCache.match(cacheKey);
+        if (hit) return hit;
       }
-      return new Response(JSON.stringify({ ok: true, ...engine.getStatus() }), {
-        status: 200,
-        headers: { ...PUBLIC_CORS_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" },
+
+      const apiResp = await handleHttpApiRequest(request, url, engine, waitUntil, {
+        moxfieldUserAgent: env.MOXFIELD_USER_AGENT,
       });
-    }
+      if (apiResp !== null) {
+        if (edgeCache && cacheKey && apiResp.ok) {
+          const toCache = apiResp.clone();
+          const putP = edgeCache.put(cacheKey, toCache).catch(() => {});
+          if (waitUntil) waitUntil(putP);
+        }
+        return apiResp;
+      }
 
-    if (url.pathname === "/gateway" && request.method === "GET") {
-      const accept = request.headers.get("Accept") || "";
-      if (accept.includes("text/html")) {
-        return new Response(renderLandingHtml(url.origin), {
+      if (url.pathname === "/health") {
+        if (url.searchParams.get("warm") === "1") {
+          try {
+            await engine.ensureReady(waitUntil);
+          } catch (err) {
+            const status = err instanceof EngineError ? err.status : 503;
+            return new Response(
+              JSON.stringify({ ok: false, error: String((err as Error)?.message || err), ...engine.getStatus() }),
+              {
+                status,
+                headers: {
+                  ...PUBLIC_CORS_HEADERS,
+                  "Content-Type": "application/json",
+                  "Cache-Control": "no-store",
+                  "X-Content-Type-Options": "nosniff",
+                },
+              }
+            );
+          }
+        }
+        return new Response(JSON.stringify({ ok: true, ...engine.getStatus() }), {
           status: 200,
           headers: {
             ...PUBLIC_CORS_HEADERS,
-            "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "public, max-age=300",
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
-            Vary: "Accept",
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
           },
         });
       }
-      return gatewayInfoJson(url.origin, pagesBase, engine);
-    }
 
-    if (url.pathname === "/" && request.method === "GET") {
-      const accept = request.headers.get("Accept") || "";
-      if (accept.includes("application/json") && !accept.includes("text/html")) {
+      if (url.pathname === "/gateway" && request.method === "GET") {
+        const accept = request.headers.get("Accept") || "";
+        if (accept.includes("text/html")) {
+          return new Response(renderLandingHtml(url.origin), {
+            status: 200,
+            headers: {
+              ...PUBLIC_CORS_HEADERS,
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "public, max-age=300",
+              "X-Content-Type-Options": "nosniff",
+              "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+              Vary: "Accept",
+            },
+          });
+        }
         return gatewayInfoJson(url.origin, pagesBase, engine);
       }
-    }
 
-    if ((request.method === "GET" || request.method === "HEAD") && STATIC_WEB_PATH_RE.test(url.pathname)) {
-      return proxyStaticWebAsset(request, url.pathname, pagesBase);
-    }
+      if (url.pathname === "/" && request.method === "GET") {
+        const accept = request.headers.get("Accept") || "";
+        if (accept.includes("application/json") && !accept.includes("text/html")) {
+          return gatewayInfoJson(url.origin, pagesBase, engine);
+        }
+      }
 
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: PUBLIC_CORS_HEADERS });
-    }
+      if ((request.method === "GET" || request.method === "HEAD") && STATIC_WEB_PATH_RE.test(url.pathname)) {
+        return await proxyStaticWebAsset(request, url.pathname, pagesBase);
+      }
 
-    return new Response(JSON.stringify({ error: "Not Found — use /, POST /mcp, or read GET /llms.txt" }), {
-      status: 404,
-      headers: { ...PUBLIC_CORS_HEADERS, "Content-Type": "application/json" },
-    });
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: PUBLIC_CORS_HEADERS });
+      }
+
+      return new Response(JSON.stringify({ error: "Not Found — use /, POST /mcp, or read GET /llms.txt" }), {
+        status: 404,
+        headers: {
+          ...PUBLIC_CORS_HEADERS,
+          "Content-Type": "application/json",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(
+        JSON.stringify({
+          message: "unhandled_worker_error",
+          method: request.method,
+          path: url.pathname,
+          error: message,
+        })
+      );
+      return new Response(JSON.stringify({ error: "Internal server error" }), {
+        status: 500,
+        headers: {
+          ...PUBLIC_CORS_HEADERS,
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
   },
 };

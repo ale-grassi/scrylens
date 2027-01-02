@@ -29,6 +29,7 @@ function jsonResp(data: unknown, status = 200, cacheControl = "no-store"): Respo
       ...PUBLIC_CORS_HEADERS,
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": cacheControl,
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }
@@ -106,15 +107,17 @@ async function decodeDeckFragment(b64url: string): Promise<string> {
 }
 
 export function renderLlmsTxt(origin: string): string {
-  return `# ScryLens — MTG Commander Search, Synergy & Spellbook Combos API
+  return `# ScryLens v4 — MTG Commander Search, Set Transformer AI & Spellbook Combos API
 
 Interrogate ~32,650 Commander-legal Magic: The Gathering cards, 2,700+ Scryfall functional tags,
-whole-deck Synergy upgrade recommendations, December 2026 Commander Bracket estimates, and 130,000+ Commander Spellbook combos
-directly from this server with ZERO authentication or installation.
+ScryLens v4 whole-deck Set Transformer AI upgrades & cut audits, December 2026 Commander Bracket estimates,
+and 130,000+ Commander Spellbook combos directly from this server with ZERO authentication or installation.
 
-## Option A: Native MCP (Recommended for Antigravity / Claude / ChatGPT / Cursor)
-- Streamable HTTP MCP (2025-03-26) endpoint: ${origin}/mcp
-- Tools: ${MCP_TOOLS.map((t) => t.name).join(", ")}
+## Option A: Native MCP + MCP Apps (Recommended for Antigravity / Claude / ChatGPT / Cursor / VS Code)
+- Streamable HTTP MCP (2026-01-26 / 2025-03-26) endpoint: ${origin}/mcp
+- Interactive MCP Apps widgets: ui://scrylens/cards.html, ui://scrylens/swaps.html, ui://scrylens/card.html, ui://scrylens/deck-audit.html
+- Tools (${MCP_TOOLS.length}): ${MCP_TOOLS.map((t) => t.name).join(", ")}
+- Guided Prompts (5): upgrade-deck, find-cuts, bracket-audit, combo-check, budget-swaps
 
 ## Option B: Direct HTTP REST Endpoints (Works from ANY chat or agent with web fetch)
 - OpenAPI 3.1 schema: ${origin}/openapi.json
@@ -135,10 +138,13 @@ directly from this server with ZERO authentication or installation.
     GET ${origin}/api/tags?q=draw&limit=25
 - Decode & audit ANY ScryLens share link (#deck=...) in ONE GET call (returns decklist + bracket + gaps + combos):
     GET ${origin}/api/deck?d=<base64url-fragment-from-#deck=...>
-- Full deck analysis (POST JSON {"deck": "<decklist or Archidekt URL>"}):
-    POST ${origin}/api/gaps
-    POST ${origin}/api/combos
-    POST ${origin}/api/discover  (JSON body accepts deck or for_deck, concept, tags, any_tags, not_tags, like, ci, mv_min, mv_max, card_types, not_types, no_gc, exclude_lands, exclude_two_card_combos, new_only, strict_structured, sort, top)
+- Full deck analysis (POST JSON {"deck": "<decklist or Archidekt/Scryfall/MTGGoldfish/Deckstats/TappedOut/ScryLens URL>"}):
+    POST ${origin}/api/gaps      (legality, Bracket, mana base & pips, roles, detected gaps)
+    POST ${origin}/api/combos    (130k+ Commander Spellbook in-deck, conditional & 1-card-away combos)
+    POST ${origin}/api/cuts      (ScryLens v4 LOO cut candidates + incumbent guardrail self-nonbo audit)
+    POST ${origin}/api/upgrade   (1-shot bundle: gaps + fixes + cuts + top ScryLens v4 synergy/sleepers/newest)
+    POST ${origin}/api/discover  (JSON body accepts deck/for_deck, concept, tags, any_tags, not_tags, like, ci, mv_min, mv_max, card_types, not_types, no_gc, max_gc, exclude_lands, exclude_two_card_combos, exclude_all_combos, previously_cut, tactical_steer, new_only, strict_structured, sort, top)
+    POST ${origin}/api/skeleton  (Generate a 100-card Commander starter skeleton from 1–2 commanders)
 `;
 }
 
@@ -146,10 +152,10 @@ export function buildOpenApiSchema(origin: string): Record<string, unknown> {
   return {
     openapi: "3.1.0",
     info: {
-      title: "ScryLens Commander Search & Deck Analysis API",
-      version: "0.3.0",
+      title: "ScryLens v4 Commander Search & Deck Analysis API",
+      version: "0.4.0",
       description:
-        "Zero-auth MTG Commander search, Synergy whole-deck upgrades, December 2026 Commander Bracket estimation, and Commander Spellbook combo scanning.",
+        "Zero-auth MTG Commander search, ScryLens v4 whole-deck Set Transformer AI upgrades & cut audits, December 2026 Commander Bracket estimation, and Commander Spellbook combo scanning.",
     },
     servers: [{ url: origin }],
     paths: {
@@ -322,6 +328,79 @@ export function buildOpenApiSchema(origin: string): Record<string, unknown> {
           responses: { "200": { description: "Discovery results" } },
         },
       },
+      "/api/cuts": {
+        post: {
+          operationId: "scrylensCuts",
+          summary: "ScryLens v4 Leave-One-Out cut candidates and incumbent guardrail self-nonbo audit",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["deck"],
+                  properties: {
+                    deck: { type: "string", description: "Multi-line Commander decklist or supported public deck URL" },
+                    limit: { type: "integer", minimum: 1, maximum: 40, default: 12 },
+                  },
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "Cut audit report" } },
+        },
+      },
+      "/api/upgrade": {
+        post: {
+          operationId: "scrylensUpgrade",
+          summary: "One-shot Commander upgrade bundle: gaps, targeted gap fixes, cuts/self-nonbos, synergy, sleepers, and new releases",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["deck"],
+                  properties: {
+                    deck: { type: "string" },
+                    per_gap: { type: "integer", minimum: 1, maximum: 10, default: 5 },
+                    top: { type: "integer", minimum: 1, maximum: 25, default: 10 },
+                    no_gc: { type: "boolean", default: false },
+                    max_gc: { type: "integer", minimum: 0, maximum: 6 },
+                    exclude_two_card_combos: { type: "boolean", default: false },
+                    tactical_steer: { type: "number", minimum: -0.35, maximum: 0.75, default: 0 },
+                  },
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "Upgrade report" } },
+        },
+      },
+      "/api/skeleton": {
+        post: {
+          operationId: "scrylensSkeleton",
+          summary: "Generate a 100-card Commander starter skeleton from 1-2 commanders using ScryLens v4",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["commanders"],
+                  properties: {
+                    commanders: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 2 },
+                    theme: { type: "string" },
+                    budget_eur: { type: "number" },
+                    no_gc: { type: "boolean", default: true },
+                  },
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "Generated 100-card decklist skeleton" } },
+        },
+      },
     },
   };
 }
@@ -330,55 +409,97 @@ export function renderLandingHtml(origin: string): string {
   const safeOrigin = escapeHtml(origin);
   const mcpUrl = `${safeOrigin}/mcp`;
   const llmsUrl = `${safeOrigin}/llms.txt`;
-  const oneLiner = `Connect to ScryLens (${mcpUrl} for MCP, or read ${llmsUrl} via HTTP) to search Commander cards, score Synergy deck upgrades, estimate Commander Brackets, and check Spellbook combos.`;
+  const oneLiner = `Connect to ScryLens (${mcpUrl} for MCP, or read ${llmsUrl} via HTTP) to search Commander cards, run ScryLens v4 deck upgrades & cut audits, estimate Commander Brackets, check Spellbook combos, and render visual Cut -> Add swap cards.`;
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ScryLens AI Gateway — MCP &amp; HTTP API</title>
+<title>ScryLens v4 AI Gateway — MCP, MCP Apps &amp; HTTP API</title>
 <style>
-  body { font-family: system-ui, -apple-system, sans-serif; background: #0b0d12; color: #e8ecf5; max-width: 780px; margin: 2.5rem auto; padding: 0 1.25rem; line-height: 1.55; }
-  h1 { margin: 0 0 .4rem; font-size: 1.65rem; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0b0d12; color: #e8ecf5; max-width: 820px; margin: 2.2rem auto; padding: 0 1.25rem 3rem; line-height: 1.55; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin-bottom: .75rem; }
+  h1 { margin: 0; font-size: 1.65rem; letter-spacing: -0.02em; }
   p.sub { color: #9aa4b8; margin-top: 0; }
+  .pill { display: inline-flex; align-items: center; gap: .4rem; padding: .35rem .75rem; border-radius: 999px; background: rgba(52,211,153,0.12); border: 1px solid rgba(52,211,153,0.4); color: #34d399; font-size: .8rem; font-weight: 600; text-decoration: none; }
   .card { background: #141824; border: 1px solid #262e42; border-radius: 12px; padding: 1.1rem 1.25rem; margin: 1rem 0; }
-  code, pre { background: #0c0f17; border: 1px solid #232a3c; border-radius: 8px; font-family: ui-monospace, monospace; font-size: .85rem; }
+  .card h2 { margin: 0 0 .5rem; font-size: 1rem; }
+  code, pre { background: #0c0f17; border: 1px solid #232a3c; border-radius: 8px; font-family: ui-monospace, monospace; font-size: .83rem; }
   code { padding: .15rem .4rem; }
-  pre { padding: .85rem; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
-  button { background: #4f7cff; color: #fff; border: 0; border-radius: 8px; padding: .45rem .85rem; font-weight: 600; cursor: pointer; font-size: .82rem; }
+  pre { padding: .85rem; overflow-x: auto; white-space: pre-wrap; word-break: break-word; margin: .5rem 0 .75rem; }
+  button { background: #4f7cff; color: #fff; border: 0; border-radius: 8px; padding: .45rem .85rem; font-weight: 600; cursor: pointer; font-size: .82rem; transition: background 120ms; }
   button:hover { background: #3f6bf0; }
+  button.ok { background: #059669; }
   .row { display: flex; gap: .6rem; flex-wrap: wrap; align-items: center; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: .65rem; margin-top: .65rem; }
+  .feat { background: #0e121b; border: 1px solid #232a3c; border-radius: 9px; padding: .7rem .85rem; font-size: .84rem; }
+  .feat strong { display: block; margin-bottom: .2rem; color: #f3f6ff; }
   a { color: #7ea6ff; }
 </style>
 </head>
 <body>
-  <h1>ScryLens Live AI Gateway</h1>
-  <p class="sub">Zero-install Rust WASM gateway for 32,650+ Commander cards, Synergy deck upgrades, Bracket analysis, and 130k+ Commander Spellbook combos.</p>
+  <div class="top">
+    <h1>ScryLens v4 Live AI Gateway</h1>
+    <a class="pill" href="/">← Open ScryLens Deck Studio</a>
+  </div>
+  <p class="sub">Zero-install Rust/WASM gateway for 32,650+ Commander cards, ScryLens v4 Set Transformer AI upgrades &amp; LOO cut audits, December 2026 Bracket analysis, 130k+ Commander Spellbook combos, and interactive MCP Apps card widgets.</p>
 
   <div class="card">
-    <strong>1. Paste this 1-line prompt into ANY AI chat or agent:</strong>
+    <h2>1. Paste this 1-line prompt into ANY AI chat or agent</h2>
     <pre id="oneliner">${oneLiner}</pre>
     <div class="row">
-      <button type="button" id="copy-prompt">Copy 1-Line Prompt</button>
-      <button type="button" id="copy-mcp" data-copy="${mcpUrl}">Copy MCP URL</button>
+      <button type="button" data-copy-el="oneliner">Copy 1-Line Prompt</button>
+      <button type="button" data-copy-val="${mcpUrl}">Copy MCP URL</button>
       <a href="/llms.txt">View /llms.txt</a>
-      <a href="/openapi.json">OpenAPI JSON</a>
+      <a href="/openapi.json">OpenAPI 3.1 JSON</a>
       <a href="/health">Health</a>
     </div>
   </div>
 
   <div class="card">
-    <strong>2. Native MCP Clients (Antigravity, Claude, ChatGPT, Cursor)</strong>
-    <p>Streamable HTTP MCP endpoint: <code>${mcpUrl}</code></p>
-    <pre id="mcp-json">{"mcpServers":{"scrylens":{"url":"${mcpUrl}"}}}</pre>
-    <p>Claude Code 1-liner: <code>claude mcp add --transport http scrylens ${mcpUrl}</code></p>
+    <h2>2. Native MCP &amp; MCP Apps Setup (Antigravity, Claude, ChatGPT, Cursor, VS Code)</h2>
+    <p style="margin:.2rem 0 .4rem;color:#9aa4b8;font-size:.88rem;">Streamable HTTP MCP endpoint: <code>${mcpUrl}</code> · Supports <strong>${MCP_TOOLS.length} tools</strong>, <strong>5 guided prompts</strong>, and <strong>4 interactive MCP Apps card widgets</strong>.</p>
+    <strong style="font-size:.84rem;">Antigravity / Cursor / Claude Desktop (<code>mcp_config.json</code>)</strong>
+    <pre id="mcp-json">{
+  "mcpServers": {
+    "scrylens": { "serverUrl": "${mcpUrl}" }
+  }
+}</pre>
+    <div class="row" style="margin-bottom:.75rem;">
+      <button type="button" data-copy-el="mcp-json">Copy Antigravity JSON</button>
+      <button type="button" data-copy-val='{"mcpServers":{"scrylens":{"url":"${mcpUrl}"}}}'>Copy Standard MCP JSON</button>
+      <button type="button" data-copy-val="claude mcp add --transport http scrylens ${mcpUrl}">Copy Claude Code CLI</button>
+    </div>
+    <p style="margin:0;font-size:.84rem;color:#9aa4b8;">Claude Code 1-liner: <code>claude mcp add --transport http scrylens ${mcpUrl}</code></p>
+  </div>
+
+  <div class="card">
+    <h2>3. Interactive MCP Apps Visual Widgets</h2>
+    <div class="grid">
+      <div class="feat"><strong>Cut → Add Swap Cards</strong>Side-by-side Scryfall art, MV/price deltas, oracle expand, Accept / Skip / Find Alternative actions.</div>
+      <div class="feat"><strong>ScryLens v4 Card Grid</strong>Live Match Focus steering, Why ScryLens picked this deckmates, DFC flip &amp; Similar lookup.</div>
+      <div class="feat"><strong>Deck Audit &amp; Cut Workbench</strong>Commander art, Bracket breakdown, mana curve, Self-Nonbos, LOO flex cuts &amp; Spellbook combos.</div>
+    </div>
   </div>
 
   <script>
-    const btnP = document.getElementById("copy-prompt");
-    const btnM = document.getElementById("copy-mcp");
-    if (btnP) btnP.addEventListener("click", () => { navigator.clipboard?.writeText(document.getElementById("oneliner")?.textContent || ""); });
-    if (btnM) btnM.addEventListener("click", () => { navigator.clipboard?.writeText(btnM.getAttribute("data-copy") || ""); });
+    function flash(btn) {
+      const orig = btn.textContent;
+      btn.classList.add("ok");
+      btn.textContent = "Copied ✓";
+      setTimeout(() => { btn.classList.remove("ok"); btn.textContent = orig; }, 1600);
+    }
+    document.querySelectorAll("[data-copy-el]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const txt = document.getElementById(btn.getAttribute("data-copy-el"))?.textContent || "";
+        navigator.clipboard?.writeText(txt).then(() => flash(btn));
+      });
+    });
+    document.querySelectorAll("[data-copy-val]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        navigator.clipboard?.writeText(btn.getAttribute("data-copy-val") || "").then(() => flash(btn));
+      });
+    });
   </script>
 </body>
 </html>`;
@@ -400,6 +521,7 @@ export async function handleHttpApiRequest(
         ...PUBLIC_CORS_HEADERS,
         "Content-Type": "text/plain; charset=utf-8",
         "Cache-Control": "public, max-age=300",
+        "X-Content-Type-Options": "nosniff",
       },
     });
   }
@@ -602,19 +724,166 @@ export async function handleHttpApiRequest(
       return jsonResp({ decklist: deckText, gaps, combos }, 200, "private, no-store");
     }
 
+    const deckOpts = opts.moxfieldUserAgent ? { moxfieldUserAgent: opts.moxfieldUserAgent } : undefined;
+
     if (path === "/api/gaps" && request.method === "POST") {
       const raw = await readBoundedJsonBody(request, MAX_JSON_BODY_BYTES);
       const body = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
-      const deckText = await resolveDeckInput(String(body.deck || ""), "deck");
+      const deckText = await resolveDeckInput(String(body.deck || ""), "deck", deckOpts);
       return jsonResp(await engine.gaps(deckText, waitUntil), 200, "private, no-store");
     }
 
     if (path === "/api/combos" && request.method === "POST") {
       const raw = await readBoundedJsonBody(request, MAX_JSON_BODY_BYTES);
       const body = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
-      const deckText = await resolveDeckInput(String(body.deck || ""), "deck");
+      const deckText = await resolveDeckInput(String(body.deck || ""), "deck", deckOpts);
       const limit = clampInt(Number(body.limit || 25), 25, 1, 60);
       return jsonResp(await engine.checkCombos(deckText, limit, waitUntil), 200, "private, no-store");
+    }
+
+    if (path === "/api/cuts" && request.method === "POST") {
+      const raw = await readBoundedJsonBody(request, MAX_JSON_BODY_BYTES);
+      const body = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+      const deckText = await resolveDeckInput(String(body.deck || ""), "deck", deckOpts);
+      const limit = clampInt(Number(body.limit || 12), 12, 1, 40);
+      return jsonResp(await engine.deckCuts(deckText, limit, waitUntil), 200, "private, no-store");
+    }
+
+    if (path === "/api/skeleton" && request.method === "POST") {
+      const raw = await readBoundedJsonBody(request, MAX_JSON_BODY_BYTES);
+      const body = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+      const commanders = asStringArray(body.commanders, 2);
+      if (!commanders || commanders.length === 0) {
+        return jsonResp({ error: "Provide `commanders`: array of 1-2 commander card names." }, 400);
+      }
+      const res = await engine.buildSkeleton(
+        {
+          commanders,
+          theme: typeof body.theme === "string" ? body.theme.slice(0, 120) : undefined,
+          budget_eur: typeof body.budget_eur === "number" && Number.isFinite(body.budget_eur) ? body.budget_eur : undefined,
+          no_gc: body.no_gc === undefined ? true : Boolean(body.no_gc),
+        },
+        waitUntil
+      );
+      return jsonResp(res, 200, "private, no-store");
+    }
+
+    if (path === "/api/upgrade" && request.method === "POST") {
+      const raw = await readBoundedJsonBody(request, MAX_JSON_BODY_BYTES);
+      const body = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+      const deckText = await resolveDeckInput(String(body.deck || ""), "deck", deckOpts);
+      const perGap = clampInt(Number(body.per_gap || 5), 5, 1, 10);
+      const topN = clampInt(Number(body.top || 10), 10, 1, 25);
+      const noGc = Boolean(body.no_gc);
+      const maxGc = typeof body.max_gc === "number" && Number.isFinite(body.max_gc) ? Math.max(0, Math.floor(body.max_gc)) : undefined;
+      const exclTwoCard = Boolean(body.exclude_two_card_combos);
+      const steerVal =
+        typeof body.tactical_steer === "number" && Number.isFinite(body.tactical_steer)
+          ? Math.max(-0.35, Math.min(0.75, body.tactical_steer))
+          : 0;
+      const [gapsRes, cutsRes, synRes, sleeperRes, newestRes] = await Promise.all([
+        engine.gaps(deckText, waitUntil),
+        engine.deckCuts(deckText, 10, waitUntil),
+        engine.discover(
+          {
+            for_deck_text: deckText,
+            no_gc: noGc,
+            max_gc: maxGc,
+            exclude_lands: true,
+            exclude_two_card_combos: exclTwoCard,
+            apply_deck_guardrails: true,
+            synergy_cfg_gamma: steerVal,
+            sort: "rrf",
+            top: topN,
+          },
+          waitUntil
+        ),
+        engine.discover(
+          {
+            for_deck_text: deckText,
+            no_gc: noGc,
+            max_gc: maxGc,
+            exclude_lands: true,
+            exclude_two_card_combos: exclTwoCard,
+            apply_deck_guardrails: true,
+            synergy_cfg_gamma: steerVal,
+            sort: "sleeper",
+            top: Math.min(perGap, 6),
+          },
+          waitUntil
+        ),
+        engine.discover(
+          {
+            for_deck_text: deckText,
+            no_gc: noGc,
+            max_gc: maxGc,
+            exclude_lands: true,
+            exclude_two_card_combos: exclTwoCard,
+            apply_deck_guardrails: true,
+            synergy_cfg_gamma: steerVal,
+            new_only: true,
+            sort: "newest",
+            top: Math.min(perGap, 6),
+          },
+          waitUntil
+        ),
+      ]);
+      const rawGaps = Array.isArray(gapsRes.gaps) ? (gapsRes.gaps as Record<string, unknown>[]) : [];
+      const gapUpgrades: Array<Record<string, unknown>> = [];
+      for (const g of rawGaps.slice(0, 4)) {
+        const q = g.query && typeof g.query === "object" ? (g.query as Record<string, unknown>) : null;
+        if (!q) continue;
+        try {
+          const gRes = await engine.discover(
+            {
+              for_deck_text: deckText,
+              tags: asStringArray(q.tags_all),
+              any_tags: normalizeAnyTags(q.any_tag_groups),
+              card_types: asStringArray(q.card_types),
+              mv_max: typeof q.mv_max === "number" ? q.mv_max : undefined,
+              no_gc: noGc,
+              max_gc: maxGc,
+              exclude_lands: Boolean(q.exclude_lands),
+              exclude_two_card_combos: exclTwoCard,
+              apply_deck_guardrails: true,
+              strict_structured: true,
+              synergy_cfg_gamma: steerVal,
+              sort: "rrf",
+              top: perGap,
+            },
+            waitUntil
+          );
+          const gTop = Array.isArray(gRes.top) ? (gRes.top as Record<string, unknown>[]) : [];
+          gapUpgrades.push({
+            id: g.id,
+            severity: g.severity,
+            summary: g.summary,
+            candidates: gTop.map((h) => slimHit(h, false)),
+          });
+        } catch {
+          // ignore
+        }
+      }
+      const synTop = Array.isArray(synRes.top) ? (synRes.top as Record<string, unknown>[]) : [];
+      const slTop = Array.isArray(sleeperRes.top) ? (sleeperRes.top as Record<string, unknown>[]) : [];
+      const newTop = Array.isArray(newestRes.top) ? (newestRes.top as Record<string, unknown>[]) : [];
+      return jsonResp(
+        {
+          commanders: gapsRes.commanders,
+          color_identity: gapsRes.color_identity,
+          bracket: gapsRes.bracket,
+          legality_issues: gapsRes.legality_issues,
+          composition: gapsRes.composition,
+          self_nonbos: cutsRes.self_nonbos,
+          top_cuts: cutsRes.top_cuts,
+          gap_upgrades: gapUpgrades,
+          synergy_picks: synTop.map((h) => slimHit(h, false)),
+          sleeper_picks: slTop.map((h) => slimHit(h, false)),
+          new_release_picks: newTop.map((h) => slimHit(h, false)),
+        },
+        200,
+        "private, no-store"
+      );
     }
 
     if (path === "/api/discover" && request.method === "POST") {
@@ -630,7 +899,7 @@ export async function handleHttpApiRequest(
           : typeof body.deck === "string"
             ? body.deck
             : undefined;
-      const forDeckText = forDeckRaw ? await resolveDeckInput(forDeckRaw, "for_deck") : undefined;
+      const forDeckText = forDeckRaw ? await resolveDeckInput(forDeckRaw, "for_deck", deckOpts) : undefined;
       const top = clampInt(Number(body.top || DEFAULT_TOP), DEFAULT_TOP, 1, MAX_TOP);
       const res = await engine.discover(
         {

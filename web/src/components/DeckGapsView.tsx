@@ -59,10 +59,12 @@ import {
   SaveCardButton,
   SimilarCardButton,
   ToneBadge,
+  usePreferredPrints,
   ViewModeToggle,
 } from "@/components/CardVisuals";
 import { ManaSymbols } from "@/components/ManaText";
 import { TokenCombobox, type ComboOption } from "@/components/TokenCombobox";
+import { resolveCardArt } from "@/lib/preferredPrints";
 import {
   cardKey,
   cardPriceValue,
@@ -72,12 +74,14 @@ import {
   formatCardPrice,
   formatCurrencyAmount,
   GAP_TITLES,
+  hypergeomAtLeast,
   ROLE_LABELS,
   ROLE_TARGETS,
   smallImageUrl,
 } from "@/lib/deckCodec";
 import {
   buildTcgplayerMassEntryUrl,
+  computeDeckDiff,
   type DeckDiffSummary,
   extractDeckCustomTags,
   formatCardmarketWants,
@@ -94,8 +98,10 @@ import type {
   ComboHit,
   CommittedDeck,
   Currency,
+  CutCandidate,
   DeckCardEntry,
   DeckCombosReport,
+  DeckCutsReport,
   GapQuerySpec,
   SiteManifest,
   TriageRecord,
@@ -111,6 +117,7 @@ interface DeckGapsViewProps {
   onDeckTextChange: (next: string) => void;
   committedDeck: CommittedDeck | null;
   deckCombos: DeckCombosReport | null;
+  deckCuts?: DeckCutsReport | null;
   savedCards: TriageRecord[];
   savedDecks: SavedDeckEntry[];
   activeDeckId: string | null;
@@ -123,7 +130,13 @@ interface DeckGapsViewProps {
   onAnalyze: () => Promise<string | null>;
   onLoadFile: (text: string, filename?: string, preferredTitle?: string) => Promise<string | null>;
   onLoadSample: () => Promise<void>;
+  onBuildFromCommander?: (
+    commanders: string[],
+    opts: { generateSkeleton: boolean; theme?: string; budgetEur?: number }
+  ) => Promise<void>;
+  onExploreAllCards?: () => void;
   onSelectSavedDeck: (entry: SavedDeckEntry) => Promise<void>;
+  onDuplicateSavedDeck?: (id: string) => void;
   onDeleteSavedDeck: (id: string) => void;
   onClearDeck: () => void;
   onOpenExport: () => void;
@@ -143,6 +156,8 @@ interface DeckGapsViewProps {
   onDeckDiscoveryShortcut: (sortMode: string, newOnly: boolean) => void;
   onDeckEdhrecShortcut: () => void;
   onDeckEdhrecTheme: (themeSlug: string) => void;
+  onFindCheaper?: (card: CardHit) => void;
+  onFindManaUpgrades?: (maxPriceEur: number | null) => void;
   onInspectRoleCards: (cards: string[], clickedIndex: number, trigger: HTMLElement | null) => void;
   onInspectCardHits: (cards: CardHit[], clickedIndex: number, trigger: HTMLElement | null) => void;
   getRecord: (name: string) => TriageRecord | undefined;
@@ -203,7 +218,16 @@ function formatCompactCount(n: number): string {
 
 type DeckSubTab = "overview" | "cards" | "combos";
 type GroupByMode = "type" | "tag" | "mv" | "color" | "none";
-type DeckSortMode = "mv_asc" | "mv_desc" | "name" | "edhrec" | "tag" | "price_desc" | "price_asc";
+type DeckSortMode =
+  | "mv_asc"
+  | "mv_desc"
+  | "name"
+  | "edhrec"
+  | "tag"
+  | "price_desc"
+  | "price_asc"
+  | "fit_asc"
+  | "fit_desc";
 type DeckCardView = "list" | "grid";
 
 const TAG_TO_EDHREC_THEME: Array<{ match: string[]; slug: string; label: string }> = [
@@ -236,6 +260,8 @@ const DECK_GROUP_OPTIONS: { value: GroupByMode; label: string }[] = [
 const DECK_SORT_OPTIONS: { value: DeckSortMode; label: string }[] = [
   { value: "mv_asc", label: "Mana Value ↑" },
   { value: "mv_desc", label: "Mana Value ↓" },
+  { value: "fit_asc", label: "ScryLens Fit ↑ (Cuts)" },
+  { value: "fit_desc", label: "ScryLens Fit ↓ (Core)" },
   { value: "name", label: "Name (A–Z)" },
   { value: "edhrec", label: "EDHREC Popularity" },
   { value: "tag", label: "Tag / Role" },
@@ -382,20 +408,37 @@ export function computeEffectiveBracket(
       (r) => !r.includes("combo check unavailable") && !r.includes("Fits estimated minimum Bracket 2")
     );
     if (deckCombos) {
-      const nTwo = deckCombos.two_card_present_count;
-      if (nTwo > 0) {
+      const trueTwoCard = deckCombos.present.filter(
+        (c) =>
+          c.n_cards === 2 &&
+          !c.has_template &&
+          c.combo_kind !== "synergy" &&
+          c.combo_kind !== "finite_burst"
+      );
+      const earlyTwo = trueTwoCard.filter((c) => c.bracket_tag !== "S" && c.bracket_tag !== "C");
+      const lateTwo = trueTwoCard.filter((c) => c.bracket_tag === "S" || c.bracket_tag === "C");
+      if (earlyTwo.length > 0) {
         level = Math.max(level, 4);
-        const examples = deckCombos.present
-          .filter((c) => c.n_cards === 2)
+        const examples = earlyTwo
           .slice(0, 2)
           .map((c) => `${c.cards.join(" + ")} (${c.result})`)
           .join("; ");
-        const extra = nTwo > 2 ? ` (+${nTwo - 2} more)` : "";
+        const extra = earlyTwo.length > 2 ? ` (+${earlyTwo.length - 2} more)` : "";
         cleaned.push(
-          `${nTwo} two-card Spellbook combo${nTwo === 1 ? "" : "s"} detected${examples ? ` (${examples}${extra})` : ""} — intentional two-card combos are Bracket 4+.`
+          `${earlyTwo.length} two-card Spellbook combo${earlyTwo.length === 1 ? "" : "s"} detected${examples ? ` (${examples}${extra})` : ""} — intentional two-card infinite/win combos are Bracket 4+.`
+        );
+      } else if (lateTwo.length > 0) {
+        level = Math.max(level, 3);
+        const examples = lateTwo
+          .slice(0, 2)
+          .map((c) => `${c.cards.join(" + ")} (${c.result})`)
+          .join("; ");
+        const extra = lateTwo.length > 2 ? ` (+${lateTwo.length - 2} more)` : "";
+        cleaned.push(
+          `${lateTwo.length} late-game two-card combo${lateTwo.length === 1 ? "" : "s"} detected${examples ? ` (${examples}${extra})` : ""} — allowed in Bracket 3 (Clash).`
         );
       } else {
-        cleaned.push("0 two-card combos detected in Commander Spellbook.");
+        cleaned.push("0 two-card infinite/win combos detected in Commander Spellbook.");
       }
       if (level === 2) {
         cleaned.push(
@@ -867,9 +910,11 @@ export function DeckGapsView({
   onDeckTextChange,
   committedDeck,
   deckCombos,
+  deckCuts,
   savedDecks,
   activeDeckId,
   engineReady,
+  manifest,
   combosLoading,
   combosError,
   hasCombosManifest,
@@ -877,7 +922,10 @@ export function DeckGapsView({
   onAnalyze,
   onLoadFile,
   onLoadSample,
+  onBuildFromCommander,
+  onExploreAllCards,
   onSelectSavedDeck,
+  onDuplicateSavedDeck,
   onDeleteSavedDeck,
   onClearDeck,
   onOpenExport,
@@ -894,6 +942,8 @@ export function DeckGapsView({
   onDeckDiscoveryShortcut,
   onDeckEdhrecShortcut,
   onDeckEdhrecTheme,
+  onFindCheaper,
+  onFindManaUpgrades,
   onInspectRoleCards,
   onInspectCardHits,
   getRecord,
@@ -910,6 +960,7 @@ export function DeckGapsView({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const preview = useCardPreview();
+  const preferredPrints = usePreferredPrints();
 
   const [expandedRole, setExpandedRole] = useState<string | null>(null);
   const [showAllOffColor, setShowAllOffColor] = useState(false);
@@ -917,6 +968,21 @@ export function DeckGapsView({
   const [comboTab, setComboTab] = useState<"present" | "conditional" | "one_card_away">("present");
   const [comboSort, setComboSort] = useState<ComboSortMode>("popularity");
   const [comboFilter, setComboFilter] = useState("");
+  const [sourceScope, setSourceScope] = useState<"lands" | "all">("lands");
+  const [compareDeckId, setCompareDeckId] = useState<string>("");
+  const [buildCmdr1, setBuildCmdr1] = useState("");
+  const [buildCmdr2, setBuildCmdr2] = useState("");
+  const [buildTheme, setBuildTheme] = useState("");
+  const [buildBudget, setBuildBudget] = useState("");
+  const [buildingSkeleton, setBuildingSkeleton] = useState(false);
+
+  const cutScoreByCard = useMemo(() => {
+    const map = new Map<string, CutCandidate>();
+    for (const s of deckCuts?.scores || []) {
+      map.set(cardKey(s.name), s);
+    }
+    return map;
+  }, [deckCuts]);
   const [importGuide, setImportGuide] = useState<ImportGuideId>("moxfield");
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [linkInput, setLinkInput] = useState("");
@@ -1113,6 +1179,16 @@ export function DeckGapsView({
         const pa = cardPriceValue(a.card, currency) ?? 999999;
         const pb = cardPriceValue(b.card, currency) ?? 999999;
         return pa - pb || a.card.name.localeCompare(b.card.name);
+      }
+      if (sortBy === "fit_asc") {
+        const fa = cutScoreByCard.get(cardKey(a.card.name))?.fit_percentile ?? 101;
+        const fb = cutScoreByCard.get(cardKey(b.card.name))?.fit_percentile ?? 101;
+        return fa - fb || a.card.name.localeCompare(b.card.name);
+      }
+      if (sortBy === "fit_desc") {
+        const fa = cutScoreByCard.get(cardKey(a.card.name))?.fit_percentile ?? -1;
+        const fb = cutScoreByCard.get(cardKey(b.card.name))?.fit_percentile ?? -1;
+        return fb - fa || a.card.name.localeCompare(b.card.name);
       }
       return a.card.cmc - b.card.cmc || a.card.name.localeCompare(b.card.name);
     };
@@ -1321,11 +1397,11 @@ export function DeckGapsView({
         <div className="relative flex-1">
           <Link2 className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
-            type="url"
+            type="text"
             value={linkInput}
             onChange={(e) => setLinkInput(e.target.value)}
-            placeholder="Import from link: https://archidekt.com/decks/… or ScryLens #deck=… share link"
-            aria-label="Import deck from Archidekt or ScryLens link"
+            placeholder="Import from link: archidekt.com/decks/…, scryfall.com/…/decks/…, or ScryLens #deck=…"
+            aria-label="Import deck from deck link or ScryLens share link"
             className="h-9 pl-9 pr-8 text-xs sm:text-sm"
           />
           {linkInput && (
@@ -1404,6 +1480,20 @@ export function DeckGapsView({
                   />
                 )}
               </button>
+              {onDuplicateSavedDeck && (
+                <button
+                  type="button"
+                  aria-label={`Duplicate saved deck ${d.title}`}
+                  title={`Duplicate "${d.title}" to test another variant`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDuplicateSavedDeck(d.id);
+                  }}
+                  className="py-1 pl-0.5 pr-1 text-muted-foreground/70 hover:text-foreground"
+                >
+                  <Copy className="size-3" />
+                </button>
+              )}
               <button
                 type="button"
                 aria-label={`Delete saved deck ${d.title}`}
@@ -1471,7 +1561,9 @@ export function DeckGapsView({
             </Badge>
             <Badge variant="secondary" className="gap-1 font-normal">
               <Zap className="size-3 text-amber-500" />
-              131k Spellbook Combos
+              {manifest?.combos?.n_variants
+                ? `${Math.round(manifest.combos.n_variants / 1000)}k+ Spellbook Combos`
+                : "130k+ Spellbook Combos"}
             </Badge>
             <Badge variant="secondary" className="font-normal">
               Dec 2026 Brackets
@@ -1480,9 +1572,116 @@ export function DeckGapsView({
               100% Local in Browser
             </Badge>
           </div>
+          {onExploreAllCards && (
+            <div className="pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!engineReady}
+                onClick={onExploreAllCards}
+                className="gap-1.5 text-xs"
+              >
+                <Search className="size-3.5 text-primary" />
+                Or search all {manifest?.n_cards ? manifest.n_cards.toLocaleString() : "32,650+"} Commander cards without a deck →
+              </Button>
+            </div>
+          )}
         </div>
 
         {savedDecksStrip}
+
+        {/* Build Around a Commander (zero-deck starter skeleton powered by ScryLens v4) */}
+        {onBuildFromCommander && (
+          <Card className="border-primary/25 bg-card/90">
+            <CardHeader className="pb-2.5">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <Crown className="size-4 text-amber-500" />
+                Build Around a Commander
+              </CardTitle>
+              <CardDescription className="text-xs">
+                Pick 1 or 2 commanders to start from scratch, or let ScryLens v4 generate a balanced 100-card starter skeleton in iterative waves.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-2.5">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <TokenCombobox
+                  value={buildCmdr1}
+                  onChange={setBuildCmdr1}
+                  fetchOptions={searchCommanders}
+                  separator=""
+                  placeholder="Primary Commander (e.g. The Second Doctor, Kaalia)…"
+                  ariaLabel="Primary Commander"
+                  inputClassName="h-9 text-xs"
+                />
+                <TokenCombobox
+                  value={buildCmdr2}
+                  onChange={setBuildCmdr2}
+                  fetchOptions={searchCommanders}
+                  separator=""
+                  placeholder="Optional Partner / Background / Companion…"
+                  ariaLabel="Partner or Background Commander"
+                  inputClassName="h-9 text-xs"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  value={buildTheme}
+                  onChange={(e) => setBuildTheme(e.target.value)}
+                  placeholder="Optional theme (e.g. tokens, wheels, lifegain)…"
+                  className="h-8 min-w-[180px] flex-1 text-xs"
+                />
+                <Input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={buildBudget}
+                  onChange={(e) => setBuildBudget(e.target.value)}
+                  placeholder={`Max ${currency === "usd" ? "$" : "€"}/card`}
+                  className="h-8 w-32 text-xs"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={!engineReady || buildingSkeleton || !buildCmdr1.trim()}
+                  onClick={async () => {
+                    const cmdrs = [buildCmdr1.trim(), buildCmdr2.trim()].filter(Boolean);
+                    if (!cmdrs.length) return;
+                    setBuildingSkeleton(true);
+                    try {
+                      const bNum = Number(buildBudget);
+                      await onBuildFromCommander(cmdrs, {
+                        generateSkeleton: true,
+                        theme: buildTheme.trim() || undefined,
+                        budgetEur: Number.isFinite(bNum) && bNum > 0 ? bNum : undefined,
+                      });
+                    } finally {
+                      setBuildingSkeleton(false);
+                    }
+                  }}
+                  className="h-8 gap-1.5 text-xs"
+                >
+                  {buildingSkeleton ? <Loader2 className="size-3.5 animate-spin" /> : <Wand2 className="size-3.5" />}
+                  Generate 100-Card Starter
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={!engineReady || buildingSkeleton || !buildCmdr1.trim()}
+                  onClick={async () => {
+                    const cmdrs = [buildCmdr1.trim(), buildCmdr2.trim()].filter(Boolean);
+                    if (!cmdrs.length) return;
+                    await onBuildFromCommander(cmdrs, { generateSkeleton: false });
+                  }}
+                  className="h-8 text-xs"
+                >
+                  Start Empty (1/100)
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        )}
 
         <Card
           onDragOver={(e) => {
@@ -1707,7 +1906,15 @@ export function DeckGapsView({
               >
                 {importingUrl ? "Importing…" : detectedUrl?.canDirectImport ? "Import & Update" : "Update Deck"}
               </Button>
-              <Button type="button" variant="ghost" size="sm" onClick={() => setEditorOpen(false)}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  if (committedDeck) onDeckTextChange(committedDeck.text);
+                  setEditorOpen(false);
+                }}
+              >
                 Cancel
               </Button>
               <Button
@@ -1737,7 +1944,9 @@ export function DeckGapsView({
             <div className="flex items-start gap-3.5">
               {deckCards && deckCards.commanders.length > 0 && (
                 <div className="flex shrink-0 -space-x-4">
-                  {deckCards.commanders.map((cmdr, i) => (
+                  {deckCards.commanders.map((cmdr, i) => {
+                    const cmdrArt = resolveCardArt(cmdr, preferredPrints).front;
+                    return (
                     <button
                       key={cmdr.name}
                       type="button"
@@ -1747,7 +1956,7 @@ export function DeckGapsView({
                       }}
                       onPointerEnter={(e) => {
                         if (e.pointerType !== "touch") {
-                          preview?.showPreview(cmdr.name, e.currentTarget.getBoundingClientRect(), cmdr.image_url);
+                          preview?.showPreview(cmdr.name, e.currentTarget.getBoundingClientRect(), cmdrArt);
                         }
                       }}
                       onPointerLeave={() => preview?.hidePreview()}
@@ -1755,7 +1964,7 @@ export function DeckGapsView({
                       className="mtg-card-radius relative aspect-[488/680] w-16 overflow-hidden border border-border/80 bg-[#14110f] shadow-md transition-transform hover:z-10 hover:scale-105 sm:w-[74px]"
                     >
                       <CardArtworkImg
-                        src={cmdr.image_url ? smallImageUrl(cmdr.image_url) || cmdr.image_url : null}
+                        src={cmdrArt ? smallImageUrl(cmdrArt) || cmdrArt : null}
                         alt={cmdr.name}
                         loading="eager"
                         imgClassName="h-full w-full scale-[1.015] object-cover"
@@ -1766,7 +1975,8 @@ export function DeckGapsView({
                         }
                       />
                     </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -1923,7 +2133,7 @@ export function DeckGapsView({
               </div>
               <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
                 <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Avg Mana Cost</p>
-                <p className="mt-0.5 text-lg font-bold text-foreground">{rep.composition.avg_mv_nonland}</p>
+                <p className="mt-0.5 text-lg font-bold text-foreground">{rep.composition.avg_mv_nonland.toFixed(2)}</p>
                 <p className="text-xs text-muted-foreground">nonland spells</p>
               </div>
               <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
@@ -2291,155 +2501,440 @@ export function DeckGapsView({
             </CardContent>
           </Card>
 
-          {/* Mana Curve + Color Breakdown */}
+          {/* Mana Curve + Color Breakdown + Mana Base Health & Hypergeometric Odds */}
           <Card>
-            <CardContent className="grid grid-cols-1 gap-6 p-5 md:grid-cols-[1.4fr_1fr]">
-              <div>
-                <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  Mana Curve (Nonland Cards)
-                </p>
-                <div className="flex h-28 items-end gap-3">
-                  {(["0-1", "2", "3", "4", "5", "6+"] as const).map((bucket) => {
-                    const cnt = rep.composition.curve[bucket] || 0;
-                    const maxC = Math.max(
-                      1,
-                      ...["0-1", "2", "3", "4", "5", "6+"].map((b) => rep.composition.curve[b] || 0)
-                    );
-                    const px = Math.max(6, Math.round((cnt / maxC) * 76));
-                    return (
-                      <div key={bucket} className="flex flex-1 flex-col items-center gap-1.5">
-                        <span className="text-xs font-semibold text-foreground">{cnt}</span>
-                        <div className="w-full max-w-11 rounded-t-md bg-primary/85" style={{ height: `${px}px` }} />
-                        <span className="text-xs text-muted-foreground">{bucket}</span>
-                      </div>
-                    );
-                  })}
+            <CardContent className="space-y-5 p-5">
+              <div className="grid grid-cols-1 gap-6 md:grid-cols-[1.35fr_1fr]">
+                <div>
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      Mana Curve (Click bar to inspect)
+                    </p>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      Avg {rep.composition.avg_mv_nonland.toFixed(2)} MV
+                    </span>
+                  </div>
+                  <div className="flex h-28 items-end gap-3">
+                    {(["0-1", "2", "3", "4", "5", "6+"] as const).map((bucket) => {
+                      const cnt = rep.composition.curve[bucket] || 0;
+                      const maxC = Math.max(
+                        1,
+                        ...["0-1", "2", "3", "4", "5", "6+"].map((b) => rep.composition.curve[b] || 0)
+                      );
+                      const px = Math.max(6, Math.round((cnt / maxC) * 76));
+                      return (
+                        <button
+                          key={bucket}
+                          type="button"
+                          onClick={() => {
+                            setGroupBy("mv");
+                            setCardFilter("");
+                            onSectionChange("cards");
+                          }}
+                          title={`Inspect ${cnt} card${cnt === 1 ? "" : "s"} at ${bucket} MV in Decklist`}
+                          className="group flex flex-1 flex-col items-center gap-1.5 rounded-md px-0.5 py-0.5 transition-colors hover:bg-muted/60"
+                        >
+                          <span className="text-xs font-semibold text-foreground">{cnt}</span>
+                          <div
+                            className="w-full max-w-11 rounded-t-md bg-primary/85 transition-colors group-hover:bg-primary"
+                            style={{ height: `${px}px` }}
+                          />
+                          <span className="text-xs text-muted-foreground">{bucket}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
 
-              <div>
-                {(() => {
-                  const pipsMap = rep.composition.mana_pips || {};
-                  const srcMap = rep.composition.mana_sources || {};
-                  const activeColors = (["W", "U", "B", "R", "G"] as const).filter(
-                    (c) =>
-                      (pipsMap[c] || 0) > 0 ||
-                      (srcMap[c] || 0) > 0 ||
-                      (rep.composition.color_counts[c] || 0) > 0 ||
-                      rep.color_identity.includes(c)
-                  );
-                  const totalPips = activeColors.reduce((s, c) => s + (pipsMap[c] || 0), 0);
-                  const totalSrc = activeColors.reduce((s, c) => s + (srcMap[c] || 0), 0);
-                  const hasDualMana = totalPips > 0 && totalSrc > 0;
+                <div>
+                  {(() => {
+                    const pipsMap = rep.composition.mana_pips || {};
+                    const allSrcMap = rep.composition.mana_sources || {};
+                    const landSrcMap = rep.composition.land_sources || allSrcMap;
+                    const srcMap = sourceScope === "lands" && rep.composition.land_sources ? landSrcMap : allSrcMap;
+                    const activeColors = (["W", "U", "B", "R", "G"] as const).filter(
+                      (c) =>
+                        (pipsMap[c] || 0) > 0 ||
+                        (allSrcMap[c] || 0) > 0 ||
+                        (rep.composition.color_counts[c] || 0) > 0 ||
+                        rep.color_identity.includes(c)
+                    );
+                    const totalPips = activeColors.reduce((s, c) => s + (pipsMap[c] || 0), 0);
+                    const totalSrc = activeColors.reduce((s, c) => s + (srcMap[c] || 0), 0);
+                    const hasDualMana = totalPips > 0 && totalSrc > 0;
 
-                  if (!hasDualMana) {
-                    const maxCol = Math.max(1, ...activeColors.map((k) => rep.composition.color_counts[k] || 0));
+                    if (!hasDualMana) {
+                      const maxCol = Math.max(1, ...activeColors.map((k) => rep.composition.color_counts[k] || 0));
+                      return (
+                        <>
+                          <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                            Color Balance (Nonland Cards)
+                          </p>
+                          <div className="space-y-2.5">
+                            {activeColors.map((c) => {
+                              const cnt = rep.composition.color_counts[c] || 0;
+                              const pct = Math.round((cnt / maxCol) * 100);
+                              return (
+                                <div key={c} className="grid grid-cols-[72px_1fr_32px] items-center gap-2 text-xs">
+                                  <span className="flex items-center gap-1.5 font-medium text-foreground">
+                                    <ManaSymbols text={`{${c}}`} />
+                                    <span>{COLOR_NAMES[c]}</span>
+                                  </span>
+                                  <div className="h-2.5 overflow-hidden rounded-full bg-muted">
+                                    <div className={cn("h-full rounded-full", COLOR_BAR_CLS[c])} style={{ width: `${pct}%` }} />
+                                  </div>
+                                  <span className="text-right font-mono text-muted-foreground">{cnt}</span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </>
+                      );
+                    }
+
+                    const maxPct = Math.max(
+                      1,
+                      ...activeColors.flatMap((c) => [
+                        Math.round(((pipsMap[c] || 0) / totalPips) * 100),
+                        Math.round(((srcMap[c] || 0) / totalSrc) * 100),
+                      ])
+                    );
+
                     return (
                       <>
-                        <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                          Color Balance (Nonland Cards)
-                        </p>
+                        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                            Mana Pips vs. Sources
+                          </p>
+                          {rep.composition.land_sources && (
+                            <div className="inline-flex rounded-md border bg-muted/40 p-0.5 text-[10px]">
+                              <button
+                                type="button"
+                                onClick={() => setSourceScope("lands")}
+                                className={cn(
+                                  "rounded px-1.5 py-0.5 font-medium transition-colors",
+                                  sourceScope === "lands" ? "bg-background text-foreground shadow-2xs" : "text-muted-foreground"
+                                )}
+                              >
+                                Lands Only
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSourceScope("all")}
+                                className={cn(
+                                  "rounded px-1.5 py-0.5 font-medium transition-colors",
+                                  sourceScope === "all" ? "bg-background text-foreground shadow-2xs" : "text-muted-foreground"
+                                )}
+                              >
+                                + Rocks/Dorks
+                              </button>
+                            </div>
+                          )}
+                        </div>
                         <div className="space-y-2.5">
                           {activeColors.map((c) => {
-                            const cnt = rep.composition.color_counts[c] || 0;
-                            const pct = Math.round((cnt / maxCol) * 100);
+                            const pCnt = pipsMap[c] || 0;
+                            const sCnt = srcMap[c] || 0;
+                            const pipPct = Math.round((pCnt / totalPips) * 100);
+                            const srcPct = Math.round((sCnt / totalSrc) * 100);
+                            const pipW = Math.round((pipPct / maxPct) * 100);
+                            const srcW = Math.round((srcPct / maxPct) * 100);
+                            const starved = totalPips >= 8 && totalSrc >= 5 && (pipPct - srcPct >= 10 || (pCnt >= 10 && sCnt < 12));
                             return (
-                              <div key={c} className="grid grid-cols-[72px_1fr_32px] items-center gap-2 text-xs">
+                              <div
+                                key={c}
+                                title={`${COLOR_NAMES[c]}: ${pCnt} spell mana pips (${pipPct}%) vs ${sCnt} ${sourceScope === "lands" ? "land" : "total"} mana sources (${srcPct}%)`}
+                                className="grid grid-cols-[84px_1fr_76px] items-center gap-2 text-xs"
+                              >
                                 <span className="flex items-center gap-1.5 font-medium text-foreground">
                                   <ManaSymbols text={`{${c}}`} />
                                   <span>{COLOR_NAMES[c]}</span>
+                                  {starved && (
+                                    <ToneBadge tone="amber" className="px-1 py-0 text-[9px]">
+                                      Low
+                                    </ToneBadge>
+                                  )}
                                 </span>
-                                <div className="h-2.5 overflow-hidden rounded-full bg-muted">
-                                  <div className={cn("h-full rounded-full", COLOR_BAR_CLS[c])} style={{ width: `${pct}%` }} />
+                                <div className="space-y-1">
+                                  <div className="h-2 overflow-hidden rounded-full bg-muted">
+                                    <div
+                                      className={cn("h-full rounded-full", COLOR_BAR_CLS[c])}
+                                      style={{ width: `${pipW}%` }}
+                                    />
+                                  </div>
+                                  <div className="h-1.5 overflow-hidden rounded-full bg-muted/70">
+                                    <div
+                                      className={cn("h-full rounded-full opacity-55", COLOR_BAR_CLS[c])}
+                                      style={{ width: `${srcW}%` }}
+                                    />
+                                  </div>
                                 </div>
-                                <span className="text-right font-mono text-muted-foreground">{cnt}</span>
+                                <div className="text-right font-mono text-[11px] leading-tight">
+                                  <div className="text-foreground">{pipPct}%</div>
+                                  <div className={cn("text-[10px]", starved ? "font-semibold text-amber-600 dark:text-amber-400" : "text-muted-foreground")}>
+                                    {sCnt} {sourceScope === "lands" ? "L" : "src"} ({srcPct}%)
+                                  </div>
+                                </div>
                               </div>
                             );
                           })}
                         </div>
                       </>
                     );
-                  }
+                  })()}
+                </div>
+              </div>
 
-                  const maxPct = Math.max(
-                    1,
-                    ...activeColors.flatMap((c) => [
-                      Math.round(((pipsMap[c] || 0) / totalPips) * 100),
-                      Math.round(((srcMap[c] || 0) / totalSrc) * 100),
-                    ])
-                  );
-
-                  return (
-                    <>
-                      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                        <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                          Mana Pips vs. Sources
-                        </p>
-                        <div className="flex items-center gap-2.5 text-[10px] text-muted-foreground">
-                          <span className="inline-flex items-center gap-1">
-                            <span className="size-2 rounded-full bg-foreground/80" />
-                            Pips ({totalPips})
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            <span className="size-2 rounded-full bg-foreground/30" />
-                            Sources
-                          </span>
+              {/* Mana Base Speed + Hypergeometric Opening-Hand Odds + Budget Land Upgrader */}
+              {(() => {
+                const libN = Math.max(7, rep.composition.total - rep.commanders.length);
+                const effLands = rep.composition.lands + rep.composition.mdfc_lands;
+                const rampCnt = rep.role_counts.ramp || 0;
+                const drawCnt = rep.role_counts.draw_engine || 0;
+                const p2In7 = Math.round(hypergeomAtLeast(libN, effLands, 7, 2) * 100);
+                const p3ByT3 = Math.round(hypergeomAtLeast(libN, effLands, 10, 3) * 100);
+                const pRampT2 = Math.round(hypergeomAtLeast(libN, rampCnt, 9, 1) * 100);
+                const pDrawT3 = Math.round(hypergeomAtLeast(libN, drawCnt, 10, 1) * 100);
+                const unt = rep.composition.untapped_lands ?? 0;
+                const cond = rep.composition.conditional_lands ?? 0;
+                const tap = rep.composition.always_tapped_lands ?? 0;
+                const hasEtb = unt + cond + tap > 0;
+                return (
+                  <div className="space-y-3 border-t pt-4">
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <div className="rounded-md border bg-muted/25 px-2.5 py-2 text-xs">
+                        <div className="text-[10px] uppercase tracking-wider text-muted-foreground">≥2 Lands in 7</div>
+                        <div className={cn("font-mono text-sm font-bold", p2In7 >= 78 ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400")}>
+                          {p2In7}%
                         </div>
                       </div>
-                      <div className="space-y-2.5">
-                        {activeColors.map((c) => {
-                          const pCnt = pipsMap[c] || 0;
-                          const sCnt = srcMap[c] || 0;
-                          const pipPct = Math.round((pCnt / totalPips) * 100);
-                          const srcPct = Math.round((sCnt / totalSrc) * 100);
-                          const pipW = Math.round((pipPct / maxPct) * 100);
-                          const srcW = Math.round((srcPct / maxPct) * 100);
-                          const starved = totalPips >= 8 && totalSrc >= 5 && pipPct - srcPct >= 10;
-                          return (
-                            <div
-                              key={c}
-                              title={`${COLOR_NAMES[c]}: ${pCnt} spell mana pips (${pipPct}%) vs ${sCnt} mana sources (${srcPct}%)`}
-                              className="grid grid-cols-[84px_1fr_76px] items-center gap-2 text-xs"
-                            >
-                              <span className="flex items-center gap-1.5 font-medium text-foreground">
-                                <ManaSymbols text={`{${c}}`} />
-                                <span>{COLOR_NAMES[c]}</span>
-                                {starved && (
-                                  <ToneBadge tone="amber" className="px-1 py-0 text-[9px]">
-                                    Low
-                                  </ToneBadge>
-                                )}
-                              </span>
-                              <div className="space-y-1">
-                                <div className="h-2 overflow-hidden rounded-full bg-muted">
-                                  <div
-                                    className={cn("h-full rounded-full", COLOR_BAR_CLS[c])}
-                                    style={{ width: `${pipW}%` }}
-                                  />
-                                </div>
-                                <div className="h-1.5 overflow-hidden rounded-full bg-muted/70">
-                                  <div
-                                    className={cn("h-full rounded-full opacity-55", COLOR_BAR_CLS[c])}
-                                    style={{ width: `${srcW}%` }}
-                                  />
-                                </div>
-                              </div>
-                              <div className="text-right font-mono text-[11px] leading-tight">
-                                <div className="text-foreground">{pipPct}%</div>
-                                <div className={cn("text-[10px]", starved ? "font-semibold text-amber-600 dark:text-amber-400" : "text-muted-foreground")}>
-                                  {sCnt} src ({srcPct}%)
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
+                      <div className="rounded-md border bg-muted/25 px-2.5 py-2 text-xs">
+                        <div className="text-[10px] uppercase tracking-wider text-muted-foreground">≥3 Lands by T3</div>
+                        <div className={cn("font-mono text-sm font-bold", p3ByT3 >= 72 ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400")}>
+                          {p3ByT3}%
+                        </div>
                       </div>
-                    </>
-                  );
-                })()}
-              </div>
+                      <div className="rounded-md border bg-muted/25 px-2.5 py-2 text-xs">
+                        <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Ramp by T2</div>
+                        <div className="font-mono text-sm font-bold text-foreground">{pRampT2}%</div>
+                      </div>
+                      <div className="rounded-md border bg-muted/25 px-2.5 py-2 text-xs">
+                        <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Draw by T3</div>
+                        <div className="font-mono text-sm font-bold text-foreground">{pDrawT3}%</div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      {hasEtb ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium text-muted-foreground">Land Speed:</span>
+                          <ToneBadge tone="emerald" className="px-2 py-0.5 text-[11px]">{unt} Untapped</ToneBadge>
+                          <ToneBadge tone="sky" className="px-2 py-0.5 text-[11px]">{cond} Conditional</ToneBadge>
+                          <ToneBadge tone={tap >= 10 ? "amber" : "neutral"} className="px-2 py-0.5 text-[11px]">
+                            {tap} Always Tapped
+                          </ToneBadge>
+                        </div>
+                      ) : (
+                        <div />
+                      )}
+                      {onFindManaUpgrades && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-muted-foreground">Upgrade Lands:</span>
+                          <Button type="button" variant="outline" size="xs" onClick={() => onFindManaUpgrades(2)} className="h-6 px-2 text-[11px]">
+                            ≤{currency === "usd" ? "$2" : "€2"}
+                          </Button>
+                          <Button type="button" variant="outline" size="xs" onClick={() => onFindManaUpgrades(10)} className="h-6 px-2 text-[11px]">
+                            ≤{currency === "usd" ? "$10" : "€10"}
+                          </Button>
+                          <Button type="button" variant="outline" size="xs" onClick={() => onFindManaUpgrades(null)} className="h-6 px-2 text-[11px]">
+                            All Untapped
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
             </CardContent>
           </Card>
+
+          {/* Card Type Breakdown, Top Expensive Cards (Budgetify) & Tokens Needed Checklist */}
+          {(() => {
+            const typeCounts = rep.composition.type_counts || {};
+            const typeEntries = Object.entries(typeCounts).sort((a, b) => b[1] - a[1]);
+            const expensiveCards = (deckCards?.mainboard || [])
+              .map((e) => ({ card: e.card, price: cardPriceValue(e.card, currency) || 0 }))
+              .filter((x) => x.price > 0)
+              .sort((a, b) => b.price - a.price)
+              .slice(0, 5);
+            const totalDeckPrice =
+              currency === "usd" ? rep.composition.total_price_usd || 0 : rep.composition.total_price_eur || 0;
+            const tokensNeeded = rep.composition.tokens_needed || [];
+            if (typeEntries.length === 0 && expensiveCards.length === 0 && tokensNeeded.length === 0) return null;
+            return (
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                {typeEntries.length > 0 && (
+                  <Card>
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-sm">Card Type Breakdown</CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-1.5 text-xs">
+                      {typeEntries.map(([label, cnt]) => {
+                        const plural =
+                          label === "Sorcery" ? "Sorceries" : `${label}s`;
+                        return (
+                          <div key={label} className="flex items-center justify-between">
+                            <span className="text-muted-foreground">{plural}</span>
+                            <span className="font-mono font-semibold text-foreground">{cnt}</span>
+                          </div>
+                        );
+                      })}
+                      {(typeCounts.Instant || 0) + (typeCounts.Sorcery || 0) > 0 && (
+                        <p className="border-t pt-1.5 text-[11px] text-muted-foreground">
+                          Speed split: <strong>{typeCounts.Instant || 0}</strong> Instants vs{" "}
+                          <strong>{typeCounts.Sorcery || 0}</strong> Sorceries
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+                )}
+
+                {expensiveCards.length > 0 && (
+                  <Card>
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-sm">Most Expensive Cards</CardTitle>
+                      {totalDeckPrice > 0 && (
+                        <CardDescription className="text-[11px]">
+                          Top 5 account for{" "}
+                          {Math.round(
+                            (expensiveCards.reduce((s, x) => s + x.price, 0) / totalDeckPrice) * 100
+                          )}
+                          % of deck cost
+                        </CardDescription>
+                      )}
+                    </CardHeader>
+                    <CardContent className="space-y-1.5 text-xs">
+                      {expensiveCards.map(({ card, price }) => (
+                        <div key={card.name} className="flex items-center justify-between gap-2">
+                          <CardName
+                            name={card.name}
+                            imageUrl={card.image_url}
+                            onInspect={() => onInspectCardHits([card], 0, null)}
+                            className="truncate font-medium text-foreground"
+                          />
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <span className="font-mono text-muted-foreground">
+                              {formatCurrencyAmount(price, currency)}
+                            </span>
+                            {onFindCheaper && price >= 3 && (
+                              <button
+                                type="button"
+                                onClick={() => onFindCheaper(card)}
+                                className="rounded border px-1.5 py-0.5 text-[10px] text-primary hover:bg-accent"
+                              >
+                                Cheaper
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </CardContent>
+                  </Card>
+                )}
+
+                <Card>
+                  <CardHeader className="pb-2">
+                    <CardTitle className="text-sm">
+                      Tokens Needed ({tokensNeeded.length})
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="text-xs">
+                    {tokensNeeded.length === 0 ? (
+                      <p className="text-muted-foreground">No token-creating effects detected in this deck.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {tokensNeeded.slice(0, 14).map((tok) => (
+                          <Badge key={tok} variant="secondary" className="text-[11px] font-normal">
+                            {tok}
+                          </Badge>
+                        ))}
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </div>
+            );
+          })()}
+
+          {/* Compare Against Another Saved Deck (when >=2 decks saved) */}
+          {savedDecks.length >= 2 && committedDeck && (
+            <Card>
+              <CardHeader className="pb-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <CardTitle className="flex items-center gap-2 text-sm">
+                    <GitCompareArrows className="size-4 text-primary" />
+                    Compare With Another Saved Deck
+                  </CardTitle>
+                  <Select value={compareDeckId || "__none__"} onValueChange={(v) => setCompareDeckId(v === "__none__" ? "" : v)}>
+                    <SelectTrigger className="h-8 w-64 text-xs">
+                      <SelectValue placeholder="Choose a saved deck to diff…" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__none__">Select deck to compare…</SelectItem>
+                      {savedDecks
+                        .filter((d) => d.id !== activeDeckId)
+                        .map((d) => (
+                          <SelectItem key={d.id} value={d.id}>
+                            {d.title} ({d.cardCount})
+                          </SelectItem>
+                        ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </CardHeader>
+              {compareDeckId && (() => {
+                const other = savedDecks.find((d) => d.id === compareDeckId);
+                if (!other) return null;
+                const d = computeDeckDiff(other.text, committedDeck.text);
+                return (
+                  <CardContent className="grid grid-cols-1 gap-3 border-t pt-3 text-xs sm:grid-cols-2">
+                    <div>
+                      <div className="mb-1 font-semibold text-emerald-700 dark:text-emerald-400">
+                        Only in Current Deck (+{d.totalAdded})
+                      </div>
+                      <div className="flex max-h-40 flex-wrap gap-1 overflow-y-auto">
+                        {d.added.length === 0 ? (
+                          <span className="text-muted-foreground">None</span>
+                        ) : (
+                          d.added.map((a) => (
+                            <Badge key={a.name} variant="outline" className="text-[11px] font-normal">
+                              +{a.qty} {a.name}
+                            </Badge>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="mb-1 font-semibold text-rose-700 dark:text-rose-400">
+                        Only in &ldquo;{other.title}&rdquo; (-{d.totalRemoved})
+                      </div>
+                      <div className="flex max-h-40 flex-wrap gap-1 overflow-y-auto">
+                        {d.removed.length === 0 ? (
+                          <span className="text-muted-foreground">None</span>
+                        ) : (
+                          d.removed.map((r) => (
+                            <Badge key={r.name} variant="outline" className="text-[11px] font-normal">
+                              -{r.qty} {r.name}
+                            </Badge>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  </CardContent>
+                );
+              })()}
+            </Card>
+          )}
 
           {/* Deck Health: Core Commander Pillars */}
           <Card>
@@ -2566,6 +3061,85 @@ export function DeckGapsView({
               )}
             </CardContent>
           </Card>
+
+          {/* ScryLens v4 Potential Cuts & Incumbent Self-Nonbos */}
+          {deckCuts && (deckCuts.self_nonbos.length > 0 || deckCuts.top_cuts.length > 0) && (
+            <Card>
+              <CardHeader className="pb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <Sparkles className="size-4 text-primary" />
+                      What to Cut? — ScryLens v4 Audit
+                    </CardTitle>
+                    <CardDescription className="text-xs">
+                      Leave-One-Out whole-deck synergy fit &amp; incumbent guardrail self-audit (protects combo pieces, sole fundamentals, and high-distinctiveness spice).
+                    </CardDescription>
+                  </div>
+                  {deckCuts.self_nonbo_count > 0 && (
+                    <ToneBadge tone="amber" className="gap-1 text-xs">
+                      <AlertTriangle className="size-3" />
+                      {deckCuts.self_nonbo_count} Self-Nonbo{deckCuts.self_nonbo_count === 1 ? "" : "s"}
+                    </ToneBadge>
+                  )}
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-2">
+                <div className="divide-y divide-border rounded-lg border">
+                  {deckCuts.top_cuts.slice(0, 6).map((cut) => (
+                    <div key={cut.name} className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2 text-xs">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <CardName
+                            name={cut.name}
+                            onInspect={() => onInspectRoleCards([cut.name], 0, null)}
+                            className="font-semibold text-foreground"
+                          />
+                          {cut.mana_cost && <ManaSymbols text={cut.mana_cost} className="text-xs" />}
+                          {cut.classification === "self_nonbo" ? (
+                            <ToneBadge tone="amber" className="px-1.5 py-0 text-[10px]">
+                              Self-Nonbo
+                            </ToneBadge>
+                          ) : cut.classification === "spice" ? (
+                            <ToneBadge tone="violet" className="px-1.5 py-0 text-[10px]">
+                              Unique Spice
+                            </ToneBadge>
+                          ) : (
+                            <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">
+                              Fit {Math.round(cut.fit_percentile)}%
+                            </Badge>
+                          )}
+                        </div>
+                        {cut.reasons && cut.reasons.length > 0 && (
+                          <p className="text-[11px] text-muted-foreground">{cut.reasons.slice(0, 2).join(" · ")}</p>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => onSimilar(cut.name)}
+                          className="h-7 px-2 text-[11px]"
+                        >
+                          Similar
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => onRemoveCardFromDeck(cut.name)}
+                          className="h-7 border-rose-500/40 px-2 text-[11px] text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+                        >
+                          Cut
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          )}
 
           {/* Suggestions & Upgrade Paths */}
           <Card>
@@ -2731,6 +3305,7 @@ export function DeckGapsView({
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                   <Input
                     type="search"
+                    data-deck-filter="cards"
                     value={cardFilter}
                     onChange={(e) => setCardFilter(e.target.value)}
                     placeholder="Filter deck by name or tag…"
@@ -2815,9 +3390,9 @@ export function DeckGapsView({
               No cards in this deck matched &ldquo;{cardFilter}&rdquo;.
             </Card>
           ) : deckCardView === "list" ? (
-            <div className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3 2xl:columns-4">
+            <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
               {groupedDeckSections.sections.map((sec) => (
-                <Card key={sec.title} className="break-inside-avoid">
+                <Card key={sec.title}>
                   <CardHeader className="flex flex-row items-center justify-between space-y-0 px-4 py-2.5">
                     <CardTitle className="text-sm font-semibold">{sec.title}</CardTitle>
                     <Badge variant="secondary" className="font-mono text-[11px]">
@@ -2897,6 +3472,29 @@ export function DeckGapsView({
                                   #{customTag}
                                 </CardSignalBadge>
                               )}
+                              {(() => {
+                                const cs = !isCmdr ? cutScoreByCard.get(cardKey(entry.card.name)) : undefined;
+                                if (!cs) return null;
+                                if (cs.classification === "self_nonbo") {
+                                  return (
+                                    <ToneBadge
+                                      tone="amber"
+                                      title={cs.self_warnings?.join(" · ")}
+                                      className="px-1 py-0 text-[9px]"
+                                    >
+                                      Nonbo
+                                    </ToneBadge>
+                                  );
+                                }
+                                if (sortBy === "fit_asc" || sortBy === "fit_desc") {
+                                  return (
+                                    <Badge variant="outline" className="px-1 py-0 font-mono text-[9px] text-muted-foreground">
+                                      {Math.round(cs.fit_percentile)}%
+                                    </Badge>
+                                  );
+                                }
+                                return null;
+                              })()}
                             </button>
 
                             <div className="flex shrink-0 items-center gap-2 transition-opacity group-hover:opacity-0 group-has-[:focus-visible]:opacity-0">
@@ -2911,8 +3509,8 @@ export function DeckGapsView({
                               <ManaSymbols text={entry.card.mana_cost} className="shrink-0 text-xs" />
                             </div>
 
-                            {/* Unified labeled row action buttons (Similar, Save, Tag, Remove) — clear plain-English labels */}
-                            <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md border border-border/70 bg-card/95 px-1 py-0.5 opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-has-[[data-state=open]]:pointer-events-auto group-has-[[data-state=open]]:opacity-100">
+                            {/* Unified labeled row action buttons (Similar, Save, Tag, Remove) — visible on hover/focus/touch */}
+                            <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md border border-border/70 bg-card/95 px-1 py-0.5 opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-has-[[data-state=open]]:pointer-events-auto group-has-[[data-state=open]]:opacity-100 [@media(pointer:coarse)]:pointer-events-auto [@media(pointer:coarse)]:static [@media(pointer:coarse)]:translate-y-0 [@media(pointer:coarse)]:opacity-100">
                               <SimilarCardButton
                                 cardName={entry.card.name}
                                 onSimilar={(name) => {
@@ -2934,6 +3532,21 @@ export function DeckGapsView({
                                   onSetTag={onSetCardTag}
                                   onOpenStart={() => preview?.hidePreview()}
                                 />
+                              )}
+                              {!isCmdr && (entry.card.type_line.includes("Basic Land") || entry.qty > 1) && (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  title={`Add another copy of ${entry.card.name}`}
+                                  onClick={() => {
+                                    preview?.hidePreview();
+                                    onAddCardToDeck(entry.card, 1);
+                                  }}
+                                  className="size-6 text-emerald-600 hover:bg-emerald-500/15 dark:text-emerald-400"
+                                >
+                                  <Plus className="size-3" />
+                                </Button>
                               )}
                               <DeckToggleButton
                                 card={entry.card}
@@ -3150,6 +3763,7 @@ export function DeckGapsView({
                             <Search className="pointer-events-none absolute left-2 top-1/2 size-3 -translate-y-1/2 text-muted-foreground" />
                             <Input
                               type="search"
+                              data-deck-filter="combos"
                               value={comboFilter}
                               onChange={(e) => setComboFilter(e.target.value)}
                               placeholder="Filter card or result…"
@@ -3230,6 +3844,21 @@ export function DeckGapsView({
                               })}
                               <span className="font-bold text-muted-foreground">=</span>
                               <span className="text-foreground">{c.result}</span>
+                              {c.state === "one_card_away" && c.missing_card && (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="xs"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onAddCardToDeck(c.missing_card!);
+                                  }}
+                                  className="ml-1 h-6 gap-1 border-emerald-500/50 bg-emerald-500/10 px-2 text-[11px] text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                                >
+                                  <Plus className="size-3" />
+                                  Add to Deck
+                                </Button>
+                              )}
                             </div>
 
                             {/* Compact Spellbook metadata (Kind · Bracket · Popularity · Salt) + Guide link */}

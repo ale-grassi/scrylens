@@ -20,6 +20,7 @@
 
 export const MCP_APP_MIME = "text/html;profile=mcp-app";
 export const MCP_UI_EXTENSION_ID = "io.modelcontextprotocol/ui";
+export const ANTIGRAVITY_UI_EXTENSION_ID = "com.google.antigravity/ui";
 
 export const UI_URI_CARDS = "ui://scrylens/cards.html";
 export const UI_URI_SWAPS = "ui://scrylens/swaps.html";
@@ -85,14 +86,29 @@ export const MCP_UI_RESOURCES: readonly McpUiResourceSpec[] = [
   },
 ] as const;
 
-export function uiToolMeta(resourceUri: string): Record<string, unknown> {
-  return {
+export function uiToolMeta(
+  resourceUri: string,
+  opts?: { auxPaneTitle?: string; tabKey?: "resourceUri" }
+): Record<string, unknown> {
+  const meta: Record<string, unknown> = {
     ui: {
       resourceUri,
       visibility: ["model", "app"],
     },
     "ui/resourceUri": resourceUri,
   };
+  if (opts?.auxPaneTitle) {
+    meta[ANTIGRAVITY_UI_EXTENSION_ID] = {
+      entrypoints: [
+        {
+          type: "aux_pane",
+          title: opts.auxPaneTitle,
+          ...(opts.tabKey ? { tabKey: opts.tabKey } : {}),
+        },
+      ],
+    };
+  }
+  return meta;
 }
 
 // ---------------------------------------------------------------------------
@@ -391,7 +407,7 @@ const mcpBridge = (() => {
       // Handshake with MCP Apps host (Antigravity App, Claude, ChatGPT, VS Code, Goose)
       if (window.parent && window.parent !== window) {
         request("ui/initialize", {
-          appInfo: { name: "scrylens-mcp-app", version: "0.4.1" },
+          appInfo: { name: "scrylens-mcp-app", version: "0.4.0" },
           appCapabilities: { availableDisplayModes: ["inline"] },
           protocolVersion: "2026-01-26",
         })
@@ -557,6 +573,16 @@ function render() {
     html += '<div class="subtitle">' + esc([c.type_line, c.stats, pr, c.edhrec_rank ? "EDHREC #" + Number(c.edhrec_rank).toLocaleString() : ""].filter(Boolean).join(" · ")) + '</div>';
     const badges = cardBadgesHtml(c);
     if (badges) html += '<div class="tile-badges">' + badges + '</div>';
+    if (c.why && (Array.isArray(c.why.top_deckmates) && c.why.top_deckmates.length || c.why.signal_source)) {
+      const srcMap = { your_99: "Matches your 99", commander: "Commander staple", both: "Matches commander + 99" };
+      const srcLabel = srcMap[c.why.signal_source] || "";
+      const mates = Array.isArray(c.why.top_deckmates) ? c.why.top_deckmates.slice(0, 3) : [];
+      html += '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding:6px 8px;border-radius:7px;background:var(--accent-bg);border:1px solid var(--accent-border);font-size:11px;">';
+      html += '<strong style="color:var(--accent);">Why ScryLens v4 picked this:</strong>';
+      if (srcLabel) html += '<span class="badge b-emerald">' + esc(srcLabel) + '</span>';
+      if (mates.length) html += '<span style="color:var(--fg);">Synergizes with ' + mates.map((m) => '<strong>' + esc(m) + '</strong>').join(", ") + '</span>';
+      html += '</div>';
+    }
     html += '<div class="oracle-box">' + renderOracle(c.oracle || "") + '</div>';
     if (Array.isArray(c.functional_tags) && c.functional_tags.length) {
       html += '<div class="tags-row">' + c.functional_tags.slice(0, 8).map((t) => '<button class="tag-chip" data-tag="' + esc(t) + '">#' + esc(t) + '</button>').join("") + '</div>';
@@ -1055,6 +1081,10 @@ function render() {
   const root = document.getElementById("root");
   const d = state.data;
   if (!d) return;
+  if (d.ui_kind === "audit_empty") {
+    root.innerHTML = '<div class="empty"><strong>ScryLens v4 Deck Workbench</strong><div style="margin-top:6px;">' + esc(d.message || "Share a Commander decklist or Archidekt / Scryfall / MTGGoldfish URL in chat to audit gaps, cuts, combos, and upgrades.") + '</div></div>';
+    return;
+  }
   const cmdrs = Array.isArray(d.commanders) ? d.commanders : [];
   const art = d.ui_card_art || {};
   let html = '';
@@ -1133,6 +1163,43 @@ function render() {
     html += '</div></div>';
   }
 
+  // Self-Nonbos & Cut Candidates (from scrylens_cuts or scrylens_upgrade)
+  const selfNonbos = Array.isArray(d.self_nonbos) ? d.self_nonbos : [];
+  const topCuts = Array.isArray(d.top_cuts) ? d.top_cuts : [];
+  if (selfNonbos.length || topCuts.length) {
+    html += '<div class="panel"><div class="panel-title">ScryLens v4 Cut Audit &amp; Self-Nonbos</div>';
+    selfNonbos.slice(0, 6).forEach((item) => {
+      const warn = Array.isArray(item.self_warnings) && item.self_warnings.length ? item.self_warnings[0] : "Mechanical clash with commander or shell";
+      html += '<div class="gap-row"><div style="min-width:0;"><span class="badge b-rose" style="margin-right:6px;">Self-Nonbo</span><strong>' + esc(item.name) + '</strong> <span class="subtitle">— ' + esc(warn) + '</span></div>';
+      html += '<button class="btn btn-xs btn-accent" data-cut-replace="' + esc(item.name) + '">Replace</button></div>';
+    });
+    topCuts.filter((c) => c.classification !== "self_nonbo").slice(0, 8).forEach((item) => {
+      const pct = typeof item.fit_percentile === "number" ? Math.round(item.fit_percentile) + "% fit" : "";
+      const cls = item.classification === "spice" ? "b-violet" : "b-amber";
+      const lbl = item.classification === "spice" ? "Unique Spice" : "Flex Cut";
+      const rsn = Array.isArray(item.reasons) && item.reasons.length ? item.reasons[0] : "";
+      html += '<div class="gap-row"><div style="min-width:0;"><span class="badge ' + cls + '" style="margin-right:6px;">' + lbl + '</span><strong>' + esc(item.name) + '</strong>' + (pct ? ' <span class="subtitle">(' + pct + ')</span>' : '') + (rsn ? ' <span class="subtitle">· ' + esc(rsn) + '</span>' : '') + '</div>';
+      html += '<button class="btn btn-xs" data-cut-replace="' + esc(item.name) + '">Find Replacement</button></div>';
+    });
+    html += '</div>';
+  }
+
+  // Top Upgrades preview (from scrylens_upgrade)
+  const synPicks = Array.isArray(d.synergy_picks) ? d.synergy_picks : [];
+  if (synPicks.length) {
+    html += '<div class="panel"><div class="panel-title">Top ScryLens v4 Upgrade Picks (' + synPicks.length + ')</div>';
+    html += '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px;">';
+    synPicks.slice(0, 8).forEach((c) => {
+      const img = safeImg(c.image_url);
+      html += '<div style="background:var(--card-2);border:1px solid var(--border);border-radius:8px;padding:6px;display:flex;flex-direction:column;gap:4px;">';
+      html += '<div class="mtg-art">' + (img ? '<img loading="lazy" src="' + esc(img) + '" alt="' + esc(c.name) + '" />' : '') + '</div>';
+      html += '<div style="font-size:11px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(c.name) + '">' + esc(c.name) + '</div>';
+      html += '<button class="btn btn-xs btn-accent" data-add-pick="' + esc(c.name) + '">Swap In</button>';
+      html += '</div>';
+    });
+    html += '</div></div>';
+  }
+
   // Combos section (for scrylens_combos OR bracket 2-card combos)
   const inDeck = Array.isArray(d.present) ? d.present : (Array.isArray(d.in_deck) ? d.in_deck : []);
   const condCombos = Array.isArray(d.conditional) ? d.conditional : [];
@@ -1164,6 +1231,12 @@ function render() {
   });
   root.querySelectorAll("[data-open-url]").forEach((el) => {
     el.addEventListener("click", () => mcpBridge.openLink(el.getAttribute("data-open-url")));
+  });
+  root.querySelectorAll("[data-cut-replace]").forEach((el) => {
+    el.addEventListener("click", () => mcpBridge.sendMessage("Suggest the best ScryLens v4 replacement for " + el.getAttribute("data-cut-replace") + " in my deck and show the swap with scrylens_show_swaps."));
+  });
+  root.querySelectorAll("[data-add-pick]").forEach((el) => {
+    el.addEventListener("click", () => mcpBridge.sendMessage("I want to add " + el.getAttribute("data-add-pick") + " to my deck. Pick the best cut and show the swap with scrylens_show_swaps."));
   });
 }
 

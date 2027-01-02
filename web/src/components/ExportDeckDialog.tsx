@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Check, Copy, Download, ExternalLink, Link2, ShoppingCart } from "lucide-react";
+import { Check, Copy, Download, ExternalLink, Link2, Printer, ShoppingCart } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -13,7 +13,8 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { copyToClipboard, encodeDeckFragment } from "@/lib/deckCodec";
+import { usePreferredPrints } from "@/components/CardVisuals";
+import { copyToClipboard, encodeDeckFragment, largeImageUrl } from "@/lib/deckCodec";
 import {
   buildTcgplayerMassEntryUrl,
   type DeckDiffSummary,
@@ -22,7 +23,8 @@ import {
   formatCardmarketWants,
   formatDeckForPlatform,
 } from "@/lib/deckEdit";
-import type { CommittedDeck } from "@/lib/types";
+import { resolveCardArt } from "@/lib/preferredPrints";
+import type { CardHit, CommittedDeck } from "@/lib/types";
 
 interface ExportDeckDialogProps {
   open: boolean;
@@ -34,10 +36,11 @@ interface ExportDeckDialogProps {
 
 const PLATFORM_META: Record<
   ExportPlatform,
-  { label: string; hint: string; supportsTags: boolean; externalUrl?: string; externalLabel?: string }
+  { label: string; ext: string; hint: string; supportsTags: boolean; externalUrl?: string; externalLabel?: string }
 > = {
   moxfield: {
     label: "Moxfield",
+    ext: "txt",
     hint: "Paste into Moxfield → New Deck → Import List (preserves your Commander and #Tags).",
     supportsTags: true,
     externalUrl: "https://moxfield.com/decks/personal",
@@ -45,6 +48,7 @@ const PLATFORM_META: Record<
   },
   archidekt: {
     label: "Archidekt",
+    ext: "txt",
     hint: "Paste into Archidekt → Sandbox / New Deck → Text Import (preserves [Categories] & Commander).",
     supportsTags: true,
     externalUrl: "https://archidekt.com/sandbox",
@@ -52,12 +56,26 @@ const PLATFORM_META: Record<
   },
   plain: {
     label: "Plain / MTGO",
+    ext: "txt",
     hint: "Universal `1 Card Name` list accepted by ManaBox, EDHREC, TCGplayer Mass Entry, Cardmarket & MTGO.",
     supportsTags: false,
   },
   arena: {
-    label: "Arena / Brawl",
+    label: "Arena",
+    ext: "txt",
     hint: "Formatted with Commander / Deck sections for Arena and similar deck importers.",
+    supportsTags: false,
+  },
+  csv: {
+    label: "CSV",
+    ext: "csv",
+    hint: "Spreadsheet-ready CSV with quantities, zones, categories, mana costs, and prices.",
+    supportsTags: false,
+  },
+  markdown: {
+    label: "Markdown",
+    ext: "md",
+    hint: "Formatted Markdown table ready for Reddit, Discord, GitHub, or deck primers.",
     supportsTags: false,
   },
 };
@@ -69,10 +87,13 @@ export function ExportDeckDialog({
   roleByName,
   diff,
 }: ExportDeckDialogProps) {
+  const preferredPrints = usePreferredPrints();
   const [platform, setPlatform] = useState<ExportPlatform>("moxfield");
   const [includeTags, setIncludeTags] = useState(true);
   const [copied, setCopied] = useState(false);
   const [buyScope, setBuyScope] = useState<"added" | "all">("added");
+  const [proxyPaper, setProxyPaper] = useState<"a4" | "letter">("a4");
+  const [proxyIncludeBacks, setProxyIncludeBacks] = useState(true);
 
   const meta = PLATFORM_META[platform];
   const hasAddedCards = Boolean(diff && diff.added.length > 0);
@@ -123,8 +144,8 @@ export function ExportDeckDialog({
 
   const handleDownload = () => {
     if (!exportText) return;
-    downloadTextFile(`${deckSlug}-${platform}.txt`, exportText + "\n");
-    toast.success(`Downloaded ${deckSlug}-${platform}.txt`);
+    downloadTextFile(`${deckSlug}-${platform}.${meta.ext}`, exportText + "\n");
+    toast.success(`Downloaded ${deckSlug}-${platform}.${meta.ext}`);
   };
 
   const handleCopyShareLink = async () => {
@@ -147,24 +168,104 @@ export function ExportDeckDialog({
     window.open("https://www.cardmarket.com/en/Magic/Wants", "_blank", "noopener,noreferrer");
   };
 
+  /** Opens a clean print-to-PDF 3×3 MTG proxy sheet window (exact 63mm × 88mm, honoring preferredPrints). */
+  const handlePrintProxySheet = () => {
+    const byName = new Map<string, CardHit>();
+    for (const c of committedDeck.cards?.commanders || []) byName.set(c.name.toLowerCase(), c);
+    for (const e of committedDeck.cards?.mainboard || []) byName.set(e.card.name.toLowerCase(), e.card);
+
+    const images: Array<{ name: string; url: string }> = [];
+    for (const item of buyListCards) {
+      const hit = byName.get(item.name.toLowerCase());
+      if (!hit) continue;
+      const art = resolveCardArt(hit, preferredPrints);
+      const front = art.front ? largeImageUrl(art.front) || art.front : "";
+      const back = proxyIncludeBacks && art.back ? largeImageUrl(art.back) || art.back : "";
+      for (let i = 0; i < item.qty; i++) {
+        if (front) images.push({ name: hit.name, url: front });
+        if (back) images.push({ name: `${hit.name} (Back)`, url: back });
+      }
+    }
+    if (images.length === 0) {
+      toast.error("No card artwork available for proxy sheet.");
+      return;
+    }
+
+    const win = window.open("", "_blank");
+    if (!win) {
+      toast.error("Popup blocked — allow popups for this site to print proxy sheets.");
+      return;
+    }
+    const escHtml = (s: string) =>
+      s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const pages: Array<Array<{ name: string; url: string }>> = [];
+    for (let i = 0; i < images.length; i += 9) pages.push(images.slice(i, i + 9));
+
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>ScryLens Proxy Sheet — ${escHtml(committedDeck.report.commanders.join(" + ") || "Deck")}</title>
+<style>
+  @page { size: ${proxyPaper === "letter" ? "letter" : "A4"} portrait; margin: 8mm; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 14px; font-family: system-ui, sans-serif; background: #18181b; color: #f4f4f5; }
+  .toolbar { position: sticky; top: 0; z-index: 10; display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 10px 14px; margin-bottom: 14px; border-radius: 10px; background: #27272a; border: 1px solid #3f3f46; }
+  .toolbar button { padding: 7px 14px; border-radius: 7px; border: none; background: #10b981; color: #052e16; font-weight: 700; cursor: pointer; }
+  .page { width: ${proxyPaper === "letter" ? "200mm" : "194mm"}; margin: 0 auto 16px; padding: 2mm; background: #fff; display: grid; grid-template-columns: repeat(3, 63mm); grid-auto-rows: 88mm; gap: 0.4mm; justify-content: center; page-break-after: always; }
+  .page:last-child { page-break-after: auto; }
+  .card { width: 63mm; height: 88mm; position: relative; overflow: hidden; outline: 0.2mm dashed rgba(0,0,0,0.35); background: #000; }
+  .card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  @media print {
+    body { background: #fff; padding: 0; }
+    .toolbar { display: none; }
+    .page { margin: 0 auto; padding: 0; box-shadow: none; }
+  }
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <div><strong>ScryLens 3×3 Proxy Sheet</strong> · ${images.length} card face(s) · ${pages.length} ${proxyPaper.toUpperCase()} page(s) · Exact 63×88 mm (print at 100% scale, no fit-to-page)</div>
+    <button onclick="window.print()">Print / Save as PDF</button>
+  </div>
+  ${pages
+    .map(
+      (pg) =>
+        `<div class="page">${pg
+          .map(
+            (c) =>
+              `<div class="card"><img src="${escHtml(c.url)}" alt="${escHtml(c.name)}" /></div>`
+          )
+          .join("")}</div>`
+    )
+    .join("")}
+</body>
+</html>`;
+    win.document.open();
+    win.document.write(html);
+    win.document.close();
+  };
+
   const tcgMassUrl = buyListCards.length ? buildTcgplayerMassEntryUrl(buyListCards) : "";
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[88dvh] w-[95vw] max-w-2xl flex-col gap-3.5 overflow-hidden p-5 sm:max-w-2xl">
+      <DialogContent className="flex max-h-[90dvh] w-[95vw] max-w-2xl flex-col gap-3.5 overflow-hidden p-5 sm:max-w-2xl">
         <DialogHeader className="space-y-1 text-left">
-          <DialogTitle className="text-lg">Export Decklist</DialogTitle>
+          <DialogTitle className="text-lg">Export, Share &amp; Print Proxies</DialogTitle>
           <DialogDescription className="text-xs">
-            Export your live {committedDeck.report.composition.total}-card list to Moxfield, Archidekt, ManaBox, MTGO, share a direct link, or buy cards in bulk.
+            Export your live {committedDeck.report.composition.total}-card list to Moxfield, Archidekt, CSV, Markdown, share a direct link, print 3×3 proxy PDFs, or buy cards in bulk.
           </DialogDescription>
         </DialogHeader>
 
         <Tabs value={platform} onValueChange={(v) => setPlatform(v as ExportPlatform)}>
-          <TabsList className="grid w-full grid-cols-4">
+          <TabsList className="grid w-full grid-cols-3 sm:grid-cols-6">
             <TabsTrigger value="moxfield" className="text-xs">Moxfield</TabsTrigger>
             <TabsTrigger value="archidekt" className="text-xs">Archidekt</TabsTrigger>
-            <TabsTrigger value="plain" className="text-xs">Plain / MTGO</TabsTrigger>
+            <TabsTrigger value="plain" className="text-xs">Plain</TabsTrigger>
             <TabsTrigger value="arena" className="text-xs">Arena</TabsTrigger>
+            <TabsTrigger value="csv" className="text-xs">CSV</TabsTrigger>
+            <TabsTrigger value="markdown" className="text-xs">Markdown</TabsTrigger>
           </TabsList>
         </Tabs>
 
@@ -181,7 +282,7 @@ export function ExportDeckDialog({
           )}
         </div>
 
-        <pre className="min-h-[180px] flex-1 overflow-y-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-relaxed text-foreground select-all">
+        <pre className="min-h-[160px] flex-1 overflow-y-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-relaxed text-foreground select-all">
           {exportText}
         </pre>
 
@@ -189,11 +290,11 @@ export function ExportDeckDialog({
           <div className="flex flex-wrap items-center gap-2">
             <Button type="button" size="sm" onClick={handleCopy} className="gap-1.5">
               {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-              {copied ? "Copied!" : `Copy for ${meta.label}`}
+              {copied ? "Copied!" : `Copy ${meta.label}`}
             </Button>
             <Button type="button" variant="outline" size="sm" onClick={handleDownload} className="gap-1.5">
               <Download className="size-3.5" />
-              Download .txt
+              .{meta.ext}
             </Button>
             <Button type="button" variant="outline" size="sm" onClick={handleCopyShareLink} className="gap-1.5">
               <Link2 className="size-3.5" />
@@ -211,58 +312,105 @@ export function ExportDeckDialog({
           )}
         </div>
 
-        {/* Bulk Buy Strip: Cardmarket Wants & TCGplayer Mass Entry */}
+        {/* Buy & 3×3 Printable Proxy Strip */}
         {buyListCards.length > 0 && (
           <>
             <Separator />
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
-                  <ShoppingCart className="size-3.5" />
-                  Buy cards:
-                </span>
-                {hasAddedCards && diff && (
+            <div className="space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
+                    <ShoppingCart className="size-3.5" />
+                    Scope:
+                  </span>
+                  {hasAddedCards && diff ? (
+                    <ToggleGroup
+                      type="single"
+                      value={effectiveBuyScope}
+                      onValueChange={(v) => {
+                        if (v === "added" || v === "all") setBuyScope(v);
+                      }}
+                      variant="outline"
+                      size="sm"
+                      aria-label="Buy or print scope"
+                    >
+                      <ToggleGroupItem value="added" className="h-6 px-2 text-[11px]">
+                        Added (+{diff.totalAdded})
+                      </ToggleGroupItem>
+                      <ToggleGroupItem value="all" className="h-6 px-2 text-[11px]">
+                        Full Deck
+                      </ToggleGroupItem>
+                    </ToggleGroup>
+                  ) : (
+                    <span className="text-foreground">Full Deck ({buyListCards.reduce((s, x) => s + x.qty, 0)} cards)</span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleBuyCardmarket}
+                    className="h-7 gap-1 px-2.5 text-xs"
+                  >
+                    Cardmarket Wants
+                    <ExternalLink className="size-3 text-muted-foreground" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    asChild
+                    className="h-7 gap-1 px-2.5 text-xs"
+                  >
+                    <a href={tcgMassUrl} target="_blank" rel="noopener noreferrer">
+                      TCGplayer
+                      <ExternalLink className="size-3 text-muted-foreground" />
+                    </a>
+                  </Button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/25 px-3 py-2">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                    <Printer className="size-3.5 text-primary" />
+                    Proxy PDF (3×3):
+                  </span>
                   <ToggleGroup
                     type="single"
-                    value={effectiveBuyScope}
+                    value={proxyPaper}
                     onValueChange={(v) => {
-                      if (v === "added" || v === "all") setBuyScope(v);
+                      if (v === "a4" || v === "letter") setProxyPaper(v);
                     }}
                     variant="outline"
                     size="sm"
-                    aria-label="Buy list scope"
                   >
-                    <ToggleGroupItem value="added" className="h-6 px-2 text-[11px]">
-                      Added (+{diff.totalAdded})
+                    <ToggleGroupItem value="a4" className="h-6 px-2 text-[11px]">
+                      A4
                     </ToggleGroupItem>
-                    <ToggleGroupItem value="all" className="h-6 px-2 text-[11px]">
-                      Full Deck
+                    <ToggleGroupItem value="letter" className="h-6 px-2 text-[11px]">
+                      Letter
                     </ToggleGroupItem>
                   </ToggleGroup>
-                )}
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <Checkbox
+                      checked={proxyIncludeBacks}
+                      onCheckedChange={(v) => setProxyIncludeBacks(v === true)}
+                    />
+                    Include DFC backs
+                  </label>
+                </div>
                 <Button
                   type="button"
-                  variant="outline"
                   size="sm"
-                  onClick={handleBuyCardmarket}
-                  className="h-7 gap-1 px-2.5 text-xs"
+                  variant="secondary"
+                  onClick={handlePrintProxySheet}
+                  className="h-7 gap-1.5 px-2.5 text-xs"
                 >
-                  Cardmarket Wants
-                  <ExternalLink className="size-3 text-muted-foreground" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  asChild
-                  className="h-7 gap-1 px-2.5 text-xs"
-                >
-                  <a href={tcgMassUrl} target="_blank" rel="noopener noreferrer">
-                    TCGplayer Mass Entry
-                    <ExternalLink className="size-3 text-muted-foreground" />
-                  </a>
+                  <Printer className="size-3.5" />
+                  Print Proxy Sheet
                 </Button>
               </div>
             </div>

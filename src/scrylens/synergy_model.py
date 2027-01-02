@@ -233,7 +233,7 @@ def _onnx_dir_sig(onnx_dir: Path) -> str:
 
 
 def validate_synergy_npz(path: Path, *, expected_sha256: str | None = None) -> tuple[dict[str, Any], str]:
-    """Validate `synergy-v1.npz` integrity (`allow_pickle=False` + optional SHA-256 pin)."""
+    """Validate `synergy-v4.npz` integrity (`allow_pickle=False` + optional SHA-256 pin)."""
     sha = _file_sha256(path)
     if expected_sha256 and sha.lower() != expected_sha256.lower():
         raise ValueError(
@@ -276,7 +276,7 @@ def validate_cold_sidecar_npz(
     expected_sha256: str | None = None,
     expected_warm_sha256: str | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Validate `cold-synergy-v2.npz` sidecar (`allow_pickle=False`, SHA-256, and warm-matrix pin)."""
+    """Validate `cold-synergy-v4.npz` sidecar (`allow_pickle=False`, SHA-256, and warm-matrix pin)."""
     sha = _file_sha256(path)
     if expected_sha256 and sha.lower() != expected_sha256.lower():
         raise ValueError(
@@ -317,7 +317,7 @@ def download_cold_sidecar(
     expected_warm_sha256: str | None = None,
     force: bool = False,
 ) -> Path:
-    """Download and verify the compact (~715 KB) `cold-synergy-v3.npz` precomputed sidecar."""
+    """Download and verify the compact `cold-synergy-v4.npz` precomputed sidecar."""
     paths = CachePaths.from_dir(cache_dir)
     dest = paths.synergy_cold_sidecar_npz
     pin = expected_sha256 if expected_sha256 is not None else COLD_SIDECAR_RELEASE_SHA256
@@ -331,7 +331,7 @@ def download_cold_sidecar(
             print(f"[warn] Local cold sidecar invalid ({exc}); re-downloading...", file=sys.stderr)
 
     src_url = url or COLD_SIDECAR_RELEASE_URL
-    print(f"[synergy] Downloading Synergy-192 v3 cold-start sidecar from {src_url} ...", file=sys.stderr)
+    print(f"[synergy] Downloading ScryLens v4 cold-start sidecar from {src_url} ...", file=sys.stderr)
     t0 = time.time()
     req = urllib.request.Request(src_url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=120) as resp:
@@ -341,7 +341,7 @@ def download_cold_sidecar(
     got_sha = hashlib.sha256(raw).hexdigest()
     if pin and got_sha.lower() != pin.lower():
         raise ValueError(
-            f"Downloaded cold-synergy-v3.npz SHA-256 mismatch: expected {pin[:16]}..., got {got_sha[:16]}..."
+            f"Downloaded cold-synergy-v4.npz SHA-256 mismatch: expected {pin[:16]}..., got {got_sha[:16]}..."
         )
 
     target = dest.resolve() if dest.is_symlink() else dest
@@ -378,7 +378,7 @@ def download_cold_onnx_encoder(
             return dest_dir
 
     src_url = url or COLD_ONNX_RELEASE_URL
-    print(f"[synergy] Downloading Synergy-192 v3 ONNX INT8 cold encoder from {src_url} ...", file=sys.stderr)
+    print(f"[synergy] Downloading ScryLens v4 ONNX INT8 cold encoder from {src_url} ...", file=sys.stderr)
     t0 = time.time()
     req = urllib.request.Request(src_url, headers={"User-Agent": USER_AGENT})
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -449,7 +449,7 @@ def download_synergy_model(
     with_onnx: bool = False,
     force: bool = False,
 ) -> Path:
-    """Download and verify `synergy-v3.npz` (and compact `cold-synergy-v3.npz` sidecar) into the local cache."""
+    """Download and verify `synergy-v4.npz` (and compact `cold-synergy-v4.npz` sidecar) into the local cache."""
     paths = CachePaths.from_dir(cache_dir)
     dest = paths.synergy_model_npz
     pin = expected_sha256 if expected_sha256 is not None else SYNERGY_RELEASE_SHA256
@@ -464,7 +464,7 @@ def download_synergy_model(
 
     if not warm_ready:
         src_url = url or SYNERGY_RELEASE_URL
-        print(f"[synergy] Downloading Synergy-192 v3 artifact from {src_url} ...", file=sys.stderr)
+        print(f"[synergy] Downloading ScryLens v4 artifact from {src_url} ...", file=sys.stderr)
         t0 = time.time()
         req = urllib.request.Request(src_url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=180) as resp:
@@ -474,7 +474,7 @@ def download_synergy_model(
         got_sha = hashlib.sha256(raw).hexdigest()
         if pin and got_sha.lower() != pin.lower():
             raise ValueError(
-                f"Downloaded synergy-v3.npz SHA-256 mismatch: expected {pin[:16]}..., got {got_sha[:16]}..."
+                f"Downloaded synergy-v4.npz SHA-256 mismatch: expected {pin[:16]}..., got {got_sha[:16]}..."
             )
 
         target = dest.resolve() if dest.is_symlink() else dest
@@ -495,7 +495,7 @@ def download_synergy_model(
             download_cold_sidecar(cache_dir=paths.root, force=force)
         except Exception as exc:
             print(
-                f"[warn] Could not download Synergy-192 v3 cold-start sidecar ({exc}); "
+                f"[warn] Could not download ScryLens v4 cold-start sidecar ({exc}); "
                 "falling back to built-in ResMLP projector.",
                 file=sys.stderr,
             )
@@ -745,7 +745,7 @@ def align_synergy_matrix(
     ort_session=None,
     fast_tokenizer=None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Align `synergy-v1.npz` warm vectors and project cold/low-support nonlands (v2 sidecar -> ONNX -> ResMLP)."""
+    """Align `synergy-v4.npz` warm vectors and project cold/low-support nonlands (v4 sidecar -> ONNX -> ResMLP)."""
     warm_sha = _file_sha256(npz_path)
     with np.load(npz_path, allow_pickle=False) as z:
         meta = json.loads(z["meta_json"].tobytes().decode("utf-8"))
@@ -1174,7 +1174,7 @@ def build_synergy_cache(
     onnx_dir: Path | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Align `synergy-v1.npz` (+ optional v2 cold sidecar / ONNX encoder) and cache `emb_synergy_128.npy`."""
+    """Align `synergy-v4.npz` (+ optional v4 cold sidecar / ONNX encoder) and cache `emb_synergy_128.npy`."""
     paths = CachePaths.from_dir(cache_dir)
     op = Path(oracle_path) if oracle_path is not None else paths.oracle_json
     tp = Path(tags_path) if tags_path is not None else paths.oracle_tags_json

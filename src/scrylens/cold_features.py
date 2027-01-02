@@ -1,5 +1,5 @@
 """Deterministic, popularity-free MTG card serializer, mechanic reminder glossary,
-and structured feature extractor for Synergy-128 v2 cold-start projection.
+and structured feature extractor for ScryLens v4 cold-start projection.
 
 Used identically across offline training, GitHub Actions CI, and optional local ONNX encoding.
 """
@@ -218,7 +218,7 @@ def serialize_card(
     *,
     glossary: dict[str, str] | None = None,
 ) -> str:
-    """Serialize an MTG card into compact, name-free, face-aware text matching `synergy-v2` training 1:1."""
+    """Serialize an MTG card into compact, name-free, face-aware text matching ScryLens v4 cold-start training 1:1."""
     card = _normalize_card_dict(raw_card)
     ci_list = card["color_identity"]
     ci_str = "".join(c for c in ("W", "U", "B", "R", "G") if c in ci_list) or "Colorless"

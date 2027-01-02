@@ -15,8 +15,28 @@ export interface CardPrinting {
 export interface PreferredPrint {
   id: string;
   set: string;
+  collector_number?: string;
   front: string;
   back?: string | null;
+}
+
+export function resolveCardArt(
+  card: { name: string; image_url?: string | null; back_image_url?: string | null },
+  prints?: Record<string, PreferredPrint> | null
+): { front: string | null; back: string | null; print: PreferredPrint | null } {
+  const print = prints ? prints[cardKey(card.name)] ?? null : null;
+  if (print?.front) {
+    return {
+      front: print.front,
+      back: print.back !== undefined ? print.back : card.back_image_url ?? null,
+      print,
+    };
+  }
+  return {
+    front: card.image_url ?? null,
+    back: card.back_image_url ?? null,
+    print: null,
+  };
 }
 
 const PRINTS_KEY = "scrylens-prints-v1";

@@ -68,6 +68,13 @@ export interface EdhrecPageData {
   rows: EdhrecRow[];
 }
 
+export interface CardExplainability {
+  signal_source?: "commander" | "your_99" | "both";
+  top_deckmates?: string[];
+  shared_tags?: string[];
+  fills_gaps?: string[];
+}
+
 export interface CardHit {
   idx: number;
   id: string;
@@ -104,6 +111,7 @@ export interface CardHit {
   edhrec_pages?: string[] | null;
   two_card_combo_with?: string[] | null;
   guardrail_warnings?: string[] | null;
+  why?: CardExplainability | null;
 }
 
 export interface SearchResponse {
@@ -150,6 +158,8 @@ export interface BracketEstimate {
   nonland_tutors: string[];
   two_card_combos_count?: number;
   two_card_combos?: string[];
+  late_two_card_combos_count?: number;
+  late_two_card_combos?: string[];
   combos_checked?: boolean;
   reasons: string[];
 }
@@ -165,12 +175,18 @@ export interface GapReport {
     resolved: number;
     lands: number;
     mdfc_lands: number;
+    untapped_lands?: number;
+    conditional_lands?: number;
+    always_tapped_lands?: number;
     creatures: number;
     noncreatures: number;
+    type_counts?: Record<string, number>;
     effective_four_drops: number;
     color_counts: Record<string, number>;
     mana_pips?: Record<string, number>;
     mana_sources?: Record<string, number>;
+    land_sources?: Record<string, number>;
+    tokens_needed?: string[];
     total_price_usd?: number;
     total_price_eur?: number;
     priced_cards?: number;
@@ -226,6 +242,42 @@ export interface DeckCardsResponse {
   unresolved: string[];
 }
 
+export interface CutCandidate {
+  idx: number;
+  name: string;
+  mana_cost: string;
+  cmc: number;
+  price_eur?: number | null;
+  price_usd?: number | null;
+  fit_percentile: number;
+  loo_score: number;
+  alpha_in: number;
+  classification: "self_nonbo" | "cut_candidate" | "spice" | "core";
+  cut_priority: number;
+  roles: string[];
+  is_combo_piece: boolean;
+  self_warnings?: string[];
+  reasons?: string[];
+}
+
+export interface DeckCutsReport {
+  model_loaded: boolean;
+  total_scored: number;
+  self_nonbo_count: number;
+  top_cuts: CutCandidate[];
+  self_nonbos: CutCandidate[];
+  scores: CutCandidate[];
+}
+
+export interface SkeletonResponse {
+  commanders: string[];
+  color_identity: string;
+  total_cards: number;
+  nonlands: number;
+  lands: number;
+  deck_text: string;
+}
+
 export interface CommittedDeck {
   text: string;
   report: GapReport;
@@ -258,14 +310,19 @@ export interface SearchState {
   powerMin: string;
   powerMax: string;
   toughMin: string;
+  toughMax: string;
   type: string;
   notTypes: string[];
+  typeTerms: string[];
+  notTypeTerms: string[];
   trig: string;
   releasedAfter: string;
+  releasedBefore: string;
   sort: string;
   noGc: boolean;
   noLands: boolean;
   no2c: boolean;
+  noAllCombos: boolean;
   newOnly: boolean;
   noPop: boolean;
   useDeck: boolean;

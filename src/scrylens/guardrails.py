@@ -91,11 +91,33 @@ _CMDR_FROM_ZONE_RE = re.compile(
     r"\bput\s+a\s+commander\s+you\s+own\s+from\s+the\s+command\s+zone\s+onto\s+the\s+battlefield\b",
     re.IGNORECASE,
 )
-_ATTACK_TRIGGER_RE = re.compile(
-    r"\bwhenever\s+(?:this\s+creature|[A-Z][^,\n]{0,40})\s+attacks\b",
-    re.IGNORECASE,
-)
-_ENTERS_RE = re.compile(r"\benters\b", re.IGNORECASE)
+def _has_self_only_attack_trigger(ot: str) -> bool:
+    """True when `ot` has a self-attack trigger ("Whenever ~ attacks") that misses when cheated in attacking,
+    excluding global/defensive triggers ("Whenever a creature attacks you", "Whenever a player attacks", etc.)."""
+    for raw in ot.splitlines():
+        s = raw.strip().lower()
+        wpos = s.find("whenever ")
+        if wpos < 0 or "enters" in s:
+            continue
+        rest = s[wpos + len("whenever ") :]
+        apos = rest.find(" attacks")
+        if apos < 0:
+            continue
+        subj = rest[:apos].strip()
+        if not subj or len(subj) > 56 or subj.count(",") > 1:
+            continue
+        after = rest[apos + len(" attacks") :]
+        if after.startswith((" you", " a player", " an opponent")):
+            continue
+        if (
+            subj.startswith(("a ", "an ", "another ", "one or more ", "any ", "each ", "target "))
+            or "player" in subj
+            or "opponent" in subj
+            or "creatures" in subj
+        ):
+            continue
+        return True
+    return False
 _KNOWN_SUBTYPES = frozenset({
     "angel", "demon", "dragon", "human", "dinosaur", "elf", "goblin", "zombie",
     "vampire", "wizard", "warrior", "knight", "soldier", "merfolk", "sliver",
@@ -217,8 +239,10 @@ def build_deck_guardrail_profile(
     nonland_mvs: list[float] = []
     high_mv7 = 0
 
+    from .gaps import is_permanent_fast_mana_gc
+
     for c in cmdr_cards + main_cards:
-        if c.get("game_changer"):
+        if c.get("game_changer") or is_permanent_fast_mana_gc(c.get("name") or ""):
             gc_count += 1
         ot = _strip_reminder(card_oracle_text(c))
         if _OPP_DRAW_PUNISHER_RE.search(ot):
@@ -300,16 +324,9 @@ def evaluate_card_guardrails(
             if _CMDR_FROM_ZONE_RE.search(ot):
                 mult *= 0.70
                 warnings.append("Commander is already on the battlefield when cheated")
-            elif mv >= 4.0 and _ATTACK_TRIGGER_RE.search(ot):
-                # Check if the attack trigger line itself also triggers on ETB
-                has_pure_attack_trig = any(
-                    _ATTACK_TRIGGER_RE.search(ln) and not _ENTERS_RE.search(ln)
-                    for ln in ot.splitlines()
-                    if ln.strip()
-                )
-                if has_pure_attack_trig:
-                    mult *= 0.85
-                    warnings.append("Enters attacking ≠ attacks (attack trigger misses when cheated)")
+            elif mv >= 4.0 and _has_self_only_attack_trigger(ot):
+                mult *= 0.85
+                warnings.append("Enters attacking ≠ attacks (attack trigger misses when cheated)")
 
     # 3. Commander static-ability redundancy (e.g. Thought Vessel / Price of Knowledge with Second Doctor)
     if profile.cmdr_no_max_hand and _NO_MAX_HAND_RE.search(ot):

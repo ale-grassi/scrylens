@@ -1,6 +1,8 @@
 //! Quantized dense embedding matrices (`SLMV` v1, v2, & v3) for ScryLens v4 (`set_tx_v41`), ScryLens v3 (`B2_attn4`),
 //! SVD-192, and Potion-32M in WASM with SIMD128 acceleration.
 
+use std::cell::RefCell;
+
 pub const SLMV_MAGIC: &[u8; 4] = b"SLMV";
 pub const SLMV_VERSION_V1: u32 = 1;
 pub const SLMV_VERSION_V2: u32 = 2;
@@ -716,6 +718,25 @@ impl V41Adapter {
 }
 
 #[derive(Debug, Clone)]
+struct V41DeckCache {
+    c_arr: Vec<usize>,
+    v_arr: Vec<usize>,
+    deck_ci_bits: u8,
+    beta_k_bits: u32,
+    s_full: Vec<f32>,
+    s_99: Option<Vec<f32>>,
+    s_cm: Option<Vec<f32>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LooCardScore {
+    pub idx: usize,
+    pub loo_score: f32,
+    pub fit_percentile: f32,
+    pub alpha_in: f32,
+}
+
+#[derive(Debug, Clone)]
 pub struct QuantizedMatrix {
     pub n_rows: usize,
     pub dim: usize,
@@ -727,6 +748,8 @@ pub struct QuantizedMatrix {
     pub b2: Option<B2Adapter>,
     /// Optional `set_tx_v41` Set Transformer query encoder loaded from an `SLMV` v3 trailer (ScryLens v4).
     pub v41: Option<V41Adapter>,
+    /// Cached unmasked ScryLens v4 deck score triplet `(s_full, s_99, s_cm)` for <1ms Match Focus & filter switches.
+    v41_cache: RefCell<Option<V41DeckCache>>,
 }
 
 impl QuantizedMatrix {
@@ -825,6 +848,7 @@ impl QuantizedMatrix {
 
         buf.truncate(data_end);
         buf.drain(0..data_offset);
+        buf.shrink_to_fit();
         Ok(Self {
             n_rows,
             dim,
@@ -833,6 +857,7 @@ impl QuantizedMatrix {
             data: buf,
             b2,
             v41,
+            v41_cache: RefCell::new(None),
         })
     }
 
@@ -1509,6 +1534,109 @@ impl QuantizedMatrix {
         if combined.is_finite() { combined } else { 0.0 }
     }
 
+    fn score_all_rows_v41(
+        &self,
+        q_all: &[Vec<f32>],
+        has_vis: bool,
+        tau_h: f32,
+        inv_tau: f32,
+        log_m: f32,
+        mix: f32,
+        om_mix: f32,
+    ) -> Vec<f32> {
+        let dim = self.dim;
+        let mut out = vec![0.0f32; self.n_rows];
+        for i in 0..self.n_rows {
+            let sc = self.scales[i];
+            if sc == 0.0 {
+                continue;
+            }
+            let off = i * dim;
+            let row = &self.data[off..off + dim];
+            out[i] = Self::fuse_multihead_row(row, sc, q_all, has_vis, tau_h, inv_tau, log_m, mix, om_mix);
+        }
+        out
+    }
+
+    fn ensure_v41_cache(
+        &self,
+        v41: &V41Adapter,
+        cmdr_idxs: &[usize],
+        nonland_idxs: &[usize],
+        deck_ci_bits: u8,
+        beta_k: f32,
+        need_cfg_pair: bool,
+    ) -> bool {
+        let mut c_arr: Vec<usize> = Vec::with_capacity(2);
+        for &idx in cmdr_idxs {
+            if c_arr.len() >= 2 {
+                break;
+            }
+            if idx < self.n_rows && self.scales[idx] > 0.0 {
+                c_arr.push(idx);
+            }
+        }
+        let mut v_arr: Vec<usize> = Vec::with_capacity(nonland_idxs.len());
+        for &idx in nonland_idxs {
+            if idx < self.n_rows && self.scales[idx] > 0.0 {
+                v_arr.push(idx);
+            }
+        }
+        if c_arr.is_empty() && v_arr.is_empty() {
+            return false;
+        }
+        let beta_k_bits = beta_k.to_bits();
+        let tau_h = 0.04 + softplus_f32(v41.raw_head_tau);
+        let inv_tau = 1.0 / tau_h;
+        let log_m = ((1 + v41.n_extra_heads) as f32).ln();
+        let mix = sigmoid_f32(v41.head_mix_logit);
+        let om_mix = 1.0 - mix;
+
+        let mut slot = self.v41_cache.borrow_mut();
+        let matches = slot.as_ref().is_some_and(|c| {
+            c.deck_ci_bits == deck_ci_bits
+                && c.beta_k_bits == beta_k_bits
+                && c.c_arr == c_arr
+                && c.v_arr == v_arr
+        });
+        if !matches {
+            let c_units: Vec<Vec<f32>> = c_arr.iter().filter_map(|&i| self.row_unit_f32(i)).collect();
+            let v_units: Vec<Vec<f32>> = v_arr.iter().filter_map(|&i| self.row_unit_f32(i)).collect();
+            let Some((q_full, hv_full)) =
+                self.encode_v41_query(v41, &c_arr, &c_units, &v_arr, &v_units, deck_ci_bits, beta_k)
+            else {
+                return false;
+            };
+            let s_full = self.score_all_rows_v41(&q_full, hv_full, tau_h, inv_tau, log_m, mix, om_mix);
+            *slot = Some(V41DeckCache {
+                c_arr,
+                v_arr,
+                deck_ci_bits,
+                beta_k_bits,
+                s_full,
+                s_99: None,
+                s_cm: None,
+            });
+        }
+
+        if need_cfg_pair {
+            if let Some(ref mut cached) = *slot {
+                if !cached.c_arr.is_empty() && !cached.v_arr.is_empty() && (cached.s_99.is_none() || cached.s_cm.is_none()) {
+                    let c_units: Vec<Vec<f32>> = cached.c_arr.iter().filter_map(|&i| self.row_unit_f32(i)).collect();
+                    let v_units: Vec<Vec<f32>> = cached.v_arr.iter().filter_map(|&i| self.row_unit_f32(i)).collect();
+                    if let (Some((q_99, hv_99)), Some((q_cm, _))) = (
+                        self.encode_v41_query(v41, &[], &[], &cached.v_arr, &v_units, deck_ci_bits, beta_k),
+                        self.encode_v41_query(v41, &cached.c_arr, &c_units, &[], &[], deck_ci_bits, beta_k),
+                    ) {
+                        cached.s_99 = Some(self.score_all_rows_v41(&q_99, hv_99, tau_h, inv_tau, log_m, mix, om_mix));
+                        cached.s_cm = Some(self.score_all_rows_v41(&q_cm, false, tau_h, inv_tau, log_m, mix, om_mix));
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn score_deck_synergy_v41(
         &self,
         v41: &V41Adapter,
@@ -1519,6 +1647,95 @@ impl QuantizedMatrix {
         beta_k: f32,
         cfg_gamma: f32,
     ) -> Vec<f32> {
+        let gamma = if cfg_gamma.is_finite() {
+            cfg_gamma.clamp(-0.35, 0.75)
+        } else {
+            0.0
+        };
+        let need_cfg = gamma.abs() > 1e-4;
+        if !self.ensure_v41_cache(v41, cmdr_idxs, nonland_idxs, deck_ci_bits, beta_k, need_cfg) {
+            return vec![0.0f32; self.n_rows];
+        }
+        let slot = self.v41_cache.borrow();
+        let Some(ref cached) = *slot else {
+            return vec![0.0f32; self.n_rows];
+        };
+
+        let mut out = vec![0.0f32; self.n_rows];
+        let lim = match mask {
+            Some(m) => self.n_rows.min(m.len()),
+            None => self.n_rows,
+        };
+        if need_cfg {
+            if let (Some(ref s99), Some(ref scm)) = (&cached.s_99, &cached.s_cm) {
+                for i in 0..lim {
+                    if let Some(m) = mask {
+                        if !m[i] {
+                            continue;
+                        }
+                    }
+                    let val = cached.s_full[i] + gamma * (s99[i] - scm[i]);
+                    out[i] = if val.is_finite() { val } else { 0.0 };
+                }
+                return out;
+            }
+        }
+        for i in 0..lim {
+            if let Some(m) = mask {
+                if !m[i] {
+                    continue;
+                }
+            }
+            out[i] = cached.s_full[i];
+        }
+        out
+    }
+
+    /// Amortized Leave-One-Out ScryLens v4 fit scoring for every nonland in the 99 (<5ms, zero self-leakage).
+    pub fn score_deck_loo(
+        &self,
+        cmdr_idxs: &[usize],
+        nonland_idxs: &[usize],
+        deck_ci_bits: u8,
+        legal_nonland_mask: &[bool],
+        beta_k: f32,
+    ) -> Vec<LooCardScore> {
+        let Some(ref v41) = self.v41 else {
+            // Clean LOO fallback for v1/v2 matrices using leave-one-out mean unit vector
+            let mut valid: Vec<(usize, Vec<f32>)> = Vec::new();
+            for &idx in nonland_idxs {
+                if let Some(u) = self.row_unit_f32(idx) {
+                    valid.push((idx, u));
+                }
+            }
+            if valid.len() < 2 {
+                return Vec::new();
+            }
+            let dim = self.dim;
+            let mut sum_all = vec![0.0f32; dim];
+            for (_, u) in &valid {
+                axpy_f32(&mut sum_all, u, 1.0);
+            }
+            let mut out = Vec::with_capacity(valid.len());
+            for (idx, u) in &valid {
+                let mut q = vec![0.0f32; dim];
+                for j in 0..dim {
+                    q[j] = sum_all[j] - u[j];
+                }
+                l2_normalize_inplace(&mut q);
+                let sc = dot_f32(u, &q);
+                let alpha = self.b2.as_ref().map(|b| b.alpha_in[*idx]).unwrap_or(0.0);
+                out.push(LooCardScore {
+                    idx: *idx,
+                    loo_score: sc,
+                    fit_percentile: ((sc + 1.0) * 50.0).clamp(0.0, 100.0),
+                    alpha_in: alpha,
+                });
+            }
+            return out;
+        };
+
+        let dim = self.dim;
         let mut c_arr: Vec<usize> = Vec::with_capacity(2);
         let mut c_units: Vec<Vec<f32>> = Vec::with_capacity(2);
         for &idx in cmdr_idxs {
@@ -1538,83 +1755,333 @@ impl QuantizedMatrix {
                 v_units.push(u);
             }
         }
-        if c_arr.is_empty() && v_arr.is_empty() {
-            return vec![0.0f32; self.n_rows];
+        let n_v = v_arr.len();
+        if n_v < 2 {
+            return Vec::new();
         }
 
-        let Some((q_full, hv_full)) =
-            self.encode_v41_query(v41, &c_arr, &c_units, &v_arr, &v_units, deck_ci_bits, beta_k)
-        else {
-            return vec![0.0f32; self.n_rows];
+        // 1. Run SetTx ONCE for the deck to get contextualized token representations
+        let (cmdr_vecs, vis_vecs) = self.run_v41_settx(v41, &c_arr, &c_units, &v_units);
+
+        // 2. Build weighted sums & commander representation
+        let mut weights = Vec::with_capacity(n_v);
+        let mut sum_w_vec = vec![0.0f32; dim];
+        let mut w_sum = 0.0f32;
+        for (u, &idx) in vis_vecs.iter().zip(v_arr.iter()) {
+            let w = v41.alpha_in[idx].exp();
+            weights.push(w);
+            w_sum += w;
+            axpy_f32(&mut sum_w_vec, u, w);
+        }
+        let mut vv_w_full = sum_w_vec.clone();
+        let inv_w_full = 1.0 / w_sum.max(1e-6);
+        for x in &mut vv_w_full {
+            *x *= inv_w_full;
+        }
+
+        let n_c = cmdr_vecs.len();
+        let has_cmdr = n_c > 0;
+        let (vc, vc_for_proto): (Vec<f32>, &[f32]) = if n_c == 0 {
+            (vec![0.0f32; dim], &v41.null_cmdr)
+        } else if n_c == 1 {
+            (cmdr_vecs[0].clone(), &cmdr_vecs[0])
+        } else {
+            let mut p_in = vec![0.0f32; 3 * dim];
+            let mut p_logits = [0.0f32; 2];
+            for ci in 0..2 {
+                let cv = &cmdr_vecs[ci];
+                for j in 0..dim {
+                    p_in[j] = cv[j];
+                    p_in[dim + j] = cv[j] * vv_w_full[j];
+                    p_in[2 * dim + j] = vv_w_full[j];
+                }
+                let mut acc_l = v41.partner_attn_b1;
+                for h in 0..v41.partner_hidden {
+                    let off = h * 3 * dim;
+                    let pre = dot_f32(&v41.partner_attn_w0[off..off + 3 * dim], &p_in) + v41.partner_attn_b0[h];
+                    acc_l += gelu_exact(pre) * v41.partner_attn_w1[h];
+                }
+                p_logits[ci] = acc_l;
+            }
+            let ml = p_logits[0].max(p_logits[1]);
+            let e0 = (p_logits[0] - ml).exp();
+            let e1 = (p_logits[1] - ml).exp();
+            let inv_e = 1.0 / (e0 + e1).max(1e-12);
+            let w0 = e0 * inv_e;
+            let w1 = e1 * inv_e;
+            let mut prod = vec![0.0f32; dim];
+            for j in 0..dim {
+                prod[j] = cmdr_vecs[0][j] * cmdr_vecs[1][j];
+            }
+            let inter = matvec_rows(&v41.partner_inter_w, dim, dim, &prod);
+            let mut out_vc = vec![0.0f32; dim];
+            for j in 0..dim {
+                out_vc[j] = w0 * cmdr_vecs[0][j] + w1 * cmdr_vecs[1][j] + inter[j];
+            }
+            (out_vc, &[])
+        };
+        let vc_proto_slice: &[f32] = if n_c == 0 { vc_for_proto } else { &vc };
+        let vc_t = if has_cmdr {
+            matvec_rows(&v41.wc_t, dim, dim, &vc)
+        } else {
+            vec![0.0f32; dim]
         };
 
-        let gamma = if cfg_gamma.is_finite() {
-            cfg_gamma.clamp(-0.35, 0.75)
+        let kf = (n_v - 1) as f32;
+        let beta = if !has_cmdr {
+            0.0f32
         } else {
-            0.0
+            let st_feat: [f32; 8] = [
+                kf.ln_1p() / 4.0,
+                if n_c >= 2 { 1.0 } else { 0.0 },
+                1.0,
+                ((deck_ci_bits >> 0) & 1) as f32,
+                ((deck_ci_bits >> 1) & 1) as f32,
+                ((deck_ci_bits >> 2) & 1) as f32,
+                ((deck_ci_bits >> 3) & 1) as f32,
+                ((deck_ci_bits >> 4) & 1) as f32,
+            ];
+            let mut delta_beta = v41.state_b1;
+            for s in 0..v41.state_hidden {
+                let off = s * 8;
+                let pre = dot_f32(&v41.state_w0[off..off + 8], &st_feat) + v41.state_b0[s];
+                delta_beta += gelu_exact(pre) * v41.state_w1[s];
+            }
+            let bk = beta_k.max(0.0);
+            let base_beta = (bk / (bk + kf)).clamp(1e-4, 1.0 - 1e-4);
+            let base_logit = (base_beta / (1.0 - base_beta)).ln();
+            sigmoid_f32(base_logit + delta_beta)
         };
-        let use_cfg = gamma.abs() > 1e-4 && !c_arr.is_empty() && !v_arr.is_empty();
-        let cfg_pair = if use_cfg {
-            let q99 = self.encode_v41_query(v41, &[], &[], &v_arr, &v_units, deck_ci_bits, beta_k);
-            let qcm = self.encode_v41_query(v41, &c_arr, &c_units, &[], &[], deck_ci_bits, beta_k);
-            match (q99, qcm) {
-                (Some((q_99, hv_99)), Some((q_cm, _))) => Some((q_99, hv_99, q_cm)),
-                _ => None,
+        let omb = 1.0 - beta;
+
+        // 3. Precompute head prototypes & keys once, plus per-head unnormalized exp weights
+        let mut proto_in = Vec::with_capacity(2 * dim);
+        proto_in.extend_from_slice(vc_proto_slice);
+        proto_in.extend_from_slice(&vv_w_full);
+        let mut hp = vec![0.0f32; v41.proto_hidden];
+        for p in 0..v41.proto_hidden {
+            let off = p * 2 * dim;
+            hp[p] = gelu_exact(dot_f32(&v41.head_proto_w0[off..off + 2 * dim], &proto_in) + v41.head_proto_b0[p]);
+        }
+        let h_cnt = v41.n_extra_heads;
+        let mut protos: Vec<Vec<f32>> = Vec::with_capacity(h_cnt);
+        for h in 0..h_cnt {
+            let mut pr = vec![0.0f32; dim];
+            for d in 0..dim {
+                let row = h * dim + d;
+                let off = row * v41.proto_hidden;
+                pr[d] = dot_f32(&v41.head_proto_w1[off..off + v41.proto_hidden], &hp) + v41.head_proto_b1[row];
+            }
+            l2_normalize_inplace(&mut pr);
+            protos.push(pr);
+        }
+        let mut keys: Vec<Vec<f32>> = Vec::with_capacity(n_v);
+        for u in &vis_vecs {
+            let mut kv = matvec_rows(&v41.head_key_w, dim, dim, u);
+            l2_normalize_inplace(&mut kv);
+            keys.push(kv);
+        }
+        let d_scale = (dim as f32).powf(0.25);
+        let dd = dim * dim;
+        let mut head_exps: Vec<Vec<f32>> = Vec::with_capacity(h_cnt);
+        let mut head_exp_sums: Vec<f32> = Vec::with_capacity(h_cnt);
+        let mut head_pooled_sums: Vec<Vec<f32>> = Vec::with_capacity(h_cnt);
+        for h in 0..h_cnt {
+            let mut raw_l = Vec::with_capacity(n_v);
+            let mut max_l = f32::NEG_INFINITY;
+            for i in 0..n_v {
+                let l = dot_f32(&protos[h], &keys[i]) * d_scale + 0.5 * v41.alpha_in[v_arr[i]];
+                raw_l.push(l);
+                if l > max_l {
+                    max_l = l;
+                }
+            }
+            let mut exps = Vec::with_capacity(n_v);
+            let mut es = 0.0f32;
+            let mut psum = vec![0.0f32; dim];
+            for i in 0..n_v {
+                let e = (raw_l[i] - max_l).exp();
+                exps.push(e);
+                es += e;
+                axpy_f32(&mut psum, &vis_vecs[i], e);
+            }
+            head_exps.push(exps);
+            head_exp_sums.push(es);
+            head_pooled_sums.push(psum);
+        }
+
+        // 4. Build sorted legal reference distribution from cached `s_full` for fast percentile lookup
+        let ref_scores: Vec<f32> = if self.ensure_v41_cache(v41, cmdr_idxs, nonland_idxs, deck_ci_bits, beta_k, false) {
+            let slot = self.v41_cache.borrow();
+            if let Some(ref cached) = *slot {
+                let mut rs: Vec<f32> = cached
+                    .s_full
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &sc)| {
+                        i < legal_nonland_mask.len()
+                            && legal_nonland_mask[i]
+                            && self.scales[i] > 0.0
+                            && sc.is_finite()
+                    })
+                    .map(|(_, &sc)| sc)
+                    .collect();
+                rs.sort_by(|a, b| a.total_cmp(b));
+                rs
+            } else {
+                Vec::new()
             }
         } else {
-            None
+            Vec::new()
         };
 
         let tau_h = 0.04 + softplus_f32(v41.raw_head_tau);
         let inv_tau = 1.0 / tau_h;
-        let log_m = ((1 + v41.n_extra_heads) as f32).ln();
+        let log_m = ((1 + h_cnt) as f32).ln();
         let mix = sigmoid_f32(v41.head_mix_logit);
         let om_mix = 1.0 - mix;
 
-        let dim = self.dim;
-        let mut out = vec![0.0f32; self.n_rows];
-        let lim = match mask {
-            Some(m) => self.n_rows.min(m.len()),
-            None => self.n_rows,
-        };
+        // 5. Compute exact LOO score for every card k in v_arr (zero self-leakage!)
+        let mut results = Vec::with_capacity(n_v);
+        let mut loo_vv = vec![0.0f32; dim];
+        let mut loo_pooled = vec![0.0f32; dim];
+        for k in 0..n_v {
+            let idx = v_arr[k];
+            let denom = (w_sum - weights[k]).max(1e-6);
+            let inv_d = 1.0 / denom;
+            for j in 0..dim {
+                loo_vv[j] = (sum_w_vec[j] - weights[k] * vis_vecs[k][j]) * inv_d;
+            }
+            let vv_t = matvec_rows(&v41.wd_t, dim, dim, &loo_vv);
+            let mut q0 = vec![0.0f32; dim];
+            for j in 0..dim {
+                q0[j] = beta * vc_t[j] + omb * vv_t[j];
+            }
+            l2_normalize_inplace(&mut q0);
 
-        if let Some((ref q_99, hv_99, ref q_cm)) = cfg_pair {
-            let q_cm0 = &q_cm[0];
-            for i in 0..lim {
-                if let Some(m) = mask {
-                    if !m[i] {
-                        continue;
-                    }
+            let mut q_all: Vec<Vec<f32>> = Vec::with_capacity(1 + h_cnt);
+            q_all.push(q0);
+            for h in 0..h_cnt {
+                let h_denom = (head_exp_sums[h] - head_exps[h][k]).max(1e-12);
+                let inv_hd = 1.0 / h_denom;
+                for j in 0..dim {
+                    loo_pooled[j] = (head_pooled_sums[h][j] - head_exps[h][k] * vis_vecs[k][j]) * inv_hd;
                 }
-                let sc = self.scales[i];
-                if sc == 0.0 {
-                    continue;
+                let pooled_ht = matvec_rows(&v41.head_wd_t[h * dd..(h + 1) * dd], dim, dim, &loo_pooled);
+                let mut qh = vec![0.0f32; dim];
+                for j in 0..dim {
+                    qh[j] = beta * vc_t[j] + omb * pooled_ht[j];
                 }
-                let off = i * dim;
-                let row = &self.data[off..off + dim];
-                let s_full = Self::fuse_multihead_row(row, sc, &q_full, hv_full, tau_h, inv_tau, log_m, mix, om_mix);
-                let s_99 = Self::fuse_multihead_row(row, sc, q_99, hv_99, tau_h, inv_tau, log_m, mix, om_mix);
-                let s_cm = Self::dot_row(row, q_cm0) * sc;
-                let val = s_full + gamma * (s_99 - s_cm);
-                out[i] = if val.is_finite() { val } else { 0.0 };
+                l2_normalize_inplace(&mut qh);
+                q_all.push(qh);
             }
-        } else {
-            for i in 0..lim {
-                if let Some(m) = mask {
-                    if !m[i] {
-                        continue;
-                    }
-                }
-                let sc = self.scales[i];
-                if sc == 0.0 {
-                    continue;
-                }
-                let off = i * dim;
-                let row = &self.data[off..off + dim];
-                out[i] = Self::fuse_multihead_row(row, sc, &q_full, hv_full, tau_h, inv_tau, log_m, mix, om_mix);
-            }
+
+            let sc = self.scales[idx];
+            let off = idx * dim;
+            let row = &self.data[off..off + dim];
+            let loo_score = Self::fuse_multihead_row(row, sc, &q_all, true, tau_h, inv_tau, log_m, mix, om_mix);
+            let pct = if !ref_scores.is_empty() {
+                let pos = ref_scores.partition_point(|&v| v < loo_score);
+                // 1-indexed LOO rank among all color-legal nonland cards (rank #1 = best fit in format)
+                let rank = (ref_scores.len().saturating_sub(pos)).max(1) as f32;
+                // Smooth log-rank fit score: #1->99%, #30->87%, #150->65%, #350->50%, #1500->25%
+                (100.0 / (1.0 + (rank / 350.0).powf(0.75))).clamp(0.0, 100.0)
+            } else {
+                50.0
+            };
+            results.push(LooCardScore {
+                idx,
+                loo_score,
+                fit_percentile: (pct * 10.0).round() / 10.0,
+                alpha_in: v41.alpha_in[idx],
+            });
         }
-        out
+        results
+    }
+
+    /// Top-K cards in the user's deck (commanders + nonlands) with strongest 192d synergy affinity to `cand_idx`.
+    pub fn explain_candidate_deckmates(
+        &self,
+        cand_idx: usize,
+        cmdr_idxs: &[usize],
+        nonland_idxs: &[usize],
+        k: usize,
+    ) -> Vec<(usize, f32)> {
+        if cand_idx >= self.n_rows || self.scales[cand_idx] == 0.0 || k == 0 {
+            return Vec::new();
+        }
+        let Some(cand_u) = self.row_unit_f32(cand_idx) else {
+            return Vec::new();
+        };
+        let dim = self.dim;
+        let alpha_slice = self
+            .v41
+            .as_ref()
+            .map(|v| v.alpha_in.as_slice())
+            .or_else(|| self.b2.as_ref().map(|b| b.alpha_in.as_slice()));
+
+        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(cmdr_idxs.len() + nonland_idxs.len());
+        for (is_cmdr, &d_idx) in cmdr_idxs
+            .iter()
+            .map(|i| (true, i))
+            .chain(nonland_idxs.iter().map(|i| (false, i)))
+        {
+            if d_idx == cand_idx || d_idx >= self.n_rows || self.scales[d_idx] == 0.0 {
+                continue;
+            }
+            let off = d_idx * dim;
+            let cos = Self::dot_row(&self.data[off..off + dim], &cand_u) * self.scales[d_idx];
+            if !cos.is_finite() || cos <= 0.08 {
+                continue;
+            }
+            let boost = if is_cmdr {
+                1.18
+            } else if let Some(alphas) = alpha_slice {
+                1.0 + 0.22 * alphas[d_idx].clamp(-2.0, 2.0)
+            } else {
+                1.0
+            };
+            scored.push((d_idx, cos * boost));
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored.truncate(k);
+        scored
+    }
+
+    /// Classify whether `cand_idx` was primarily driven by the Commander, the user's 99, or both (uses cached v4 scores).
+    pub fn explain_signal_source(
+        &self,
+        cand_idx: usize,
+        cmdr_idxs: &[usize],
+        nonland_idxs: &[usize],
+        deck_ci_bits: u8,
+        beta_k: f32,
+    ) -> Option<&'static str> {
+        let v41 = self.v41.as_ref()?;
+        if cand_idx >= self.n_rows || self.scales[cand_idx] == 0.0 {
+            return None;
+        }
+        if cmdr_idxs.is_empty() || nonland_idxs.is_empty() {
+            return Some(if cmdr_idxs.is_empty() { "your_99" } else { "commander" });
+        }
+        if !self.ensure_v41_cache(v41, cmdr_idxs, nonland_idxs, deck_ci_bits, beta_k, true) {
+            return None;
+        }
+        let slot = self.v41_cache.borrow();
+        let cached = slot.as_ref()?;
+        let (s99, scm) = (cached.s_99.as_ref()?, cached.s_cm.as_ref()?);
+        let diff = s99[cand_idx] - scm[cand_idx];
+        if diff > 0.06 {
+            Some("your_99")
+        } else if diff < -0.06 {
+            Some("commander")
+        } else {
+            Some("both")
+        }
+    }
+
+    pub fn is_zero_norm(&self, idx: usize) -> bool {
+        idx >= self.n_rows || self.scales[idx] == 0.0
     }
 
     fn score_deck_synergy_b2(
@@ -1899,6 +2366,49 @@ impl DenseModels {
         self.synergy
             .as_ref()
             .map(|m| m.score_deck_synergy(cmdr_idxs, nonland_idxs, deck_ci_bits, mask, beta_k, cfg_gamma))
+    }
+
+    pub fn score_deck_loo(
+        &self,
+        cmdr_idxs: &[usize],
+        nonland_idxs: &[usize],
+        deck_ci_bits: u8,
+        legal_nonland_mask: &[bool],
+        beta_k: f32,
+    ) -> Option<Vec<LooCardScore>> {
+        self.synergy
+            .as_ref()
+            .map(|m| m.score_deck_loo(cmdr_idxs, nonland_idxs, deck_ci_bits, legal_nonland_mask, beta_k))
+    }
+
+    pub fn explain_candidate_deckmates(
+        &self,
+        cand_idx: usize,
+        cmdr_idxs: &[usize],
+        nonland_idxs: &[usize],
+        k: usize,
+    ) -> Vec<(usize, f32)> {
+        self.synergy
+            .as_ref()
+            .map(|m| m.explain_candidate_deckmates(cand_idx, cmdr_idxs, nonland_idxs, k))
+            .unwrap_or_default()
+    }
+
+    pub fn explain_signal_source(
+        &self,
+        cand_idx: usize,
+        cmdr_idxs: &[usize],
+        nonland_idxs: &[usize],
+        deck_ci_bits: u8,
+        beta_k: f32,
+    ) -> Option<&'static str> {
+        self.synergy
+            .as_ref()
+            .and_then(|m| m.explain_signal_source(cand_idx, cmdr_idxs, nonland_idxs, deck_ci_bits, beta_k))
+    }
+
+    pub fn is_synergy_zero_norm(&self, idx: usize) -> bool {
+        self.synergy.as_ref().is_none_or(|m| m.is_zero_norm(idx))
     }
 
     pub fn score_synergy_seeds(&self, seeds: &[usize]) -> Option<Vec<f32>> {

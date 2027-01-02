@@ -27,8 +27,9 @@ const SERVER_INFO = {
 };
 const SERVER_INSTRUCTIONS =
   "Zero-install Magic: The Gathering Commander search engine over daily Scryfall Oracle Cards, Scryfall Functional Tags, " +
-  "ScryLens v4 whole-deck embeddings, December 2026 Commander Bracket estimation, and 130k+ Commander Spellbook combos. " +
-  "Prefer scrylens_discover for concept + whole-deck synergy searches, scrylens_gaps and scrylens_combos for deck audits, " +
+  "ScryLens v4 whole-deck Set Transformer AI, December 2026 Commander Bracket estimation, and 130k+ Commander Spellbook combos. " +
+  "Prefer scrylens_upgrade for 1-shot deck upgrade audits (gaps + fixes + synergy + sleepers + cuts), scrylens_cuts to audit weakest fits & self-nonbos, " +
+  "scrylens_discover for concept + whole-deck synergy searches, scrylens_gaps and scrylens_combos for deck audits, " +
   "scrylens_card_detail to verify full oracle text, and scrylens_show_swaps whenever presenting concrete Cut -> Add deck replacements " +
   "so interactive visual cards render directly in MCP Apps hosts. Color identities accept guild/shard/wedge names like 'esper', 'mardu', 'sultai', 'colorless'.";
 
@@ -246,6 +247,61 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: "scrylens_cuts",
+    description:
+      "Run ScryLens v4 amortized Leave-One-Out deck fit scoring + incumbent guardrail self-audit to identify self-nonbos (cards clashing with your commander or shell) and lowest-fit flex cut candidates while protecting unique spice, sole role providers, and combo pieces.",
+    annotations: READ_ONLY_NET_ANNOTATIONS,
+    _meta: uiToolMeta(UI_URI_DECK_AUDIT),
+    inputSchema: {
+      type: "object",
+      properties: {
+        deck: {
+          type: "string",
+          description: "Pasted multi-line Commander decklist or public Archidekt / Scryfall / MTGGoldfish / Deckstats / TappedOut / ScryLens share URL.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 40,
+          default: 12,
+          description: "Maximum top cut candidates to return.",
+        },
+      },
+      required: ["deck"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "scrylens_upgrade",
+    description:
+      "One-shot Commander deck upgrade bundle: runs gap & Bracket analysis, ScryLens v4 LOO cut & self-nonbo audit, targeted picks per detected gap, plus top whole-deck synergy, hidden-gem sleeper, and recent-release picks in a single tool call.",
+    annotations: READ_ONLY_NET_ANNOTATIONS,
+    _meta: uiToolMeta(UI_URI_DECK_AUDIT, { auxPaneTitle: "ScryLens Deck Workbench", tabKey: "resourceUri" }),
+    inputSchema: {
+      type: "object",
+      properties: {
+        deck: {
+          type: "string",
+          description: "Pasted multi-line Commander decklist or public Archidekt / Scryfall / MTGGoldfish / Deckstats / TappedOut / ScryLens share URL.",
+        },
+        per_gap: { type: "integer", minimum: 1, maximum: 10, default: 5, description: "Upgrade picks per detected role gap." },
+        top: { type: "integer", minimum: 1, maximum: 25, default: 10, description: "Top whole-deck ScryLens v4 picks." },
+        no_gc: { type: "boolean", default: false, description: "Exclude Commander Bracket Game Changers." },
+        max_gc: { type: "integer", minimum: 0, maximum: 6, description: "Auto-enforce no_gc if deck already meets this Game Changer cap (e.g. 3 for Bracket 3)." },
+        tactical_steer: {
+          type: "number",
+          minimum: -0.35,
+          maximum: 0.75,
+          default: 0,
+          description: "ScryLens v4 Match Focus (-0.20 commander staples, 0 balanced, +0.25 your 99 first, +0.50 deep 99 synergy).",
+        },
+        exclude_two_card_combos: { type: "boolean", default: false, description: "Hide cards that complete a 2-card Spellbook combo." },
+      },
+      required: ["deck"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "scrylens_show_swaps",
     description:
       "Render an interactive side-by-side Cut -> Add replacement card widget inside MCP Apps hosts (Claude, ChatGPT, VS Code, etc.) with real Scryfall artwork, mana/price deltas, oracle text, and Accept / Skip / Find Alternative actions. Call this whenever presenting concrete card replacements for a Commander deck.",
@@ -280,6 +336,162 @@ export const MCP_TOOLS = [
 ] as const;
 
 const KNOWN_TOOL_NAMES = new Set<string>(MCP_TOOLS.map((t) => t.name));
+
+export interface McpPromptSpec {
+  name: string;
+  description: string;
+  arguments: Array<{ name: string; description: string; required?: boolean }>;
+}
+
+export const MCP_PROMPTS: readonly McpPromptSpec[] = [
+  {
+    name: "upgrade-deck",
+    description: "Run a complete ScryLens v4 upgrade pass (gaps, cuts, self-nonbos, synergies) and present visual Cut -> Add swaps.",
+    arguments: [
+      { name: "deck", description: "Commander decklist text or public deck URL (Archidekt, Scryfall, MTGGoldfish, Deckstats, TappedOut, or ScryLens #deck=).", required: true },
+      { name: "target_bracket", description: "Optional target Commander Bracket (1-5, default: match deck's current bracket)." },
+      { name: "budget_eur", description: "Optional max card budget in EUR (e.g. '10')." },
+    ],
+  },
+  {
+    name: "find-cuts",
+    description: "Audit a Commander deck for self-nonbos and weakest ScryLens v4 Leave-One-Out fits to trim cards down to 100.",
+    arguments: [
+      { name: "deck", description: "Commander decklist text or public deck URL.", required: true },
+      { name: "cards_to_cut", description: "Number of cards to cut (default: 5)." },
+    ],
+  },
+  {
+    name: "bracket-audit",
+    description: "Check December 2026 Commander Bracket compliance (Game Changers, fast mana, MLD, extra turns, 2-card combos) and propose bracket-safe swaps.",
+    arguments: [
+      { name: "deck", description: "Commander decklist text or public deck URL.", required: true },
+      { name: "target_bracket", description: "Desired Commander Bracket level (e.g. '2' or '3')." },
+    ],
+  },
+  {
+    name: "combo-check",
+    description: "Scan a Commander deck against 130,000+ Commander Spellbook combos (in-deck, conditional, and 1-card-away lines).",
+    arguments: [
+      { name: "deck", description: "Commander decklist text or public deck URL.", required: true },
+    ],
+  },
+  {
+    name: "budget-swaps",
+    description: "Find affordable high-synergy replacements for the most expensive or clunkiest cards in a Commander deck.",
+    arguments: [
+      { name: "deck", description: "Commander decklist text or public deck URL.", required: true },
+      { name: "max_card_eur", description: "Target price ceiling per replacement card in EUR (default: 3)." },
+    ],
+  },
+] as const;
+
+function renderPromptMessages(name: string, rawArgs: Record<string, unknown>): {
+  description: string;
+  messages: Array<{ role: "user"; content: { type: "text"; text: string } }>;
+} {
+  const deck = typeof rawArgs.deck === "string" ? rawArgs.deck.trim() : "";
+  if (!deck) {
+    throw new InvalidParamsError(`Prompt '${name}' requires a non-empty 'deck' argument.`);
+  }
+  switch (name) {
+    case "upgrade-deck": {
+      const bracket = typeof rawArgs.target_bracket === "string" && rawArgs.target_bracket.trim() ? ` Target Bracket: ${rawArgs.target_bracket.trim()}.` : "";
+      const budget = typeof rawArgs.budget_eur === "string" && rawArgs.budget_eur.trim() ? ` Prefer cards under €${rawArgs.budget_eur.trim()}.` : "";
+      return {
+        description: "Full ScryLens v4 Commander upgrade workflow with visual swaps",
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text:
+                `Run a complete Commander upgrade audit on the deck below.${bracket}${budget}\n` +
+                `1. Call \`scrylens_upgrade\` with the deck (set \`max_gc: 3\` and \`exclude_two_card_combos: true\` if targeting Bracket 3 or lower).\n` +
+                `2. Verify any non-obvious card interactions with \`scrylens_card_detail\`.\n` +
+                `3. Conclude by calling \`scrylens_show_swaps\` with 5–8 concrete Cut -> Add replacements prioritized by self-nonbos, role gaps, and ScryLens v4 fit.\n\nDeck:\n${deck}`,
+            },
+          },
+        ],
+      };
+    }
+    case "find-cuts": {
+      const n = typeof rawArgs.cards_to_cut === "string" && rawArgs.cards_to_cut.trim() ? rawArgs.cards_to_cut.trim() : "5";
+      return {
+        description: "ScryLens v4 Leave-One-Out cut audit & self-nonbo detector",
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text:
+                `Help me cut ${n} cards from this Commander deck.\n` +
+                `1. Call \`scrylens_cuts\` and \`scrylens_gaps\` on the deck.\n` +
+                `2. Flag any incumbent self-nonbos first, then rank flex cuts by ScryLens v4 LOO fit while preserving unique engines, combo pieces, and sole role providers.\n` +
+                `3. Explain each cut concisely with its role and curve impact.\n\nDeck:\n${deck}`,
+            },
+          },
+        ],
+      };
+    }
+    case "bracket-audit": {
+      const target = typeof rawArgs.target_bracket === "string" && rawArgs.target_bracket.trim() ? rawArgs.target_bracket.trim() : "3";
+      return {
+        description: "December 2026 Commander Bracket compliance audit",
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text:
+                `Audit this Commander deck for December 2026 Commander Bracket ${target} compliance.\n` +
+                `1. Call \`scrylens_gaps\` and \`scrylens_combos\` on the deck.\n` +
+                `2. List every Game Changer (including fast mana), MLD piece, extra-turn chain, or early 2-card infinite combo pushing it above Bracket ${target}.\n` +
+                `3. Use \`scrylens_discover\` (with \`no_gc: true\` and \`exclude_two_card_combos: true\`) to find clean replacements and display them via \`scrylens_show_swaps\`.\n\nDeck:\n${deck}`,
+            },
+          },
+        ],
+      };
+    }
+    case "combo-check":
+      return {
+        description: "Commander Spellbook in-deck and 1-card-away combo report",
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text:
+                `Scan this Commander deck for all Commander Spellbook combos.\n` +
+                `1. Call \`scrylens_combos\` and \`scrylens_gaps\` on the deck.\n` +
+                `2. Summarize active in-deck combos, conditional combos, and the cleanest 1-card-away combo lines (noting whether adding them changes the Bracket).\n\nDeck:\n${deck}`,
+            },
+          },
+        ],
+      };
+    case "budget-swaps": {
+      const cap = typeof rawArgs.max_card_eur === "string" && rawArgs.max_card_eur.trim() ? rawArgs.max_card_eur.trim() : "3";
+      return {
+        description: "Budget-friendly Commander deck upgrades",
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text:
+                `Find high-synergy budget upgrades (ideally under €${cap} each) for this Commander deck.\n` +
+                `1. Call \`scrylens_upgrade\` and \`scrylens_cuts\` on the deck.\n` +
+                `2. Also use \`scrylens_similar\` on any overpriced staples to surface budget mechanical equivalents.\n` +
+                `3. Present the top 5 budget Cut -> Add replacements using \`scrylens_show_swaps\`.\n\nDeck:\n${deck}`,
+            },
+          },
+        ],
+      };
+    }
+    default:
+      throw new InvalidParamsError(`Unknown prompt: ${name}`);
+  }
+}
 
 export async function readBoundedJsonBody(request: Request, maxBytes = MAX_JSON_BODY_BYTES): Promise<unknown> {
   const cl = request.headers.get("Content-Length");
@@ -406,7 +618,7 @@ export function slimHit(raw: Record<string, unknown>, fullDetail = false): Recor
   if (Array.isArray(raw.functional_tags) && raw.functional_tags.length > 0) {
     out.functional_tags = raw.functional_tags.slice(0, fullDetail ? 16 : 6);
   }
-  for (const k of ["rrf_score", "sim", "relevance", "channel_groups", "two_card_combo_with", "guardrail_warnings"]) {
+  for (const k of ["rrf_score", "sim", "relevance", "channel_groups", "two_card_combo_with", "guardrail_warnings", "why"]) {
     if (raw[k] !== undefined && raw[k] !== null) {
       out[k] = raw[k];
     }
@@ -427,11 +639,13 @@ function isAllowedMcpOrigin(origin: string, requestOrigin: string, extraAllowed?
   return false;
 }
 
-function mcpHeaders(origin: string | null): Record<string, string> {
+function mcpHeaders(origin: string | null, protocolVersion?: string): Record<string, string> {
   const hdrs: Record<string, string> = {
     "Access-Control-Allow-Methods": "POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Authorization",
     "Access-Control-Expose-Headers": "Mcp-Session-Id, MCP-Protocol-Version",
+    "X-Content-Type-Options": "nosniff",
+    "MCP-Protocol-Version": protocolVersion || DEFAULT_PROTOCOL_VERSION,
     Vary: "Origin",
   };
   if (origin) {
@@ -480,12 +694,19 @@ interface ExecutedToolPayload {
   ui?: Record<string, unknown>;
 }
 
+interface ToolExecOpts {
+  waitUntil?: (p: Promise<unknown>) => void;
+  moxfieldUserAgent?: string;
+}
+
 async function executeTool(
   engine: ScrylensWasmEngine,
   name: string,
   args: Record<string, unknown>,
-  waitUntil?: (p: Promise<unknown>) => void
+  opts: ToolExecOpts = {}
 ): Promise<ExecutedToolPayload> {
+  const { waitUntil, moxfieldUserAgent } = opts;
+  const deckOpts = moxfieldUserAgent ? { moxfieldUserAgent } : undefined;
   switch (name) {
     case "scrylens_status": {
       await engine.ensureReady(waitUntil);
@@ -494,40 +715,38 @@ async function executeTool(
 
     case "scrylens_discover": {
       const forDeckRaw = typeof args.for_deck === "string" ? args.for_deck : undefined;
-      const forDeckText = forDeckRaw ? await resolveDeckInput(forDeckRaw, "for_deck") : undefined;
+      const forDeckText = forDeckRaw ? await resolveDeckInput(forDeckRaw, "for_deck", deckOpts) : undefined;
       const like = asStringArray(args.like, MAX_SIMILAR_SEEDS);
       const steerVal =
         typeof args.tactical_steer === "number" && Number.isFinite(args.tactical_steer)
           ? Math.max(-0.35, Math.min(0.75, args.tactical_steer))
           : undefined;
-      const res = await engine.discover(
-        {
-          concept: normalizeConcept(args.concept),
-          tags: asStringArray(args.tags),
-          any_tags: normalizeAnyTags(args.any_tags),
-          not_tags: asStringArray(args.not_tags),
-          like,
-          for_deck_text: forDeckText,
-          ci: typeof args.ci === "string" ? args.ci : undefined,
-          mv_min: typeof args.mv_min === "number" && Number.isFinite(args.mv_min) ? args.mv_min : undefined,
-          mv_max: typeof args.mv_max === "number" && Number.isFinite(args.mv_max) ? args.mv_max : undefined,
-          card_types: asStringArray(args.card_types),
-          not_types: asStringArray(args.not_types),
-          no_gc: Boolean(args.no_gc),
-          max_gc: typeof args.max_gc === "number" && Number.isFinite(args.max_gc) ? Math.max(0, Math.floor(args.max_gc)) : undefined,
-          exclude_lands: args.exclude_lands === undefined ? undefined : Boolean(args.exclude_lands),
-          exclude_two_card_combos: Boolean(args.exclude_two_card_combos),
-          exclude_all_combos: Boolean(args.exclude_all_combos),
-          previously_cut: asStringArray(args.previously_cut, 200),
-          apply_deck_guardrails: args.apply_deck_guardrails === undefined ? true : Boolean(args.apply_deck_guardrails),
-          synergy_cfg_gamma: steerVal,
-          new_only: Boolean(args.new_only),
-          strict_structured: args.strict_structured === undefined ? true : Boolean(args.strict_structured),
-          sort: typeof args.sort === "string" ? args.sort : "rrf",
-          top: clampInt(args.top, DEFAULT_TOP, 1, MAX_TOP),
-        },
-        waitUntil
-      );
+      const discoverReq = {
+        concept: normalizeConcept(args.concept),
+        tags: asStringArray(args.tags),
+        any_tags: normalizeAnyTags(args.any_tags),
+        not_tags: asStringArray(args.not_tags),
+        like,
+        for_deck_text: forDeckText,
+        ci: typeof args.ci === "string" ? args.ci : undefined,
+        mv_min: typeof args.mv_min === "number" && Number.isFinite(args.mv_min) ? args.mv_min : undefined,
+        mv_max: typeof args.mv_max === "number" && Number.isFinite(args.mv_max) ? args.mv_max : undefined,
+        card_types: asStringArray(args.card_types),
+        not_types: asStringArray(args.not_types),
+        no_gc: Boolean(args.no_gc),
+        max_gc: typeof args.max_gc === "number" && Number.isFinite(args.max_gc) ? Math.max(0, Math.floor(args.max_gc)) : undefined,
+        exclude_lands: args.exclude_lands === undefined ? undefined : Boolean(args.exclude_lands),
+        exclude_two_card_combos: Boolean(args.exclude_two_card_combos),
+        exclude_all_combos: Boolean(args.exclude_all_combos),
+        previously_cut: asStringArray(args.previously_cut, 200),
+        apply_deck_guardrails: args.apply_deck_guardrails === undefined ? true : Boolean(args.apply_deck_guardrails),
+        synergy_cfg_gamma: steerVal,
+        new_only: Boolean(args.new_only),
+        strict_structured: args.strict_structured === undefined ? true : Boolean(args.strict_structured),
+        sort: typeof args.sort === "string" ? args.sort : "rrf",
+        top: clampInt(args.top, DEFAULT_TOP, 1, MAX_TOP),
+      };
+      const res = await engine.discover(discoverReq, waitUntil);
       const topArr = Array.isArray(res.top) ? (res.top as Record<string, unknown>[]) : [];
       const base = {
         total_matches: res.total_matches,
@@ -541,9 +760,23 @@ async function executeTool(
         : forDeckRaw
           ? "ScryLens v4 Deck Upgrades"
           : "ScryLens v4 Card Discovery";
+      const uiInput: Record<string, unknown> = {
+        ...(forDeckRaw ? { for_deck: forDeckRaw } : {}),
+        ...(discoverReq.concept ? { concept: discoverReq.concept } : {}),
+        ...(discoverReq.tags ? { tags: discoverReq.tags } : {}),
+        ...(discoverReq.ci ? { ci: discoverReq.ci } : {}),
+        ...(discoverReq.mv_max !== undefined ? { mv_max: discoverReq.mv_max } : {}),
+        ...(discoverReq.no_gc ? { no_gc: true } : {}),
+        ...(discoverReq.max_gc !== undefined ? { max_gc: discoverReq.max_gc } : {}),
+        ...(discoverReq.exclude_lands !== undefined ? { exclude_lands: discoverReq.exclude_lands } : {}),
+        ...(discoverReq.exclude_two_card_combos ? { exclude_two_card_combos: true } : {}),
+        tactical_steer: steerVal ?? 0,
+        sort: discoverReq.sort,
+        top: discoverReq.top,
+      };
       return {
         llm: { ...base, top: topArr.map((h) => slimHit(h, false)) },
-        ui: { ...base, ui_kind: "discover", ui_title: uiTitle, top: topArr.map((h) => uiHit(h)) },
+        ui: { ...base, ui_kind: "discover", ui_title: uiTitle, ui_input: uiInput, top: topArr.map((h) => uiHit(h)) },
       };
     }
 
@@ -623,7 +856,7 @@ async function executeTool(
 
     case "scrylens_gaps": {
       const deckRaw = typeof args.deck === "string" ? args.deck : "";
-      const deckText = await resolveDeckInput(deckRaw, "deck");
+      const deckText = await resolveDeckInput(deckRaw, "deck", deckOpts);
       const raw = await engine.gaps(deckText, waitUntil);
       const cmdrs = Array.isArray(raw.commanders) ? raw.commanders.map(String) : [];
       const ui_card_art = await resolveArtMap(engine, cmdrs, waitUntil, 6);
@@ -635,7 +868,7 @@ async function executeTool(
 
     case "scrylens_combos": {
       const deckRaw = typeof args.deck === "string" ? args.deck : "";
-      const deckText = await resolveDeckInput(deckRaw, "deck");
+      const deckText = await resolveDeckInput(deckRaw, "deck", deckOpts);
       const limit = clampInt(args.limit, 25, 1, 60);
       const raw = await engine.checkCombos(deckText, limit, waitUntil);
       const comboCardNames: string[] = [];
@@ -651,6 +884,170 @@ async function executeTool(
       return {
         llm: raw,
         ui: { ...raw, ui_kind: "combos", ui_card_art },
+      };
+    }
+
+    case "scrylens_cuts": {
+      const deckRaw = typeof args.deck === "string" ? args.deck : "";
+      const deckText = await resolveDeckInput(deckRaw, "deck", deckOpts);
+      const limit = clampInt(args.limit, 12, 1, 40);
+      const [cutsRes, gapsRes] = await Promise.all([
+        engine.deckCuts(deckText, limit, waitUntil),
+        engine.gaps(deckText, waitUntil),
+      ]);
+      const cmdrs = Array.isArray(gapsRes.commanders) ? gapsRes.commanders.map(String) : [];
+      const ui_card_art = await resolveArtMap(engine, cmdrs, waitUntil, 6);
+      const slimCuts = {
+        commanders: cmdrs,
+        color_identity: gapsRes.color_identity,
+        model_loaded: cutsRes.model_loaded,
+        total_scored: cutsRes.total_scored,
+        self_nonbo_count: cutsRes.self_nonbo_count,
+        self_nonbos: cutsRes.self_nonbos,
+        top_cuts: cutsRes.top_cuts,
+      };
+      return {
+        llm: slimCuts,
+        ui: { ...gapsRes, ...slimCuts, ui_kind: "cuts", ui_card_art },
+      };
+    }
+
+    case "scrylens_upgrade": {
+      const deckRaw = typeof args.deck === "string" ? args.deck.trim() : "";
+      // Support manual Antigravity aux_pane open with `{}` gracefully
+      if (!deckRaw) {
+        const msg = "Paste a Commander decklist or Archidekt / Scryfall / MTGGoldfish / Deckstats / TappedOut URL in chat to run a ScryLens v4 upgrade audit.";
+        return {
+          llm: { ready: true, message: msg },
+          ui: { ui_kind: "audit_empty", message: msg },
+        };
+      }
+      const deckText = await resolveDeckInput(deckRaw, "deck", deckOpts);
+      const perGap = clampInt(args.per_gap, 5, 1, 10);
+      const topN = clampInt(args.top, 10, 1, 25);
+      const noGc = Boolean(args.no_gc);
+      const maxGc = typeof args.max_gc === "number" && Number.isFinite(args.max_gc) ? Math.max(0, Math.floor(args.max_gc)) : undefined;
+      const exclTwoCard = Boolean(args.exclude_two_card_combos);
+      const steerVal =
+        typeof args.tactical_steer === "number" && Number.isFinite(args.tactical_steer)
+          ? Math.max(-0.35, Math.min(0.75, args.tactical_steer))
+          : 0;
+
+      const [gapsRes, cutsRes, synRes, sleeperRes, newestRes] = await Promise.all([
+        engine.gaps(deckText, waitUntil),
+        engine.deckCuts(deckText, 10, waitUntil),
+        engine.discover(
+          {
+            for_deck_text: deckText,
+            no_gc: noGc,
+            max_gc: maxGc,
+            exclude_lands: true,
+            exclude_two_card_combos: exclTwoCard,
+            apply_deck_guardrails: true,
+            synergy_cfg_gamma: steerVal,
+            sort: "rrf",
+            top: topN,
+          },
+          waitUntil
+        ),
+        engine.discover(
+          {
+            for_deck_text: deckText,
+            no_gc: noGc,
+            max_gc: maxGc,
+            exclude_lands: true,
+            exclude_two_card_combos: exclTwoCard,
+            apply_deck_guardrails: true,
+            synergy_cfg_gamma: steerVal,
+            sort: "sleeper",
+            top: Math.min(perGap, 6),
+          },
+          waitUntil
+        ),
+        engine.discover(
+          {
+            for_deck_text: deckText,
+            no_gc: noGc,
+            max_gc: maxGc,
+            exclude_lands: true,
+            exclude_two_card_combos: exclTwoCard,
+            apply_deck_guardrails: true,
+            synergy_cfg_gamma: steerVal,
+            new_only: true,
+            sort: "newest",
+            top: Math.min(perGap, 6),
+          },
+          waitUntil
+        ),
+      ]);
+
+      // Fetch targeted gap fixes for the top 4 gaps that carry a query spec
+      const rawGaps = Array.isArray(gapsRes.gaps) ? (gapsRes.gaps as Record<string, unknown>[]) : [];
+      const gapUpgrades: Array<Record<string, unknown>> = [];
+      for (const g of rawGaps.slice(0, 4)) {
+        const q = g.query && typeof g.query === "object" ? (g.query as Record<string, unknown>) : null;
+        if (!q) continue;
+        try {
+          const gRes = await engine.discover(
+            {
+              for_deck_text: deckText,
+              tags: asStringArray(q.tags_all),
+              any_tags: normalizeAnyTags(q.any_tag_groups),
+              card_types: asStringArray(q.card_types),
+              mv_max: typeof q.mv_max === "number" ? q.mv_max : undefined,
+              no_gc: noGc,
+              max_gc: maxGc,
+              exclude_lands: Boolean(q.exclude_lands),
+              exclude_two_card_combos: exclTwoCard,
+              apply_deck_guardrails: true,
+              strict_structured: true,
+              synergy_cfg_gamma: steerVal,
+              sort: "rrf",
+              top: perGap,
+            },
+            waitUntil
+          );
+          const gTop = Array.isArray(gRes.top) ? (gRes.top as Record<string, unknown>[]) : [];
+          gapUpgrades.push({
+            id: g.id,
+            severity: g.severity,
+            summary: g.summary,
+            candidates: gTop.map((h) => slimHit(h, false)),
+          });
+        } catch {
+          // Skip gap query if tag missing
+        }
+      }
+
+      const synTop = Array.isArray(synRes.top) ? (synRes.top as Record<string, unknown>[]) : [];
+      const slTop = Array.isArray(sleeperRes.top) ? (sleeperRes.top as Record<string, unknown>[]) : [];
+      const newTop = Array.isArray(newestRes.top) ? (newestRes.top as Record<string, unknown>[]) : [];
+      const cmdrs = Array.isArray(gapsRes.commanders) ? gapsRes.commanders.map(String) : [];
+      const ui_card_art = await resolveArtMap(engine, cmdrs, waitUntil, 6);
+
+      const llmPayload = {
+        commanders: cmdrs,
+        color_identity: gapsRes.color_identity,
+        bracket: gapsRes.bracket,
+        legality_issues: gapsRes.legality_issues,
+        composition: gapsRes.composition,
+        self_nonbos: cutsRes.self_nonbos,
+        top_cuts: cutsRes.top_cuts,
+        gap_upgrades: gapUpgrades,
+        synergy_picks: synTop.map((h) => slimHit(h, false)),
+        sleeper_picks: slTop.map((h) => slimHit(h, false)),
+        new_release_picks: newTop.map((h) => slimHit(h, false)),
+      };
+      return {
+        llm: llmPayload,
+        ui: {
+          ...gapsRes,
+          self_nonbos: cutsRes.self_nonbos,
+          top_cuts: cutsRes.top_cuts,
+          synergy_picks: synTop.map((h) => uiHit(h)),
+          ui_kind: "upgrade",
+          ui_card_art,
+        },
       };
     }
 
@@ -692,18 +1089,35 @@ async function executeTool(
         if (!cutName || !addName || !reason) {
           throw new InvalidParamsError("Each swap requires non-empty `cut`, `add`, and `reason` strings.");
         }
-        const [cutRaw, addRaw] = await Promise.all([
-          engine.cardDetail(cutName, waitUntil),
-          engine.cardDetail(addName, waitUntil),
-        ]);
-        const cutUi = uiHit(cutRaw);
-        const addUi = uiHit(addRaw);
+        const lookupOrFallback = async (cardName: string): Promise<{ ui: Record<string, unknown>; unresolved?: boolean }> => {
+          try {
+            const raw = await engine.cardDetail(cardName, waitUntil);
+            return { ui: uiHit(raw) };
+          } catch {
+            return {
+              unresolved: true,
+              ui: {
+                name: cardName,
+                mana_cost: "",
+                cmc: null,
+                color_identity: "",
+                type_line: "Unresolved card name — check spelling",
+                oracle: "Card not found in local Scryfall Commander index.",
+              },
+            };
+          }
+        };
+        const [cutRes, addRes] = await Promise.all([lookupOrFallback(cutName), lookupOrFallback(addName)]);
+        const cutUi = cutRes.ui;
+        const addUi = addRes.ui;
         resolvedUi.push({ cut: cutUi, add: addUi, reason, ...(category ? { category } : {}) });
         resolvedLlm.push({
           cut: cutUi.name,
           cut_mv: cutUi.cmc,
+          ...(cutRes.unresolved ? { cut_unresolved: true } : {}),
           add: addUi.name,
           add_mv: addUi.cmc,
+          ...(addRes.unresolved ? { add_unresolved: true } : {}),
           ...(category ? { category } : {}),
           reason,
         });
@@ -722,39 +1136,45 @@ async function executeTool(
 async function handleJsonRpcMessage(
   msg: JsonRpcRequest,
   engine: ScrylensWasmEngine,
-  waitUntil?: (p: Promise<unknown>) => void
-): Promise<JsonRpcResponse | null> {
+  opts: ToolExecOpts = {}
+): Promise<{ response: JsonRpcResponse | null; negotiatedProtocol?: string }> {
   if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
     return {
-      jsonrpc: "2.0",
-      id: null,
-      error: { code: -32600, message: "Invalid JSON-RPC request" },
+      response: {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid JSON-RPC request" },
+      },
     };
   }
   // Strict JSON-RPC 2.0 envelope validation (M5)
   if (msg.jsonrpc !== "2.0") {
     return {
-      jsonrpc: "2.0",
-      id: typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null,
-      error: { code: -32600, message: "Invalid Request: missing or unsupported jsonrpc='2.0'" },
+      response: {
+        jsonrpc: "2.0",
+        id: typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null,
+        error: { code: -32600, message: "Invalid Request: missing or unsupported jsonrpc='2.0'" },
+      },
     };
   }
   // JSON-RPC responses sent by client have no method -> 202 accepted, no reply (M5)
   if (msg.method === undefined && ("result" in msg || "error" in msg)) {
-    return null;
+    return { response: null };
   }
   if (typeof msg.method !== "string" || !msg.method) {
     return {
-      jsonrpc: "2.0",
-      id: typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null,
-      error: { code: -32600, message: "Invalid JSON-RPC request: missing method" },
+      response: {
+        jsonrpc: "2.0",
+        id: typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null,
+        error: { code: -32600, message: "Invalid JSON-RPC request: missing method" },
+      },
     };
   }
 
   // Per JSON-RPC 2.0 & MCP 2025-03-26: ANY message without `id` is a notification -> NEVER reply (202)
   const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
   if (!hasId || msg.method.startsWith("notifications/")) {
-    return null;
+    return { response: null };
   }
   const id = msg.id ?? null;
 
@@ -763,42 +1183,80 @@ async function handleJsonRpcMessage(
       const reqVer = typeof msg.params?.protocolVersion === "string" ? msg.params.protocolVersion : "";
       const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(reqVer) ? reqVer : DEFAULT_PROTOCOL_VERSION;
       return {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocolVersion,
-          capabilities: {
-            tools: { listChanged: false },
-            resources: { subscribe: false, listChanged: false },
-            extensions: {
-              [MCP_UI_EXTENSION_ID]: {
-                mimeTypes: [MCP_APP_MIME],
+        negotiatedProtocol: protocolVersion,
+        response: {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion,
+            capabilities: {
+              tools: { listChanged: false },
+              prompts: { listChanged: false },
+              resources: { subscribe: false, listChanged: false },
+              extensions: {
+                [MCP_UI_EXTENSION_ID]: {
+                  mimeTypes: [MCP_APP_MIME],
+                },
               },
             },
+            serverInfo: SERVER_INFO,
+            instructions: SERVER_INSTRUCTIONS,
           },
-          serverInfo: SERVER_INFO,
-          instructions: SERVER_INSTRUCTIONS,
         },
       };
     }
 
     case "ping": {
-      return { jsonrpc: "2.0", id, result: {} };
+      return { response: { jsonrpc: "2.0", id, result: {} } };
     }
 
     case "tools/list": {
       return {
-        jsonrpc: "2.0",
-        id,
-        result: { tools: MCP_TOOLS },
+        response: {
+          jsonrpc: "2.0",
+          id,
+          result: { tools: MCP_TOOLS },
+        },
       };
+    }
+
+    case "prompts/list": {
+      return {
+        response: {
+          jsonrpc: "2.0",
+          id,
+          result: { prompts: MCP_PROMPTS },
+        },
+      };
+    }
+
+    case "prompts/get": {
+      const pName = typeof msg.params?.name === "string" ? msg.params.name.trim() : "";
+      const pArgs =
+        msg.params?.arguments && typeof msg.params.arguments === "object" && !Array.isArray(msg.params.arguments)
+          ? (msg.params.arguments as Record<string, unknown>)
+          : {};
+      try {
+        const result = renderPromptMessages(pName, pArgs);
+        return { response: { jsonrpc: "2.0", id, result } };
+      } catch (err) {
+        return {
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: String((err as Error)?.message || err) },
+          },
+        };
+      }
     }
 
     case "resources/list": {
       return {
-        jsonrpc: "2.0",
-        id,
-        result: { resources: MCP_UI_RESOURCES },
+        response: {
+          jsonrpc: "2.0",
+          id,
+          result: { resources: MCP_UI_RESOURCES },
+        },
       };
     }
 
@@ -807,15 +1265,19 @@ async function handleJsonRpcMessage(
       const res = uri ? readMcpUiResource(uri) : null;
       if (!res) {
         return {
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32002, message: `Resource not found: ${uri || "(empty)"}` },
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32002, message: `Resource not found: ${uri || "(empty)"}` },
+          },
         };
       }
       return {
-        jsonrpc: "2.0",
-        id,
-        result: { contents: [res] },
+        response: {
+          jsonrpc: "2.0",
+          id,
+          result: { contents: [res] },
+        },
       };
     }
 
@@ -823,47 +1285,57 @@ async function handleJsonRpcMessage(
       const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";
       if (!toolName || !KNOWN_TOOL_NAMES.has(toolName)) {
         return {
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32602, message: `Unknown or missing tool: ${toolName || "(empty)"}` },
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown or missing tool: ${toolName || "(empty)"}` },
+          },
         };
       }
       const rawArgs = msg.params?.arguments;
       if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
         return {
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32602, message: "Tool `arguments` must be a JSON object." },
+          response: {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "Tool `arguments` must be a JSON object." },
+          },
         };
       }
       const toolArgs = (rawArgs as Record<string, unknown> | undefined) ?? {};
       try {
-        const { llm, ui } = await executeTool(engine, toolName, toolArgs, waitUntil);
+        const { llm, ui } = await executeTool(engine, toolName, toolArgs, opts);
         // Lean JSON in `content` for model context; full artwork/price payload in `structuredContent` (per MCP Apps 2026-01-26) + `_meta.scrylens_ui`!
         return {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: JSON.stringify(llm) }],
-            ...(ui ? { structuredContent: ui, _meta: { scrylens_ui: ui } } : {}),
-            isError: false,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify(llm) }],
+              ...(ui ? { structuredContent: ui, _meta: { scrylens_ui: ui } } : {}),
+              isError: false,
+            },
           },
         };
       } catch (err) {
         if (err instanceof InvalidParamsError) {
           return {
-            jsonrpc: "2.0",
-            id,
-            error: { code: -32602, message: err.message },
+            response: {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32602, message: err.message },
+            },
           };
         }
         const message = String((err as Error)?.message || err);
         return {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: `Error: ${message}` }],
-            isError: true,
+          response: {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: `Error: ${message}` }],
+              isError: true,
+            },
           },
         };
       }
@@ -871,9 +1343,11 @@ async function handleJsonRpcMessage(
 
     default: {
       return {
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32601, message: `Method not found: ${msg.method}` },
+        response: {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Method not found: ${msg.method}` },
+        },
       };
     }
   }
@@ -882,7 +1356,7 @@ async function handleJsonRpcMessage(
 export async function handleMcpRequest(
   request: Request,
   engine: ScrylensWasmEngine,
-  opts?: { allowedOrigins?: string; waitUntil?: (p: Promise<unknown>) => void }
+  opts?: { allowedOrigins?: string; waitUntil?: (p: Promise<unknown>) => void; moxfieldUserAgent?: string }
 ): Promise<Response> {
   const reqOrigin = new URL(request.url).origin;
   const suppliedOrigin = request.headers.get("Origin");
@@ -891,11 +1365,14 @@ export async function handleMcpRequest(
       JSON.stringify({ error: "Forbidden Origin for MCP endpoint" }),
       {
         status: 403,
-        headers: { "Content-Type": "application/json", Vary: "Origin" },
+        headers: { "Content-Type": "application/json", "X-Content-Type-Options": "nosniff", Vary: "Origin" },
       }
     );
   }
-  const hdrs = mcpHeaders(suppliedOrigin);
+  const reqProto = request.headers.get("MCP-Protocol-Version") || undefined;
+  const effProto = reqProto && SUPPORTED_PROTOCOL_VERSIONS.has(reqProto) ? reqProto : DEFAULT_PROTOCOL_VERSION;
+  const hdrs = mcpHeaders(suppliedOrigin, effProto);
+  const execOpts: ToolExecOpts = { waitUntil: opts?.waitUntil, moxfieldUserAgent: opts?.moxfieldUserAgent };
 
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: hdrs });
@@ -968,25 +1445,29 @@ export async function handleMcpRequest(
       );
     }
     const responses: JsonRpcResponse[] = [];
+    let protoOut = effProto;
     for (const item of body) {
-      const res = await handleJsonRpcMessage(item as JsonRpcRequest, engine, opts?.waitUntil);
-      if (res !== null) responses.push(res);
+      const { response, negotiatedProtocol } = await handleJsonRpcMessage(item as JsonRpcRequest, engine, execOpts);
+      if (negotiatedProtocol) protoOut = negotiatedProtocol;
+      if (response !== null) responses.push(response);
     }
+    const finalHdrs = mcpHeaders(suppliedOrigin, protoOut);
     if (responses.length === 0) {
-      return new Response(null, { status: 202, headers: hdrs });
+      return new Response(null, { status: 202, headers: finalHdrs });
     }
     return new Response(JSON.stringify(responses), {
       status: 200,
-      headers: { ...hdrs, "Content-Type": "application/json" },
+      headers: { ...finalHdrs, "Content-Type": "application/json" },
     });
   }
 
-  const res = await handleJsonRpcMessage(body as JsonRpcRequest, engine, opts?.waitUntil);
-  if (res === null) {
-    return new Response(null, { status: 202, headers: hdrs });
+  const { response, negotiatedProtocol } = await handleJsonRpcMessage(body as JsonRpcRequest, engine, execOpts);
+  const finalHdrs = mcpHeaders(suppliedOrigin, negotiatedProtocol || effProto);
+  if (response === null) {
+    return new Response(null, { status: 202, headers: finalHdrs });
   }
-  return new Response(JSON.stringify(res), {
+  return new Response(JSON.stringify(response), {
     status: 200,
-    headers: { ...hdrs, "Content-Type": "application/json" },
+    headers: { ...finalHdrs, "Content-Type": "application/json" },
   });
 }
