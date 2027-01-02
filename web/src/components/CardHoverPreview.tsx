@@ -10,6 +10,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { CardArtworkImg, usePreferredPrints } from "@/components/CardVisuals";
 import { cardKey } from "@/lib/deckCodec";
 import type { CardHit } from "@/lib/types";
@@ -32,9 +33,9 @@ interface CardPreviewContextValue {
 
 const CardPreviewContext = createContext<CardPreviewContextValue | null>(null);
 
-// Large, crisp, uniform hover preview (300×418 px default, scaled down only if viewport is smaller)
-const PREVIEW_W = 300;
-const PREVIEW_H = 418;
+// Large, crisp, uniform hover zoom preview (380×530 px default, scaled down only if viewport is smaller)
+const PREVIEW_W = 380;
+const PREVIEW_H = 530;
 const MARGIN = 14;
 
 function normalizePreviewUrl(url: string | null | undefined): string | null {
@@ -103,16 +104,15 @@ export function CardPreviewProvider({
   const showPreview = useCallback((name: string, rect: DOMRect, directImageUrl?: string | null) => {
     const key = cardKey(name);
     if (!key) return;
-    const changed = activeKeyRef.current !== key;
-    activeKeyRef.current = key;
-    if (changed) setPreviewVisible(false);
-
     const pref = preferredPrintsRef.current[key]?.front;
     const cleanDirect = normalizePreviewUrl(pref || directImageUrl);
     if (cleanDirect) {
       cacheRef.current.set(key, cleanDirect);
     }
     const cached = cleanDirect || cacheRef.current.get(key) || null;
+    const changed = activeKeyRef.current !== key;
+    activeKeyRef.current = key;
+    if (changed && !cached) setPreviewVisible(false);
     const pos = clampPosition(rect);
     setHover({ name, imageUrl: cached, ...pos });
 
@@ -159,32 +159,35 @@ export function CardPreviewProvider({
     [seedImages, showPreview, hidePreview]
   );
 
+  const previewNode = hover ? (
+    <div
+      aria-hidden="true"
+      className={cn(
+        "mtg-card-radius pointer-events-none fixed z-[90] hidden overflow-hidden border border-border/80 bg-[#14110f] shadow-2xl ring-1 ring-black/40 md:block",
+        previewVisible ? "opacity-100" : "opacity-0"
+      )}
+      style={{
+        left: `${hover.x}px`,
+        top: `${hover.y}px`,
+        width: `${hover.width}px`,
+        height: `${hover.height}px`,
+      }}
+    >
+      <CardArtworkImg
+        key={hover.imageUrl || hover.name}
+        src={hover.imageUrl}
+        alt={hover.name}
+        loading="eager"
+        onVisualStateChange={setPreviewVisible}
+        imgClassName="h-full w-full scale-[1.008] object-cover"
+      />
+    </div>
+  ) : null;
+
   return (
     <CardPreviewContext.Provider value={ctxValue}>
       {children}
-      {hover && (
-        <div
-          aria-hidden="true"
-          className={cn(
-            "mtg-card-radius pointer-events-none fixed z-[70] hidden overflow-hidden border border-border/80 bg-[#14110f] shadow-2xl md:block",
-            previewVisible ? "opacity-100" : "opacity-0"
-          )}
-          style={{
-            left: `${hover.x}px`,
-            top: `${hover.y}px`,
-            width: `${hover.width}px`,
-            height: `${hover.height}px`,
-          }}
-        >
-          <CardArtworkImg
-            src={hover.imageUrl}
-            alt={hover.name}
-            loading="eager"
-            onVisualStateChange={setPreviewVisible}
-            imgClassName="h-full w-full scale-[1.008] object-cover"
-          />
-        </div>
-      )}
+      {previewNode && (typeof document !== "undefined" ? createPortal(previewNode, document.body) : previewNode)}
     </CardPreviewContext.Provider>
   );
 }

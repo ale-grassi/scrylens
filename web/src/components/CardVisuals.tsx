@@ -981,7 +981,7 @@ export function CardArtworkImg({
 
   useEffect(() => {
     onVisualStateChange?.(loaded || showBack || failed);
-  }, [loaded, showBack, failed, onVisualStateChange]);
+  }, [src, loaded, showBack, failed, onVisualStateChange]);
 
   const setImgRef = useCallback((el: HTMLImageElement | null) => {
     imgNodeRef.current = el;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent as ReactFocusEvent, type PointerEvent as ReactPointerEvent } from "react";
 import {
   ArrowDownToLine,
   Crown,
@@ -35,6 +35,7 @@ import {
   ToneBadge,
   usePreferredPrints,
 } from "@/components/CardVisuals";
+import { useCardPreview } from "@/components/CardHoverPreview";
 import { hypergeomAtLeast, smallImageUrl } from "@/lib/deckCodec";
 import { resolveCardArt } from "@/lib/preferredPrints";
 import type { CardHit, CommittedDeck } from "@/lib/types";
@@ -84,8 +85,41 @@ export function SampleHandDialog({
   onInspectCard,
 }: SampleHandDialogProps) {
   const preferredPrints = usePreferredPrints();
+  const cardPreview = useCardPreview();
   const lastDeckTextRef = useRef<string>("");
   const commanders = committedDeck?.cards?.commanders || [];
+
+  const hoverProps = useCallback(
+    (card: CardHit, directUrl?: string | null) => {
+      if (!cardPreview) return {};
+      const url = directUrl || resolveCardArt(card, preferredPrints).front;
+      return {
+        onPointerEnter: (e: ReactPointerEvent<HTMLElement>) => {
+          if (e.pointerType === "touch") return;
+          cardPreview.showPreview(card.name, e.currentTarget.getBoundingClientRect(), url);
+        },
+        onPointerLeave: () => {
+          cardPreview.hidePreview();
+        },
+        onFocus: (e: ReactFocusEvent<HTMLElement>) => {
+          if (e.currentTarget.matches(":focus-visible")) {
+            cardPreview.showPreview(card.name, e.currentTarget.getBoundingClientRect(), url);
+          }
+        },
+        onBlur: () => {
+          cardPreview.hidePreview();
+        },
+        onMouseDown: () => {
+          cardPreview.hidePreview();
+        },
+      };
+    },
+    [cardPreview, preferredPrints]
+  );
+
+  useEffect(() => {
+    if (!open) cardPreview?.hidePreview();
+  }, [open, cardPreview]);
 
   const baseLibrary = useMemo<DeckInstance[]>(() => {
     const out: DeckInstance[] = [];
@@ -213,6 +247,7 @@ export function SampleHandDialog({
   };
 
   const playFromHand = (inst: DeckInstance) => {
+    cardPreview?.hidePreview();
     setHand((prev) => prev.filter((x) => x.uid !== inst.uid));
     if (isInstantOrSorcery(inst.card)) {
       setGraveyard((prev) => [inst, ...prev]);
@@ -222,11 +257,13 @@ export function SampleHandDialog({
   };
 
   const discardFromHand = (inst: DeckInstance) => {
+    cardPreview?.hidePreview();
     setHand((prev) => prev.filter((x) => x.uid !== inst.uid));
     setGraveyard((prev) => [inst, ...prev]);
   };
 
   const castCommander = (inst: DeckInstance) => {
+    cardPreview?.hidePreview();
     setCmdZone((prev) => prev.filter((x) => x.uid !== inst.uid));
     setCmdCastCount((prev) => ({ ...prev, [inst.uid]: (prev[inst.uid] || 0) + 1 }));
     setBattlefield((prev) => [...prev, { ...inst, tapped: false }]);
@@ -282,7 +319,7 @@ export function SampleHandDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[92dvh] w-[96vw] max-w-6xl flex-col gap-3.5 overflow-hidden p-5 sm:max-w-6xl">
+      <DialogContent className="flex max-h-[94dvh] w-[97vw] max-w-[1440px] flex-col gap-3.5 overflow-hidden p-4 sm:max-w-[1440px] sm:p-5">
         <DialogHeader className="space-y-1 text-left">
           <div className="flex flex-wrap items-center justify-between gap-2 pr-8">
             <div className="flex flex-wrap items-center gap-2.5">
@@ -359,6 +396,7 @@ export function SampleHandDialog({
                     <button
                       type="button"
                       onClick={(e) => onInspectCard?.([inst.card], 0, e.currentTarget)}
+                      {...hoverProps(inst.card, art)}
                       className="inline-flex items-center gap-1.5 hover:underline"
                     >
                       {art && (
@@ -478,8 +516,17 @@ export function SampleHandDialog({
         {/* Scry 1 Banner */}
         {scryCard && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs">
-            <div className="flex items-center gap-2">
-              <Sparkles className="size-3.5 text-sky-500" />
+            <div className="flex items-center gap-2.5" {...hoverProps(scryCard.card)}>
+              <Sparkles className="size-3.5 shrink-0 text-sky-500" />
+              {resolveCardArt(scryCard.card, preferredPrints).front && (
+                <span className="mtg-card-radius aspect-[488/680] h-10 shrink-0 overflow-hidden bg-[#14110f] ring-1 ring-border">
+                  <CardArtworkImg
+                    src={smallImageUrl(resolveCardArt(scryCard.card, preferredPrints).front) || resolveCardArt(scryCard.card, preferredPrints).front}
+                    alt={scryCard.card.name}
+                    imgClassName="h-full w-full object-cover"
+                  />
+                </span>
+              )}
               <span>
                 <strong>Scry 1:</strong> Top card is <strong>{scryCard.card.name}</strong> ({scryCard.card.type_line.split(" — ")[0]})
               </span>
@@ -512,7 +559,11 @@ export function SampleHandDialog({
             </div>
             <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto">
               {tutorMatches.map((inst) => (
-                <div key={inst.uid} className="inline-flex items-center gap-1 rounded-md border bg-muted/40 px-2 py-1">
+                <div
+                  key={inst.uid}
+                  {...hoverProps(inst.card)}
+                  className="inline-flex items-center gap-1 rounded-md border bg-muted/40 px-2 py-1"
+                >
                   <span className="font-medium">{inst.card.name}</span>
                   <button
                     type="button"
@@ -550,10 +601,11 @@ export function SampleHandDialog({
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
           {/* GOLDFISH BATTLEFIELD */}
           {mode === "goldfish" && (
-            <div className="space-y-3 rounded-xl border bg-muted/20 p-3">
+            <div className="space-y-2.5 rounded-xl border bg-muted/20 p-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-foreground">
-                  Battlefield ({bfNonlands.length} permanents · {bfLands.length} lands)
+                  Battlefield ({bfNonlands.length} {bfNonlands.length === 1 ? "permanent" : "permanents"} · {bfLands.length}{" "}
+                  {bfLands.length === 1 ? "land" : "lands"})
                 </span>
                 <div className="flex items-center gap-1.5">
                   <Button
@@ -583,7 +635,7 @@ export function SampleHandDialog({
                     <span className="text-muted-foreground">Empty.</span>
                   ) : (
                     (zoneDrawer === "graveyard" ? graveyard : exile).map((inst) => (
-                      <Badge key={inst.uid} variant="secondary" className="gap-1.5">
+                      <Badge key={inst.uid} variant="secondary" className="gap-1.5" {...hoverProps(inst.card)}>
                         {inst.card.name}
                         <button
                           type="button"
@@ -603,43 +655,44 @@ export function SampleHandDialog({
               )}
 
               {battlefield.length === 0 ? (
-                <p className="py-5 text-center text-xs text-muted-foreground">
+                <p className="py-2.5 text-center text-xs text-muted-foreground">
                   Click <strong>Play</strong> on cards in your hand (or <strong>Cast</strong> on your Commander) to put them onto the battlefield. Click any permanent to tap/untap.
                 </p>
               ) : (
-                <div className="space-y-2.5">
+                <div className="space-y-3">
                   {bfNonlands.length > 0 && (
-                    <div className="flex flex-wrap gap-2.5">
+                    <div className="flex flex-wrap gap-3">
                       {bfNonlands.map((inst) => {
                         const art = resolveCardArt(inst.card, preferredPrints).front;
                         return (
-                          <div key={inst.uid} className="group relative flex w-24 flex-col gap-1 sm:w-28">
+                          <div key={inst.uid} className="group relative flex w-36 flex-col gap-1.5 sm:w-44">
                             <button
                               type="button"
                               onClick={() => toggleTap(inst.uid)}
+                              {...hoverProps(inst.card, art)}
                               title={`Click to ${inst.tapped ? "untap" : "tap"} ${inst.card.name}`}
                               className={cn(
-                                "aspect-[488/680] w-full overflow-hidden bg-[#14110f] ring-1 ring-border/80 transition-transform duration-150",
+                                "aspect-[488/680] w-full overflow-hidden bg-[#14110f] ring-1 ring-border/80 transition-transform duration-150 hover:ring-ring hover:shadow-lg",
                                 MTG_CARD_RADIUS_CLS,
                                 inst.tapped && "rotate-12 opacity-75 ring-amber-400"
                               )}
                             >
-                              <CardArtworkImg src={art ? smallImageUrl(art) || art : null} alt={inst.card.name} imgClassName="h-full w-full object-cover" />
+                              <CardArtworkImg src={art} alt={inst.card.name} loading="eager" imgClassName="h-full w-full scale-[1.012] object-cover" />
                             </button>
                             <div className="flex items-center justify-center gap-1">
                               {inst.isCommander ? (
-                                <button type="button" onClick={() => moveFromBattlefield(inst, "cmd")} className="rounded border px-1 py-0.5 text-[10px] hover:bg-accent">
+                                <button type="button" onClick={() => moveFromBattlefield(inst, "cmd")} className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent">
                                   Cmd
                                 </button>
                               ) : (
-                                <button type="button" onClick={() => moveFromBattlefield(inst, "graveyard")} className="rounded border px-1 py-0.5 text-[10px] hover:bg-accent">
+                                <button type="button" onClick={() => moveFromBattlefield(inst, "graveyard")} className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent">
                                   GY
                                 </button>
                               )}
-                              <button type="button" onClick={() => moveFromBattlefield(inst, "exile")} className="rounded border px-1 py-0.5 text-[10px] hover:bg-accent">
+                              <button type="button" onClick={() => moveFromBattlefield(inst, "exile")} className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent">
                                 Exile
                               </button>
-                              <button type="button" onClick={() => moveFromBattlefield(inst, "hand")} className="rounded border px-1 py-0.5 text-[10px] hover:bg-accent">
+                              <button type="button" onClick={() => moveFromBattlefield(inst, "hand")} className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent">
                                 Hand
                               </button>
                             </div>
@@ -649,7 +702,7 @@ export function SampleHandDialog({
                     </div>
                   )}
                   {bfLands.length > 0 && (
-                    <div className="flex flex-wrap gap-2 border-t border-border/50 pt-2">
+                    <div className="flex flex-wrap gap-2.5 border-t border-border/50 pt-2.5">
                       {bfLands.map((inst) => {
                         const art = resolveCardArt(inst.card, preferredPrints).front;
                         return (
@@ -657,14 +710,15 @@ export function SampleHandDialog({
                             key={inst.uid}
                             type="button"
                             onClick={() => toggleTap(inst.uid)}
+                            {...hoverProps(inst.card, art)}
                             title={`Click to ${inst.tapped ? "untap" : "tap"} ${inst.card.name}`}
                             className={cn(
-                              "aspect-[488/680] w-20 overflow-hidden bg-[#14110f] ring-1 ring-border/80 transition-transform duration-150 sm:w-24",
+                              "aspect-[488/680] w-28 overflow-hidden bg-[#14110f] ring-1 ring-border/80 transition-transform duration-150 hover:ring-ring hover:shadow-lg sm:w-36",
                               MTG_CARD_RADIUS_CLS,
                               inst.tapped && "rotate-12 opacity-75 ring-amber-400"
                             )}
                           >
-                            <CardArtworkImg src={art ? smallImageUrl(art) || art : null} alt={inst.card.name} imgClassName="h-full w-full object-cover" />
+                            <CardArtworkImg src={art} alt={inst.card.name} loading="eager" imgClassName="h-full w-full scale-[1.012] object-cover" />
                           </button>
                         );
                       })}
@@ -676,16 +730,28 @@ export function SampleHandDialog({
           )}
 
           {/* HAND */}
-          <div className="space-y-2">
-            {mode === "goldfish" && (
-              <div className="text-xs font-semibold text-foreground">Hand ({hand.length})</div>
-            )}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-foreground">
+                Hand ({hand.length})
+              </span>
+              <span className="hidden text-[11px] text-muted-foreground md:inline">
+                Hover any card to zoom · Click to inspect details
+              </span>
+            </div>
             {hand.length === 0 ? (
               <p className="py-8 text-center text-sm text-muted-foreground">
                 {mode === "goldfish" ? "Hand is empty — click Draw or Next Turn." : "Add cards to your decklist to simulate opening hands."}
               </p>
             ) : (
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+              <div
+                className={cn(
+                  "grid gap-4",
+                  mode === "hand"
+                    ? "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4"
+                    : "grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5"
+                )}
+              >
                 {hand.map((inst, idx) => {
                   const isBottomPick = selectedBottom.has(inst.uid);
                   const isNewlyDrawn =
@@ -695,9 +761,34 @@ export function SampleHandDialog({
                   const art = resolveCardArt(inst.card, preferredPrints).front;
                   return (
                     <div key={inst.uid} className="flex flex-col gap-1.5">
+                      {mode === "goldfish" && pendingBottom === 0 && (
+                        <div className="flex items-center gap-1">
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="xs"
+                            onClick={() => playFromHand(inst)}
+                            className="h-6 flex-1 px-1.5 text-[11px] font-medium"
+                          >
+                            {isInstantOrSorcery(inst.card) ? "Cast" : "Play"}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            title="Discard to graveyard"
+                            onClick={() => discardFromHand(inst)}
+                            className="size-6 text-muted-foreground hover:text-destructive"
+                          >
+                            <Trash2 className="size-3" />
+                          </Button>
+                        </div>
+                      )}
                       <button
                         type="button"
+                        {...hoverProps(inst.card, art)}
                         onClick={(e) => {
+                          cardPreview?.hidePreview();
                           if (pendingBottom > 0) {
                             toggleBottomSelection(inst.uid);
                           } else {
@@ -745,30 +836,6 @@ export function SampleHandDialog({
                           </div>
                         )}
                       </button>
-
-                      {mode === "goldfish" && pendingBottom === 0 && (
-                        <div className="flex items-center gap-1">
-                          <Button
-                            type="button"
-                            variant="secondary"
-                            size="xs"
-                            onClick={() => playFromHand(inst)}
-                            className="h-6 flex-1 px-1.5 text-[11px]"
-                          >
-                            {isInstantOrSorcery(inst.card) ? "Cast" : "Play"}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            title="Discard to graveyard"
-                            onClick={() => discardFromHand(inst)}
-                            className="size-6 text-muted-foreground hover:text-destructive"
-                          >
-                            <Trash2 className="size-3" />
-                          </Button>
-                        </div>
-                      )}
                     </div>
                   );
                 })}
