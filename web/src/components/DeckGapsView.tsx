@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  ArrowLeft,
   ArrowRightToLine,
   CheckCircle2,
   ChevronDown,
@@ -188,7 +187,6 @@ interface DeckGapsViewProps {
   onBatchUpdatePrints?: (updates: Record<string, PreferredPrint>) => void;
   onResetAllPrints?: () => void;
   onOpenCollection?: () => void;
-  onGoHome?: () => void;
   onOpenImportDialog?: (defaultTab?: "import" | "build") => void;
   onExploreCommander?: (commanderName: string) => void;
   onExploreTheme?: (themeSlug: string) => void;
@@ -984,7 +982,6 @@ export function DeckGapsView({
   onBatchUpdatePrints,
   onResetAllPrints,
   onOpenCollection,
-  onGoHome,
   onOpenImportDialog,
   onExploreCommander,
   onExploreTheme,
@@ -1021,6 +1018,8 @@ export function DeckGapsView({
   }, []);
   const [showAllOffColor, setShowAllOffColor] = useState(false);
   const [showExtraRoles, setShowExtraRoles] = useState(false);
+  const [bracketDetailsOpen, setBracketDetailsOpen] = useState(false);
+  const [deckToolsTab, setDeckToolsTab] = useState<"edhrec" | "checkpoints" | "diff">("edhrec");
   const [comboTab, setComboTab] = useState<"present" | "conditional" | "one_card_away">("present");
   const [comboSort, setComboSort] = useState<ComboSortMode>("popularity");
   const [comboFilter, setComboFilter] = useState("");
@@ -1062,6 +1061,35 @@ export function DeckGapsView({
       setShowAllOffColor(false);
     }
   }, [committedDeck]);
+
+  // Reset Bracket disclosure and stale diff target only when switching active decks or deleting the target
+  useEffect(() => {
+    setBracketDetailsOpen(false);
+  }, [activeDeckId]);
+
+  useEffect(() => {
+    if (compareDeckId && !savedDecks.some((d) => d.id === compareDeckId && d.id !== activeDeckId)) {
+      setCompareDeckId("");
+    }
+  }, [savedDecks, activeDeckId, compareDeckId]);
+
+  // Keep Deck Tools tab valid when commanderless or when savedDecks drops from 2 -> 1
+  const hasEdhrecTool = Boolean(committedDeck && committedDeck.report.commanders.length > 0);
+  const hasDiffTool = savedDecks.length >= 2;
+  const effectiveDeckToolsTab: "edhrec" | "checkpoints" | "diff" =
+    deckToolsTab === "edhrec" && !hasEdhrecTool
+      ? "checkpoints"
+      : deckToolsTab === "diff" && !hasDiffTool
+      ? hasEdhrecTool
+        ? "edhrec"
+        : "checkpoints"
+      : deckToolsTab;
+
+  useEffect(() => {
+    if (deckToolsTab !== effectiveDeckToolsTab) {
+      setDeckToolsTab(effectiveDeckToolsTab);
+    }
+  }, [deckToolsTab, effectiveDeckToolsTab]);
 
   useEffect(() => {
     if (!deckCombos) return;
@@ -1503,67 +1531,7 @@ export function DeckGapsView({
     </div>
   );
 
-  const savedDecksStrip = rep ? (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card/70 px-3 py-2 text-xs">
-      <div className="flex flex-wrap items-center gap-2">
-        {onGoHome && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={onGoHome}
-            className="h-7 gap-1.5 px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
-          >
-            <ArrowLeft className="size-3.5" />
-            All Decks
-            {savedDecks.length > 0 && (
-              <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px]">
-                {savedDecks.length}
-              </Badge>
-            )}
-          </Button>
-        )}
-        {savedDecks.length > 1 && (
-          <Select
-            value={activeDeckId || "__current__"}
-            onValueChange={(id) => {
-              const target = savedDecks.find((d) => d.id === id);
-              if (target) onSelectSavedDeck(target);
-            }}
-          >
-            <SelectTrigger className="h-7 w-[220px] text-xs sm:w-[270px]" aria-label="Switch saved deck">
-              <SelectValue placeholder="Switch deck…" />
-            </SelectTrigger>
-            <SelectContent>
-              {savedDecks.map((d) => (
-                <SelectItem key={d.id} value={d.id}>
-                  {d.title} ({d.cardCount})
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        )}
-      </div>
-
-      <Button
-        type="button"
-        variant="secondary"
-        size="xs"
-        onClick={() => {
-          if (onOpenImportDialog) {
-            onOpenImportDialog("import");
-          } else {
-            onDeckTextChange("");
-            setEditorOpen(true);
-          }
-        }}
-        className="h-7 gap-1.5 px-2.5 text-xs font-medium"
-      >
-        <Plus className="size-3.5" />
-        Import / New Deck
-      </Button>
-    </div>
-  ) : savedDecks.length > 0 ? (
+  const savedDecksStrip = !rep && savedDecks.length > 0 ? (
       <div className="flex flex-wrap items-center gap-1.5 rounded-lg border bg-card/60 px-3 py-2 text-xs">
         <span className="mr-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
           My Decks ({savedDecks.length})
@@ -1948,7 +1916,6 @@ export function DeckGapsView({
   return (
     <div className="space-y-4">
       {hiddenFileInput}
-      {savedDecksStrip}
 
       {/* Collapsible Edit Deck Drawer Card (hidden by default once loaded!) */}
       {editorOpen && (
@@ -2057,7 +2024,166 @@ export function DeckGapsView({
         </Card>
       )}
 
-      {/* HERO DECK HEADER */}
+      {/* DECK HEADER: Full Executive Hero on Overview; Sleek 1-Row Context Strip on Decklist & Combos */}
+      {activeSection !== "overview" ? (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border bg-card/85 px-3.5 py-2.5 text-xs shadow-2xs">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            {deckCards && deckCards.commanders.length > 0 && (
+              <div className="flex shrink-0 -space-x-2">
+                {deckCards.commanders.slice(0, 2).map((cmdr, i) => {
+                  const cmdrArt = resolveCardArt(cmdr, preferredPrints).front;
+                  return (
+                    <button
+                      key={cmdr.name}
+                      type="button"
+                      aria-label={`Inspect ${cmdr.name}`}
+                      onClick={(e) => {
+                        preview?.hidePreview();
+                        onInspectCardHits(deckCards.commanders, i, e.currentTarget);
+                      }}
+                      onPointerEnter={(e) => {
+                        if (e.pointerType !== "touch") {
+                          preview?.showPreview(cmdr.name, e.currentTarget.getBoundingClientRect(), cmdrArt);
+                        }
+                      }}
+                      onPointerLeave={() => preview?.hidePreview()}
+                      className={cn(
+                        "aspect-[488/680] w-7 overflow-hidden bg-[#14110f] ring-1 ring-border/80",
+                        MTG_CARD_RADIUS_CLS
+                      )}
+                    >
+                      <CardArtworkImg
+                        src={cmdrArt ? smallImageUrl(cmdrArt) || cmdrArt : null}
+                        alt=""
+                        loading="eager"
+                        imgClassName="h-full w-full scale-[1.015] object-cover"
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <strong className="flex flex-wrap items-center gap-1 text-sm font-bold text-foreground">
+                {rep.commanders.length > 0
+                  ? rep.commanders.map((cmdrName, ci) => {
+                      const cmdrHit = deckCards?.commanders.find((c) => c.name === cmdrName);
+                      return (
+                        <span key={cmdrName} className="inline-flex items-center gap-1">
+                          {ci > 0 && <span className="text-muted-foreground">+</span>}
+                          <CardName
+                            name={cmdrName}
+                            imageUrl={cmdrHit?.image_url}
+                            onInspect={() => {
+                              if (deckCards && cmdrHit) {
+                                const idx = deckCards.commanders.indexOf(cmdrHit);
+                                onInspectCardHits(deckCards.commanders, Math.max(0, idx), null);
+                              } else {
+                                onInspectRoleCards(rep.commanders, ci, null);
+                              }
+                            }}
+                            className="font-bold"
+                          />
+                        </span>
+                      );
+                    })
+                  : "Commander Deck"}
+              </strong>
+              <ManaSymbols
+                text={rep.color_identity.split("").map((c) => `{${c}}`).join("")}
+                className="text-xs"
+              />
+              {hasLegalityIssues ? (
+                <ToneBadge tone="rose" className="gap-1 rounded-full px-2 py-0.5 text-[10px]">
+                  <AlertTriangle className="size-3" />
+                  {legalitySummary.totalIssues} {legalitySummary.totalIssues === 1 ? "Issue" : "Issues"}
+                </ToneBadge>
+              ) : (
+                <ToneBadge tone="emerald" className="hidden gap-1 rounded-full px-2 py-0.5 text-[10px] sm:inline-flex">
+                  <CheckCircle2 className="size-3" />
+                  Legal {rep.composition.total}
+                </ToneBadge>
+              )}
+              <BracketBadge
+                level={effectiveBracket.level}
+                label={effectiveBracket.label}
+                title={effectiveBracket.reasons.join(" ")}
+                className="hidden h-5 px-2 text-[10px] md:inline-flex"
+              />
+              {deckCards && rep.commanders.length === 0 && (
+                <CommanderPickerPopover
+                  commanders={deckCards.commanders}
+                  mainboard={deckCards.mainboard}
+                  searchCommanders={searchCommanders}
+                  onUpdateCommanders={onUpdateCommanders}
+                />
+              )}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {savedDecks.length > 1 && (
+              <Select
+                value={activeDeckId || "__current__"}
+                onValueChange={(id) => {
+                  const target = savedDecks.find((d) => d.id === id);
+                  if (target) onSelectSavedDeck(target);
+                }}
+              >
+                <SelectTrigger className="hidden h-7 w-[170px] text-xs md:inline-flex" aria-label="Switch saved deck">
+                  <SelectValue placeholder="Switch deck…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {savedDecks.map((d) => (
+                    <SelectItem key={d.id} value={d.id}>
+                      {d.title} ({d.cardCount})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              aria-label="Draw sample opening hand"
+              title="Draw a sample opening hand and practice London mulligans"
+              disabled={!deckCards || deckCards.mainboard.length < 7}
+              onClick={onOpenSampleHand}
+              className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            >
+              <Dices className="size-3.5" />
+              <span className="hidden sm:inline">Sample Hand</span>
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              aria-label="Export decklist"
+              title="Export decklist"
+              onClick={onOpenExport}
+              className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            >
+              <Download className="size-3.5" />
+              <span className="hidden sm:inline">Export</span>
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              aria-label="Edit decklist text"
+              aria-expanded={editorOpen}
+              title="Edit decklist text"
+              onClick={() => setEditorOpen(!editorOpen)}
+              className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            >
+              <Pencil className="size-3.5" />
+              <span className="hidden sm:inline">Edit Text</span>
+            </Button>
+          </div>
+        </div>
+      ) : (
       <Card className="overflow-hidden">
         <CardContent className="space-y-4 p-4 sm:p-5">
           <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
@@ -2134,7 +2260,7 @@ export function DeckGapsView({
                   />
                 </div>
 
-                {/* Concise status pills (full Bracket & Game Changer details live once in Overview Bracket card! Opus 3.4) */}
+                {/* Concise status pills */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   {hasLegalityIssues ? (
                     <button
@@ -2159,11 +2285,19 @@ export function DeckGapsView({
                     </ToneBadge>
                   )}
 
-                  <BracketBadge
-                    level={effectiveBracket.level}
-                    label={effectiveBracket.label}
-                    title={effectiveBracket.reasons.join(" ")}
-                  />
+                  <button
+                    type="button"
+                    onClick={() => setBracketDetailsOpen((o) => !o)}
+                    aria-expanded={bracketDetailsOpen}
+                    title="Click to inspect December 2026 Commander Bracket criteria"
+                    className="inline-flex cursor-pointer items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <BracketBadge
+                      level={effectiveBracket.level}
+                      label={`${effectiveBracket.label} ${bracketDetailsOpen ? "▴" : "▾"}`}
+                      className="hover:opacity-90"
+                    />
+                  </button>
 
                   {(() => {
                     const totalVal =
@@ -2229,8 +2363,28 @@ export function DeckGapsView({
               </div>
             </div>
 
-            {/* Right: Clean Primary Actions */}
-            <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
+            {/* Right: Clean Primary Actions + Optional Deck Switcher */}
+            <div className="flex flex-wrap items-center gap-1.5 lg:shrink-0">
+              {savedDecks.length > 1 && (
+                <Select
+                  value={activeDeckId || "__current__"}
+                  onValueChange={(id) => {
+                    const target = savedDecks.find((d) => d.id === id);
+                    if (target) onSelectSavedDeck(target);
+                  }}
+                >
+                  <SelectTrigger className="h-8 w-[180px] text-xs" aria-label="Switch saved deck">
+                    <SelectValue placeholder="Switch deck…" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {savedDecks.map((d) => (
+                      <SelectItem key={d.id} value={d.id}>
+                        {d.title} ({d.cardCount})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
               <Button
                 type="button"
                 size="sm"
@@ -2266,58 +2420,118 @@ export function DeckGapsView({
                 <Pencil className="size-3.5" />
                 Edit Text
               </Button>
+              {onOpenImportDialog && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  title="Import or build another deck"
+                  aria-label="Import or build another deck"
+                  onClick={() => onOpenImportDialog("import")}
+                  className="size-8 text-muted-foreground hover:text-foreground"
+                >
+                  <Plus className="size-4" />
+                </Button>
+              )}
             </div>
           </div>
 
-          {/* 4 Scannable Stat Tiles (shown on Overview so Decklist & Combos stay focused and high up!) */}
-          {activeSection === "overview" && (
-            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-              <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
-                <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Mana Sources</p>
-                <p className="mt-0.5 text-lg font-bold text-foreground">{totalManaSources}</p>
-                <p className="text-xs text-muted-foreground">
-                  {rep.composition.lands} lands{rep.composition.mdfc_lands > 0 ? ` + ${rep.composition.mdfc_lands} MDFCs` : ""}
-                </p>
-              </div>
-              <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
-                <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Avg Mana Cost</p>
-                <p className="mt-0.5 text-lg font-bold text-foreground">{rep.composition.avg_mv_nonland.toFixed(2)}</p>
-                <p className="text-xs text-muted-foreground">nonland spells</p>
-              </div>
-              <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
-                <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Card Split</p>
-                <p className="mt-0.5 text-lg font-bold text-foreground">
-                  {rep.composition.creatures} <span className="text-sm font-normal text-muted-foreground">/</span> {rep.composition.noncreatures}
-                </p>
-                <p className="text-xs text-muted-foreground">creatures / noncreatures</p>
-              </div>
-              <button
-                type="button"
-                disabled={!hasCombosManifest}
-                onClick={() => hasCombosManifest && onSectionChange("combos")}
-                className={cn(
-                  "rounded-lg border bg-secondary/35 px-3 py-2.5 text-left transition-colors",
-                  hasCombosManifest ? "hover:border-ring" : "cursor-default opacity-70"
+          {/* 4 Scannable Stat Tiles */}
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
+              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Mana Sources</p>
+              <p className="mt-0.5 text-lg font-bold text-foreground">{totalManaSources}</p>
+              <p className="text-xs text-muted-foreground">
+                {rep.composition.lands} lands{rep.composition.mdfc_lands > 0 ? ` + ${rep.composition.mdfc_lands} MDFCs` : ""}
+              </p>
+            </div>
+            <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
+              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Avg Mana Cost</p>
+              <p className="mt-0.5 text-lg font-bold text-foreground">{rep.composition.avg_mv_nonland.toFixed(2)}</p>
+              <p className="text-xs text-muted-foreground">nonland spells</p>
+            </div>
+            <div className="rounded-lg border bg-secondary/35 px-3 py-2.5">
+              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Card Split</p>
+              <p className="mt-0.5 text-lg font-bold text-foreground">
+                {rep.composition.creatures} <span className="text-sm font-normal text-muted-foreground">/</span> {rep.composition.noncreatures}
+              </p>
+              <p className="text-xs text-muted-foreground">creatures / noncreatures</p>
+            </div>
+            <button
+              type="button"
+              disabled={!hasCombosManifest}
+              onClick={() => hasCombosManifest && onSectionChange("combos")}
+              className={cn(
+                "rounded-lg border bg-secondary/35 px-3 py-2.5 text-left transition-colors",
+                hasCombosManifest ? "hover:border-ring" : "cursor-default opacity-70"
+              )}
+            >
+              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Combos</p>
+              <p className="mt-0.5 text-lg font-bold text-foreground">
+                {!hasCombosManifest ? "N/A" : combosLoading ? "…" : deckCombos ? deckCombos.present_count : "—"}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {!hasCombosManifest
+                  ? "combo pack unavailable"
+                  : combosLoading
+                    ? "checking…"
+                    : deckCombos
+                      ? `${deckCombos.one_card_away_count} one card away`
+                      : "click to inspect"}
+              </p>
+            </button>
+          </div>
+
+          {/* Inline Compact Game Changers & Expandable Bracket Breakdown (no separate 180px card!) */}
+          {(rep.composition.game_changers.length > 0 || bracketDetailsOpen) && (
+            <div className="space-y-2 border-t pt-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {rep.composition.game_changers.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-muted-foreground">
+                      Game Changers ({rep.composition.game_changers_count}):
+                    </span>
+                    {rep.composition.game_changers.map((gc, idx) => (
+                      <CardSignalBadge
+                        key={gc}
+                        tone="gameChanger"
+                        appearance="surface"
+                        className="h-5 rounded-full px-2 text-[11px] font-medium"
+                      >
+                        <CardName
+                          name={gc}
+                          onInspect={() => onInspectRoleCards(rep.composition.game_changers, idx, null)}
+                        />
+                      </CardSignalBadge>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="text-muted-foreground">
+                    Dec 2026 Brackets · Game Changers, Fast Mana, MLD, extra turns{effectiveBracket.combosChecked ? " & 2-card combos" : ""}
+                  </span>
                 )}
-              >
-                <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Combos</p>
-                <p className="mt-0.5 text-lg font-bold text-foreground">
-                  {!hasCombosManifest ? "N/A" : combosLoading ? "…" : deckCombos ? deckCombos.present_count : "—"}
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  {!hasCombosManifest
-                    ? "combo pack unavailable"
-                    : combosLoading
-                      ? "checking…"
-                      : deckCombos
-                        ? `${deckCombos.one_card_away_count} one card away`
-                        : "click to inspect"}
-                </p>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setBracketDetailsOpen((o) => !o)}
+                  className="shrink-0 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                >
+                  {bracketDetailsOpen ? "Hide Bracket rules ▴" : "Bracket breakdown ▾"}
+                </button>
+              </div>
+              {bracketDetailsOpen && (
+                <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+                  {effectiveBracket.reasons.map((reason, idx) => (
+                    <li key={idx} className="leading-relaxed">
+                      {reason}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
         </CardContent>
       </Card>
+      )}
 
       {/* Grouped, Human-Readable Legality Panel with 1-Click Fast Fixes */}
       {hasLegalityIssues && (
@@ -2604,52 +2818,10 @@ export function DeckGapsView({
         </Card>
       )}
 
-      {/* SECTION 1: OVERVIEW */}
+      {/* SECTION 1: OVERVIEW (Streamlined Hierarchy: Mana Curve → Deck Fundamentals → AI Audit → Composition & Tools) */}
       {activeSection === "overview" && (
         <div className="space-y-4">
-          {/* Estimated Commander Bracket + Clear Justification (single unified card with hoverable Game Changers) */}
-          <Card>
-            <CardContent className="space-y-2.5 p-4 sm:p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-semibold text-foreground">Estimated Minimum Bracket:</span>
-                  <BracketBadge level={effectiveBracket.level} label={effectiveBracket.label} />
-                </div>
-                <span className="text-[11px] text-muted-foreground">
-                  Dec 2026 Brackets · Game Changers, Permanent Fast Mana, MLD, extra turns{effectiveBracket.combosChecked ? " & Spellbook 2-card combos" : ""}
-                </span>
-              </div>
-              {rep.composition.game_changers.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                  <span className="font-medium text-muted-foreground">
-                    Game Changers ({rep.composition.game_changers_count}):
-                  </span>
-                  {rep.composition.game_changers.map((gc, idx) => (
-                    <CardSignalBadge
-                      key={gc}
-                      tone="gameChanger"
-                      appearance="surface"
-                      className="h-5 rounded-full px-2 text-[11px] font-medium"
-                    >
-                      <CardName
-                        name={gc}
-                        onInspect={() => onInspectRoleCards(rep.composition.game_changers, idx, null)}
-                      />
-                    </CardSignalBadge>
-                  ))}
-                </div>
-              )}
-              <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
-                {effectiveBracket.reasons.map((reason, idx) => (
-                  <li key={idx} className="leading-relaxed">
-                    {reason}
-                  </li>
-                ))}
-              </ul>
-            </CardContent>
-          </Card>
-
-          {/* Mana Curve (True 2-Axis SVG Chart) + Color Breakdown + Mana Base Health & Hypergeometric Odds */}
+          {/* 1. Mana Curve (True 2-Axis SVG Chart) + Color Breakdown + Mana Base Health & Hypergeometric Odds */}
           <Card>
             <CardContent className="space-y-5 p-5">
               <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1.35fr_1fr]">
@@ -2873,230 +3045,7 @@ export function DeckGapsView({
             </CardContent>
           </Card>
 
-          {/* Card Type Breakdown, Top Expensive Cards (Budgetify) & Tokens Needed Checklist */}
-          {(() => {
-            const typeCounts = rep.composition.type_counts || {};
-            const typeEntries = Object.entries(typeCounts).sort((a, b) => b[1] - a[1]);
-            const expensiveCards = (deckCards?.mainboard || [])
-              .map((e) => ({ card: e.card, price: cardPriceValue(e.card, currency) || 0 }))
-              .filter((x) => x.price > 0)
-              .sort((a, b) => b.price - a.price)
-              .slice(0, 5);
-            const totalDeckPrice =
-              currency === "usd" ? rep.composition.total_price_usd || 0 : rep.composition.total_price_eur || 0;
-            const tokensNeeded = rep.composition.tokens_needed || [];
-            if (typeEntries.length === 0 && expensiveCards.length === 0 && tokensNeeded.length === 0) return null;
-            return (
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-                {typeEntries.length > 0 && (
-                  <Card>
-                    <CardHeader className="pb-2">
-                      <CardTitle className="text-sm">Card Type Breakdown</CardTitle>
-                    </CardHeader>
-                    <CardContent className="space-y-1.5 text-xs">
-                      {typeEntries.map(([label, cnt]) => {
-                        const plural =
-                          label === "Sorcery" ? "Sorceries" : `${label}s`;
-                        return (
-                          <div key={label} className="flex items-center justify-between">
-                            <span className="text-muted-foreground">{plural}</span>
-                            <span className="font-mono font-semibold text-foreground">{cnt}</span>
-                          </div>
-                        );
-                      })}
-                      {(typeCounts.Instant || 0) + (typeCounts.Sorcery || 0) > 0 && (
-                        <p className="border-t pt-1.5 text-[11px] text-muted-foreground">
-                          Speed split: <strong>{typeCounts.Instant || 0}</strong> Instants vs{" "}
-                          <strong>{typeCounts.Sorcery || 0}</strong> Sorceries
-                        </p>
-                      )}
-                    </CardContent>
-                  </Card>
-                )}
-
-                {expensiveCards.length > 0 && (
-                  <Card>
-                    <CardHeader className="pb-2">
-                      <CardTitle className="text-sm">Most Expensive Cards</CardTitle>
-                      {totalDeckPrice > 0 && (
-                        <CardDescription className="text-[11px]">
-                          Top 5 account for{" "}
-                          {Math.round(
-                            (expensiveCards.reduce((s, x) => s + x.price, 0) / totalDeckPrice) * 100
-                          )}
-                          % of deck cost
-                        </CardDescription>
-                      )}
-                    </CardHeader>
-                    <CardContent className="space-y-1.5 text-xs">
-                      {expensiveCards.map(({ card, price }) => {
-                        const art = resolveCardArt(card, preferredPrints).front;
-                        return (
-                        <div key={card.name} className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-2">
-                            {art && (
-                              <button
-                                type="button"
-                                aria-label={`Inspect ${card.name}`}
-                                onClick={(e) => {
-                                  preview?.hidePreview();
-                                  onInspectCardHits([card], 0, e.currentTarget);
-                                }}
-                                onPointerEnter={(e) => {
-                                  if (e.pointerType !== "touch") {
-                                    preview?.showPreview(card.name, e.currentTarget.getBoundingClientRect(), art);
-                                  }
-                                }}
-                                onPointerLeave={() => preview?.hidePreview()}
-                                className={cn("aspect-[488/680] w-6 shrink-0 overflow-hidden bg-[#14110f] ring-1 ring-border/70", MTG_CARD_RADIUS_CLS)}
-                              >
-                                <CardArtworkImg src={smallImageUrl(art) || art} alt="" loading="lazy" imgClassName="h-full w-full scale-[1.015] object-cover" />
-                              </button>
-                            )}
-                            <CardName
-                              name={card.name}
-                              imageUrl={art || card.image_url}
-                              onInspect={() => onInspectCardHits([card], 0, null)}
-                              className="truncate font-medium text-foreground"
-                            />
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            <span className="font-mono text-muted-foreground">
-                              {formatCurrencyAmount(price, currency)}
-                            </span>
-                            {onFindCheaper && price >= 3 && (
-                              <button
-                                type="button"
-                                onClick={() => onFindCheaper(card)}
-                                className="rounded border px-1.5 py-0.5 text-[10px] text-primary hover:bg-accent"
-                              >
-                                Cheaper
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                        );
-                      })}
-                    </CardContent>
-                  </Card>
-                )}
-
-                <Card>
-                  <CardHeader className="pb-2">
-                    <CardTitle className="text-sm">
-                      Tokens Needed ({tokensNeeded.length})
-                    </CardTitle>
-                  </CardHeader>
-                  <CardContent className="text-xs">
-                    {tokensNeeded.length === 0 ? (
-                      <p className="text-muted-foreground">No token-creating effects detected in this deck.</p>
-                    ) : (
-                      <div className="flex flex-wrap gap-1.5">
-                        {tokensNeeded.slice(0, 14).map((tok) => (
-                          <Badge key={tok} variant="secondary" className="text-[11px] font-normal">
-                            {tok}
-                          </Badge>
-                        ))}
-                      </div>
-                    )}
-                  </CardContent>
-                </Card>
-              </div>
-            );
-          })()}
-
-          {/* Compare Against Another Saved Deck (when >=2 decks saved) */}
-          {savedDecks.length >= 2 && committedDeck && (
-            <Card>
-              <CardHeader className="pb-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <CardTitle className="flex items-center gap-2 text-sm">
-                    <GitCompareArrows className="size-4 text-primary" />
-                    Compare With Another Saved Deck
-                  </CardTitle>
-                  <Select value={compareDeckId || "__none__"} onValueChange={(v) => setCompareDeckId(v === "__none__" ? "" : v)}>
-                    <SelectTrigger className="h-8 w-64 text-xs">
-                      <SelectValue placeholder="Choose a saved deck to diff…" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__none__">Select deck to compare…</SelectItem>
-                      {savedDecks
-                        .filter((d) => d.id !== activeDeckId)
-                        .map((d) => (
-                          <SelectItem key={d.id} value={d.id}>
-                            {d.title} ({d.cardCount})
-                          </SelectItem>
-                        ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </CardHeader>
-              {compareDeckId && (() => {
-                const other = savedDecks.find((d) => d.id === compareDeckId);
-                if (!other) return null;
-                const d = computeDeckDiff(other.text, committedDeck.text);
-                return (
-                  <CardContent className="grid grid-cols-1 gap-3 border-t pt-3 text-xs sm:grid-cols-2">
-                    <div>
-                      <div className="mb-1 font-semibold text-emerald-700 dark:text-emerald-400">
-                        Only in Current Deck (+{d.totalAdded})
-                      </div>
-                      <div className="flex max-h-40 flex-wrap gap-1 overflow-y-auto">
-                        {d.added.length === 0 ? (
-                          <span className="text-muted-foreground">None</span>
-                        ) : (
-                          d.added.map((a) => (
-                            <Badge key={a.name} variant="outline" className="text-[11px] font-normal">
-                              +{a.qty} {a.name}
-                            </Badge>
-                          ))
-                        )}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="mb-1 font-semibold text-rose-700 dark:text-rose-400">
-                        Only in &ldquo;{other.title}&rdquo; (-{d.totalRemoved})
-                      </div>
-                      <div className="flex max-h-40 flex-wrap gap-1 overflow-y-auto">
-                        {d.removed.length === 0 ? (
-                          <span className="text-muted-foreground">None</span>
-                        ) : (
-                          d.removed.map((r) => (
-                            <Badge key={r.name} variant="outline" className="text-[11px] font-normal">
-                              -{r.qty} {r.name}
-                            </Badge>
-                          ))
-                        )}
-                      </div>
-                    </div>
-                  </CardContent>
-                );
-              })()}
-            </Card>
-          )}
-
-          {/* Compare vs. EDHREC Average Deck (Missing Staples vs. Your Unique Spice) */}
-          {committedDeck && (
-            <EdhrecAverageDiffCard
-              committedDeck={committedDeck}
-              onInspectNames={onInspectRoleCards}
-              onAddCardToDeck={(nm) => onAddCardToDeck(nm, 1)}
-            />
-          )}
-
-          {/* Named Deck Version Snapshots / Checkpoints & Markdown Primer Notes */}
-          {committedDeck && (
-            <DeckSnapshotsAndPrimerCard
-              deckKey={activeDeckId || (rep.commanders.join(" + ").toLowerCase() || "active-deck")}
-              committedDeck={committedDeck}
-              onRestoreSnapshotText={(txt, snapName) => {
-                onRestoreSnapshotText?.(txt, snapName);
-              }}
-              onInspectCard={(nm) => onInspectRoleCards([nm], 0, null)}
-            />
-          )}
-
-          {/* Deck Health: Core Commander Pillars */}
+          {/* 2. Deck Health: Core Commander Pillars (promoted directly below Mana Curve!) */}
           <Card>
             <CardHeader className="pb-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3291,7 +3240,7 @@ export function DeckGapsView({
                             <CardArtworkImg
                               src={art ? smallImageUrl(art) || art : null}
                               alt={card.name}
-                              loading="lazy"
+                              loading="eager"
                               imgClassName="h-full w-full scale-[1.015] object-cover"
                               fallback={
                                 <span className="flex h-full w-full items-center justify-center p-1.5 text-center text-[10px] font-medium text-muted-foreground">
@@ -3334,7 +3283,7 @@ export function DeckGapsView({
             </CardContent>
           </Card>
 
-          {/* ScryLens v4 Potential Cuts & Incumbent Self-Nonbos */}
+          {/* 3. ScryLens v4 Potential Cuts & Incumbent Self-Nonbos */}
           {deckCuts && (deckCuts.self_nonbos.length > 0 || deckCuts.top_cuts.length > 0) && (
             <Card>
               <CardHeader className="pb-3">
@@ -3381,7 +3330,7 @@ export function DeckGapsView({
                             onPointerLeave={() => preview?.hidePreview()}
                             className={cn("aspect-[488/680] w-8 shrink-0 overflow-hidden bg-[#14110f] ring-1 ring-border/75", MTG_CARD_RADIUS_CLS)}
                           >
-                            <CardArtworkImg src={smallImageUrl(art) || art} alt="" loading="lazy" imgClassName="h-full w-full scale-[1.015] object-cover" />
+                            <CardArtworkImg src={smallImageUrl(art) || art} alt="" loading="eager" imgClassName="h-full w-full scale-[1.015] object-cover" />
                           </button>
                         )}
                         <div className="min-w-0 flex-1 space-y-0.5">
@@ -3440,7 +3389,7 @@ export function DeckGapsView({
             </Card>
           )}
 
-          {/* Suggestions & Upgrade Paths */}
+          {/* 4. Suggested Improvements & Unified 4-Mode Upgrade Launchers (1:1 with Find Upgrades Lenses!) */}
           <Card>
             <CardHeader className="pb-3">
               <CardTitle className="text-base">
@@ -3488,60 +3437,60 @@ export function DeckGapsView({
                 </div>
               )}
 
-              {/* Quick 4-card upgrade launcher with plain-English explanations */}
+              {/* Quick 4-Mode Upgrade Launchers — identical names, icons & accents to Find Upgrades! */}
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
                 <button
                   type="button"
                   onClick={() => onDeckDiscoveryShortcut("rrf", false)}
-                  className="flex flex-col items-start gap-1 rounded-lg border bg-secondary/40 p-3 text-left transition-colors hover:border-ring hover:bg-secondary/70"
+                  className="flex flex-col items-start gap-1 rounded-lg border bg-secondary/40 p-3 text-left transition-colors hover:border-primary/60 hover:bg-primary/[0.06]"
                 >
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
                     <Sparkles className="size-3.5 text-primary" />
-                    Top ScryLens AI Picks
+                    ScryLens AI
                   </span>
                   <span className="text-[11px] leading-snug text-muted-foreground">
-                    Best overall upgrades ranked by ScryLens AI.
+                    Best overall fits for your full 99.
                   </span>
                 </button>
                 {rep.commanders.length > 0 && (
                   <button
                     type="button"
                     onClick={onDeckEdhrecShortcut}
-                    className="flex flex-col items-start gap-1 rounded-lg border bg-background p-3 text-left transition-colors hover:border-ring hover:bg-secondary/40"
+                    className="flex flex-col items-start gap-1 rounded-lg border bg-background p-3 text-left transition-colors hover:border-violet-500/60 hover:bg-violet-500/[0.06]"
                   >
                     <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
                       <Compass className="size-3.5 text-violet-500" />
-                      EDHREC Community Picks
+                      EDHREC Staples
                     </span>
                     <span className="text-[11px] leading-snug text-muted-foreground">
-                      Blend live cards other {commanderShortNames} players run on EDHREC.com.
+                      Blend live EDHREC picks for {commanderShortNames}.
                     </span>
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={() => onDeckDiscoveryShortcut("sleeper", false)}
-                  className="flex flex-col items-start gap-1 rounded-lg border bg-background p-3 text-left transition-colors hover:border-ring hover:bg-secondary/40"
+                  className="flex flex-col items-start gap-1 rounded-lg border bg-background p-3 text-left transition-colors hover:border-sky-500/60 hover:bg-sky-500/[0.06]"
                 >
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
                     <Gem className="size-3.5 text-sky-500" />
                     Underplayed Gems
                   </span>
                   <span className="text-[11px] leading-snug text-muted-foreground">
-                    Strong matches most players miss (outside top 3,500 staples).
+                    Hidden fits outside top 3,500 staples.
                   </span>
                 </button>
                 <button
                   type="button"
                   onClick={() => onDeckDiscoveryShortcut("newest", true)}
-                  className="flex flex-col items-start gap-1 rounded-lg border bg-background p-3 text-left transition-colors hover:border-ring hover:bg-secondary/40"
+                  className="flex flex-col items-start gap-1 rounded-lg border bg-background p-3 text-left transition-colors hover:border-emerald-500/60 hover:bg-emerald-500/[0.06]"
                 >
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                    <Sparkles className="size-3.5 text-emerald-500" />
+                    <Zap className="size-3.5 text-emerald-500" />
                     New Releases
                   </span>
                   <span className="text-[11px] leading-snug text-muted-foreground">
-                    Recent first-time printings that fit your deck.
+                    Recent first-time printings for your deck.
                   </span>
                 </button>
               </div>
@@ -3566,6 +3515,302 @@ export function DeckGapsView({
               )}
             </CardContent>
           </Card>
+
+          {/* 5. Deck Composition: Card Types, Most Expensive Cards & Tokens Needed */}
+          {(() => {
+            const typeCounts = rep.composition.type_counts || {};
+            const typeEntries = Object.entries(typeCounts).sort((a, b) => b[1] - a[1]);
+            const expensiveCards = (deckCards?.mainboard || [])
+              .map((e) => ({ card: e.card, price: cardPriceValue(e.card, currency) || 0 }))
+              .filter((x) => x.price > 0)
+              .sort((a, b) => b.price - a.price)
+              .slice(0, 5);
+            const totalDeckPrice =
+              currency === "usd" ? rep.composition.total_price_usd || 0 : rep.composition.total_price_eur || 0;
+            const tokensNeeded = rep.composition.tokens_needed || [];
+            if (typeEntries.length === 0 && expensiveCards.length === 0 && tokensNeeded.length === 0) return null;
+            return (
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                {typeEntries.length > 0 && (
+                  <Card>
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-sm">Card Type Breakdown</CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-1.5 text-xs">
+                      {typeEntries.map(([label, cnt]) => {
+                        const plural =
+                          label === "Sorcery" ? "Sorceries" : `${label}s`;
+                        return (
+                          <div key={label} className="flex items-center justify-between">
+                            <span className="text-muted-foreground">{plural}</span>
+                            <span className="font-mono font-semibold text-foreground">{cnt}</span>
+                          </div>
+                        );
+                      })}
+                      {(typeCounts.Instant || 0) + (typeCounts.Sorcery || 0) > 0 && (
+                        <p className="border-t pt-1.5 text-[11px] text-muted-foreground">
+                          Speed split: <strong>{typeCounts.Instant || 0}</strong> Instants vs{" "}
+                          <strong>{typeCounts.Sorcery || 0}</strong> Sorceries
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+                )}
+
+                {expensiveCards.length > 0 && (
+                  <Card>
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-sm">Most Expensive Cards</CardTitle>
+                      {totalDeckPrice > 0 && (
+                        <CardDescription className="text-[11px]">
+                          Top 5 account for{" "}
+                          {Math.round(
+                            (expensiveCards.reduce((s, x) => s + x.price, 0) / totalDeckPrice) * 100
+                          )}
+                          % of deck cost
+                        </CardDescription>
+                      )}
+                    </CardHeader>
+                    <CardContent className="space-y-1.5 text-xs">
+                      {expensiveCards.map(({ card, price }) => {
+                        const art = resolveCardArt(card, preferredPrints).front;
+                        return (
+                        <div key={card.name} className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            {art && (
+                              <button
+                                type="button"
+                                aria-label={`Inspect ${card.name}`}
+                                onClick={(e) => {
+                                  preview?.hidePreview();
+                                  onInspectCardHits([card], 0, e.currentTarget);
+                                }}
+                                onPointerEnter={(e) => {
+                                  if (e.pointerType !== "touch") {
+                                    preview?.showPreview(card.name, e.currentTarget.getBoundingClientRect(), art);
+                                  }
+                                }}
+                                onPointerLeave={() => preview?.hidePreview()}
+                                className={cn("aspect-[488/680] w-6 shrink-0 overflow-hidden bg-[#14110f] ring-1 ring-border/70", MTG_CARD_RADIUS_CLS)}
+                              >
+                                <CardArtworkImg src={smallImageUrl(art) || art} alt="" loading="eager" imgClassName="h-full w-full scale-[1.015] object-cover" />
+                              </button>
+                            )}
+                            <CardName
+                              name={card.name}
+                              imageUrl={art || card.image_url}
+                              onInspect={() => onInspectCardHits([card], 0, null)}
+                              className="truncate font-medium text-foreground"
+                            />
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <span className="font-mono text-muted-foreground">
+                              {formatCurrencyAmount(price, currency)}
+                            </span>
+                            {onFindCheaper && price >= 3 && (
+                              <button
+                                type="button"
+                                onClick={() => onFindCheaper(card)}
+                                className="rounded border px-1.5 py-0.5 text-[10px] text-primary hover:bg-accent"
+                              >
+                                Cheaper
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        );
+                      })}
+                    </CardContent>
+                  </Card>
+                )}
+
+                <Card>
+                  <CardHeader className="pb-2">
+                    <CardTitle className="text-sm">
+                      Tokens Needed ({tokensNeeded.length})
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="text-xs">
+                    {tokensNeeded.length === 0 ? (
+                      <p className="text-muted-foreground">No token-creating effects detected in this deck.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {tokensNeeded.slice(0, 14).map((tok) => (
+                          <Badge key={tok} variant="secondary" className="text-[11px] font-normal">
+                            {tok}
+                          </Badge>
+                        ))}
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </div>
+            );
+          })()}
+
+          {/* 6. Unified Tabbed Deck Tools (kept mounted via CSS hidden so tab hops preserve state!) */}
+          {committedDeck && (() => {
+            const toolCount = (hasEdhrecTool ? 1 : 0) + 1 + (hasDiffTool ? 1 : 0);
+            const resolvedDeckKey =
+              activeDeckId || (rep.commanders.join(" + ").toLowerCase() || "active-deck");
+            return (
+            <Card className="gap-3">
+              <CardHeader className="pb-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <CardTitle className="flex items-center gap-2 text-base">
+                    <GitCompareArrows className="size-4 text-primary" />
+                    {toolCount === 1 ? "Checkpoints & Primer Notes" : "Deck Tools"}
+                  </CardTitle>
+                  {toolCount > 1 && (
+                    <div
+                      role="tablist"
+                      aria-label="Deck tools"
+                      className="inline-flex flex-wrap items-center gap-1 rounded-lg border bg-muted/35 p-0.5"
+                    >
+                      {hasEdhrecTool && (
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={effectiveDeckToolsTab === "edhrec"}
+                          onClick={() => setDeckToolsTab("edhrec")}
+                          className={cn(
+                            "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                            effectiveDeckToolsTab === "edhrec"
+                              ? "bg-background text-foreground shadow-2xs"
+                              : "text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          vs. EDHREC Average
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={effectiveDeckToolsTab === "checkpoints"}
+                        onClick={() => setDeckToolsTab("checkpoints")}
+                        className={cn(
+                          "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                          effectiveDeckToolsTab === "checkpoints"
+                            ? "bg-background text-foreground shadow-2xs"
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        Checkpoints &amp; Primer
+                      </button>
+                      {hasDiffTool && (
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={effectiveDeckToolsTab === "diff"}
+                          onClick={() => setDeckToolsTab("diff")}
+                          className={cn(
+                            "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                            effectiveDeckToolsTab === "diff"
+                              ? "bg-background text-foreground shadow-2xs"
+                              : "text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          Diff Saved Deck
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </CardHeader>
+              <CardContent className="border-t pt-3.5">
+                {hasEdhrecTool && (
+                  <div className={effectiveDeckToolsTab === "edhrec" ? undefined : "hidden"}>
+                    <EdhrecAverageDiffCard
+                      embedded
+                      committedDeck={committedDeck}
+                      onInspectNames={onInspectRoleCards}
+                      onAddCardToDeck={(nm) => onAddCardToDeck(nm, 1)}
+                    />
+                  </div>
+                )}
+
+                <div className={effectiveDeckToolsTab === "checkpoints" ? undefined : "hidden"}>
+                  <DeckSnapshotsAndPrimerCard
+                    key={resolvedDeckKey}
+                    embedded
+                    deckKey={resolvedDeckKey}
+                    committedDeck={committedDeck}
+                    onRestoreSnapshotText={(txt, snapName) => {
+                      onRestoreSnapshotText?.(txt, snapName);
+                    }}
+                    onInspectCard={(nm) => onInspectRoleCards([nm], 0, null)}
+                  />
+                </div>
+
+                {hasDiffTool && (
+                  <div className={cn("space-y-3 text-xs", effectiveDeckToolsTab !== "diff" && "hidden")}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-muted-foreground">
+                        Compare this list card-by-card against another saved deck in your library.
+                      </p>
+                      <Select value={compareDeckId || "__none__"} onValueChange={(v) => setCompareDeckId(v === "__none__" ? "" : v)}>
+                        <SelectTrigger className="h-8 w-full text-xs sm:w-64">
+                          <SelectValue placeholder="Choose a saved deck to diff…" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__none__">Select deck to compare…</SelectItem>
+                          {savedDecks
+                            .filter((d) => d.id !== activeDeckId)
+                            .map((d) => (
+                              <SelectItem key={d.id} value={d.id}>
+                                {d.title} ({d.cardCount})
+                              </SelectItem>
+                            ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    {compareDeckId && (() => {
+                      const other = savedDecks.find((d) => d.id === compareDeckId && d.id !== activeDeckId);
+                      if (!other) return null;
+                      const d = computeDeckDiff(other.text, committedDeck.text);
+                      return (
+                        <div className="grid grid-cols-1 gap-3 border-t pt-3 sm:grid-cols-2">
+                          <div>
+                            <div className="mb-1 font-semibold text-emerald-700 dark:text-emerald-400">
+                              Only in Current Deck (+{d.totalAdded})
+                            </div>
+                            <div className="flex max-h-40 flex-wrap gap-1 overflow-y-auto">
+                              {d.added.length === 0 ? (
+                                <span className="text-muted-foreground">None</span>
+                              ) : (
+                                d.added.map((a) => (
+                                  <Badge key={a.name} variant="outline" className="text-[11px] font-normal">
+                                    +{a.qty} {a.name}
+                                  </Badge>
+                                ))
+                              )}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="mb-1 font-semibold text-rose-700 dark:text-rose-400">
+                              Only in &ldquo;{other.title}&rdquo; (−{d.totalRemoved})
+                            </div>
+                            <div className="flex max-h-40 flex-wrap gap-1 overflow-y-auto">
+                              {d.removed.length === 0 ? (
+                                <span className="text-muted-foreground">None</span>
+                              ) : (
+                                d.removed.map((r) => (
+                                  <Badge key={r.name} variant="outline" className="text-[11px] font-normal">
+                                    −{r.qty} {r.name}
+                                  </Badge>
+                                ))
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+            );
+          })()}
         </div>
       )}
 

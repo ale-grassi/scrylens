@@ -150,12 +150,15 @@ export function CardDetailModal({
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const detailsRef = useRef<HTMLDivElement | null>(null);
+  const noteInputRef = useRef<HTMLInputElement | null>(null);
+  const noteCancelRef = useRef(false);
   const preview = useCardPreview();
   const collection = useCollection();
 
   const rec = card ? getRecord(card.name) : undefined;
   const isSaved = Boolean(rec && (rec.decision === "keep" || rec.decision === "spare"));
   const [note, setNote] = useState(rec?.reason || "");
+  const [noteOpen, setNoteOpen] = useState(Boolean(rec?.reason?.trim()));
   const [tagPopoverOpen, setTagPopoverOpen] = useState(false);
   const [tagDraft, setTagDraft] = useState("");
 
@@ -276,10 +279,13 @@ export function CardDetailModal({
     if (!open) setZoomOpen(false);
   }, [open]);
 
-  // Sync note whenever card or saved triage note changes
+  // Sync note whenever modal opens or card / saved triage note changes
   useEffect(() => {
-    setNote(rec?.reason || "");
-  }, [card?.name, rec?.reason]);
+    const nextReason = rec?.reason || "";
+    noteCancelRef.current = false;
+    setNote(nextReason);
+    setNoteOpen(Boolean(nextReason.trim()));
+  }, [open, card?.name, rec?.reason]);
 
   // Preload neighboring high-res card images
   useEffect(() => {
@@ -391,9 +397,16 @@ export function CardDetailModal({
       : "",
   ].filter(Boolean);
 
+  const hasExplainPanel = Boolean(
+    card.why &&
+      (card.why.signal_source ||
+        (card.why.top_deckmates && card.why.top_deckmates.length > 0) ||
+        (card.why.shared_tags && card.why.shared_tags.length > 0))
+  );
+
   const scoreBits: string[] = [];
   const whyMatch = formatChannelSummary(card.channel_groups);
-  if (whyMatch) scoreBits.push(`Why it matched: ${whyMatch}`);
+  if (whyMatch && !hasExplainPanel) scoreBits.push(`Matched via: ${whyMatch}`);
   if (card.sim != null) scoreBits.push(`Similarity: ${(card.sim * 100).toFixed(0)}%`);
   if (card.is_sleeper) {
     scoreBits.push(
@@ -428,6 +441,15 @@ export function CardDetailModal({
         <DialogContent
           onOpenAutoFocus={(e) => e.preventDefault()}
           onEscapeKeyDown={(e) => {
+            if (noteInputRef.current && document.activeElement === noteInputRef.current) {
+              e.preventDefault();
+              noteCancelRef.current = true;
+              const saved = rec?.reason || "";
+              setNote(saved);
+              if (!saved.trim()) setNoteOpen(false);
+              noteInputRef.current.blur();
+              return;
+            }
             if (zoomOpen) {
               e.preventDefault();
               setZoomOpen(false);
@@ -707,8 +729,8 @@ export function CardDetailModal({
               </DialogHeader>
 
               {/* Unified Deck + Save + Set Commander + Note toolbar */}
-              <div className="flex flex-col gap-2 rounded-lg border bg-muted/35 p-2.5 sm:flex-row sm:flex-wrap sm:items-center">
-                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <div className="flex flex-col gap-2 rounded-lg border bg-muted/35 p-2.5">
+                <div className="flex w-full flex-wrap items-center gap-1.5">
                   <DeckToggleButton
                     card={card}
                     inDeck={inActiveDeck}
@@ -867,38 +889,66 @@ export function CardDetailModal({
                       Set as Commander
                     </Button>
                   )}
+                  {!noteOpen && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setNoteOpen(true)}
+                      className="ml-auto h-8 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    >
+                      + Note
+                    </Button>
+                  )}
                 </div>
-                <Input
-                  type="text"
-                  value={note}
-                  placeholder="Optional personal note about this card…"
-                  onChange={(e) => setNote(e.target.value)}
-                  onBlur={() => {
-                    if (note !== (rec?.reason || "")) {
-                      onDecide(card, rec?.decision && rec.decision !== "reject" ? rec.decision : "keep", {
-                        reason: note,
-                        toggleOff: false,
-                      });
-                    }
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      onDecide(card, rec?.decision && rec.decision !== "reject" ? rec.decision : "keep", {
-                        reason: note,
-                        toggleOff: false,
-                      });
-                      toast.success("Saved note.");
-                    }
-                  }}
-                  className="h-8 min-w-[160px] flex-1 text-xs"
-                />
+                {noteOpen && (
+                  <Input
+                    key={card.name}
+                    ref={noteInputRef}
+                    type="text"
+                    value={note}
+                    autoFocus={!rec?.reason?.trim()}
+                    placeholder="Personal note about this card (Enter to save, Esc to cancel)…"
+                    onChange={(e) => setNote(e.target.value)}
+                    onBlur={() => {
+                      if (noteCancelRef.current) {
+                        noteCancelRef.current = false;
+                        return;
+                      }
+                      const trimmed = note.trim();
+                      const saved = (rec?.reason || "").trim();
+                      if (trimmed !== saved && (trimmed.length > 0 || Boolean(rec))) {
+                        onDecide(card, rec?.decision && rec.decision !== "reject" ? rec.decision : "keep", {
+                          reason: trimmed,
+                          toggleOff: false,
+                        });
+                      }
+                      if (!trimmed) setNoteOpen(false);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        const trimmed = note.trim();
+                        const saved = (rec?.reason || "").trim();
+                        if (trimmed !== saved && (trimmed.length > 0 || Boolean(rec))) {
+                          onDecide(card, rec?.decision && rec.decision !== "reject" ? rec.decision : "keep", {
+                            reason: trimmed,
+                            toggleOff: false,
+                          });
+                          toast.success(trimmed ? "Saved note." : "Cleared note.");
+                        }
+                        noteCancelRef.current = true;
+                        if (!trimmed) setNoteOpen(false);
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    className="h-8 w-full text-xs"
+                  />
+                )}
               </div>
 
               {/* ScryLens v4 Explainability ("Why ScryLens picked this card") */}
-              {card.why &&
-                (card.why.signal_source ||
-                  (card.why.top_deckmates && card.why.top_deckmates.length > 0) ||
-                  (card.why.shared_tags && card.why.shared_tags.length > 0)) && (
+              {hasExplainPanel && card.why && (
                   <div className="space-y-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06] px-3 py-2.5 text-xs">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Sparkles className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
@@ -938,21 +988,11 @@ export function CardDetailModal({
                       </div>
                     )}
                     {card.why.shared_tags && card.why.shared_tags.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
-                        <span>Shared themes:</span>
-                        {card.why.shared_tags.map((slug) => (
-                          <FunctionalTagBadge
-                            key={slug}
-                            slug={slug}
-                            label={slug.replace(/-/g, " ")}
-                            variant="outline"
-                            className="h-5 px-1.5 text-[10px]"
-                            onClick={() => {
-                              onClose();
-                              onAddTag(slug);
-                            }}
-                          />
-                        ))}
+                      <div className="text-[11px] text-muted-foreground">
+                        Shared themes:{" "}
+                        <span className="font-medium text-foreground/90">
+                          {card.why.shared_tags.map((slug) => slug.replace(/-/g, " ")).join(" · ")}
+                        </span>
                       </div>
                     )}
                   </div>

@@ -351,11 +351,11 @@ export function HomeHubView({
             variant="outline"
             size="default"
             disabled={!engineReady}
-            onClick={onExploreAllCards}
+            onClick={() => onOpenImportDialog("build")}
             className="gap-2"
           >
-            <Search className="size-4 text-primary" />
-            Explore {manifest?.n_cards ? manifest.n_cards.toLocaleString() : "32,650+"} Cards
+            <Wand2 className="size-4 text-amber-500" />
+            Build Around Commander
           </Button>
         </div>
       </section>
@@ -369,19 +369,17 @@ export function HomeHubView({
               My Decks {savedDecks.length > 0 && <span className="font-mono text-sm font-normal text-muted-foreground">({savedDecks.length})</span>}
             </h2>
           </div>
-          {savedDecks.length > 0 && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!engineReady}
-              onClick={() => onOpenImportDialog("build")}
-              className="h-8 gap-1.5 text-xs"
-            >
-              <Wand2 className="size-3.5 text-amber-500" />
-              Build From Commander
-            </Button>
-          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={!engineReady}
+            onClick={onExploreAllCards}
+            className="h-8 gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+          >
+            <Search className="size-3.5 text-primary" />
+            Explore {manifest?.n_cards ? manifest.n_cards.toLocaleString() : "32,650+"} Cards
+          </Button>
         </div>
 
         {savedDecks.length === 0 ? (
@@ -652,10 +650,12 @@ export function HomeHubView({
         </div>
 
         {wishlist.length === 0 ? (
-          <Card className="border-dashed bg-muted/15 p-5 text-center text-xs text-muted-foreground">
-            No wishlisted commanders yet. Search a commander above or click{" "}
-            <strong className="text-foreground">♡ Wishlist</strong> on any Discovery card below to start your future brews shelf!
-          </Card>
+          <div className="rounded-xl border border-dashed bg-muted/15 px-4 py-3.5 text-center text-xs text-muted-foreground">
+            <p className="leading-relaxed">
+              No wishlisted commanders yet — search one above or tap{" "}
+              <strong className="font-semibold text-foreground">♡</strong> on any Discovery card below to start your future brews shelf.
+            </p>
+          </div>
         ) : (
           <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
             {wishlist.map((item) => {
@@ -991,8 +991,13 @@ export function HomeHubView({
                             <CardArtworkImg
                               src={art}
                               alt={pick.card.name}
-                              loading={idx < 8 ? "eager" : "lazy"}
+                              loading="eager"
                               imgClassName="h-full w-full scale-[1.015] object-cover"
+                              fallback={
+                                <span className="flex h-full w-full items-center justify-center p-2 text-center text-xs font-medium text-muted-foreground">
+                                  {pick.card.name}
+                                </span>
+                              }
                             />
                           </button>
 

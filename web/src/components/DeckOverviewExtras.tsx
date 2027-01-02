@@ -174,10 +174,12 @@ export function EdhrecAverageDiffCard({
   committedDeck,
   onInspectNames,
   onAddCardToDeck,
+  embedded = false,
 }: {
   committedDeck: CommittedDeck;
   onInspectNames: (names: string[], clickedIndex: number, trigger: HTMLElement | null) => void;
   onAddCardToDeck: (cardName: string) => void;
+  embedded?: boolean;
 }) {
   const commanders = committedDeck.report.commanders;
   const cmdKey = commanders.join(" + ");
@@ -197,6 +199,9 @@ export function EdhrecAverageDiffCard({
     setExpanded(false);
     setShowAllMissing(false);
     setShowAllSpice(false);
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [cmdKey]);
 
   const deckNames = useMemo(() => {
@@ -263,47 +268,39 @@ export function EdhrecAverageDiffCard({
     }
   };
 
-  return (
-    <Card>
-      <CardHeader className="pb-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <Compass className="size-4 text-violet-500" />
-              Compare vs. EDHREC Average Deck
-            </CardTitle>
-            <CardDescription className="text-xs">
-              See which community staples you skipped and how original your 99 is compared to the average{" "}
-              {commanders.map((c) => c.split(",")[0]).join(" + ")} list.
-            </CardDescription>
-          </div>
-          <div className="flex items-center gap-1.5">
-            {comparison && (
-              <ToneBadge tone="violet" className="px-2 py-0.5 text-[11px]">
-                {comparison.originalityPct}% Unique Spice
-              </ToneBadge>
+  const bodyContent = (
+    <div className="space-y-3 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-muted-foreground">
+          See which community staples you skipped and how original your 99 is compared to the average{" "}
+          {commanders.map((c) => c.split(",")[0]).join(" + ")} list.
+        </p>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {comparison && (
+            <ToneBadge tone="violet" className="px-2 py-0.5 text-[11px]">
+              {comparison.originalityPct}% Unique Spice
+            </ToneBadge>
+          )}
+          <Button
+            type="button"
+            variant={avgDeck ? "outline" : "secondary"}
+            size="sm"
+            disabled={loading}
+            onClick={handleCompare}
+            className="h-8 gap-1.5 text-xs"
+          >
+            {loading ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <GitCompareArrows className="size-3.5" />
             )}
-            <Button
-              type="button"
-              variant={avgDeck ? "outline" : "secondary"}
-              size="sm"
-              disabled={loading}
-              onClick={handleCompare}
-              className="h-8 gap-1.5 text-xs"
-            >
-              {loading ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <GitCompareArrows className="size-3.5" />
-              )}
-              {avgDeck ? (expanded ? "Hide Diff" : "Show Diff") : "Compare vs. EDHREC"}
-            </Button>
-          </div>
+            {avgDeck ? (expanded ? "Hide Diff" : "Show Diff") : "Compare vs. EDHREC"}
+          </Button>
         </div>
-      </CardHeader>
+      </div>
 
       {expanded && (
-        <CardContent className="space-y-3 border-t pt-3.5 text-xs">
+        <div className="space-y-3 border-t pt-3">
           {loading ? (
             <div className="flex items-center gap-2 py-3 text-muted-foreground">
               <Loader2 className="size-3.5 animate-spin" />
@@ -422,8 +419,22 @@ export function EdhrecAverageDiffCard({
               </div>
             </>
           ) : null}
-        </CardContent>
+        </div>
       )}
+    </div>
+  );
+
+  if (embedded) return bodyContent;
+
+  return (
+    <Card className="gap-3">
+      <CardHeader className="pb-1">
+        <CardTitle className="flex items-center gap-2 text-base">
+          <Compass className="size-4 text-violet-500" />
+          Compare vs. EDHREC Average Deck
+        </CardTitle>
+      </CardHeader>
+      <CardContent>{bodyContent}</CardContent>
     </Card>
   );
 }
@@ -472,11 +483,13 @@ export function DeckSnapshotsAndPrimerCard({
   committedDeck,
   onRestoreSnapshotText,
   onInspectCard,
+  embedded = false,
 }: {
   deckKey: string;
   committedDeck: CommittedDeck;
   onRestoreSnapshotText: (text: string, snapshotName: string) => void;
   onInspectCard: (name: string) => void;
+  embedded?: boolean;
 }) {
   const [section, setSection] = useState<"snapshots" | "primer">("snapshots");
   const [snapshots, setSnapshots] = useState<DeckSnapshot[]>(() => listDeckSnapshots(deckKey));
@@ -525,49 +538,42 @@ export function DeckSnapshotsAndPrimerCard({
     toast.success("Saved deck primer notes locally.");
   };
 
-  return (
-    <Card>
-      <CardHeader className="pb-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <CardTitle className="flex items-center gap-2 text-base">
-              {section === "snapshots" ? (
-                <History className="size-4 text-primary" />
-              ) : (
-                <BookOpen className="size-4 text-primary" />
-              )}
-              Deck Checkpoints &amp; Primer Notes
-            </CardTitle>
-            <CardDescription className="text-xs">
-              Save named version snapshots to diff &amp; roll back anytime, or write strategy notes with <code className="font-mono">[[Card Name]]</code> hover links.
-            </CardDescription>
-          </div>
-          <div className="flex items-center gap-1">
-            <Button
-              type="button"
-              size="xs"
-              variant={section === "snapshots" ? "secondary" : "outline"}
-              onClick={() => setSection("snapshots")}
-              className="h-7 gap-1.5 px-2.5 text-xs"
-            >
-              <GitBranch className="size-3" />
-              Snapshots ({snapshots.length})
-            </Button>
-            <Button
-              type="button"
-              size="xs"
-              variant={section === "primer" ? "secondary" : "outline"}
-              onClick={() => setSection("primer")}
-              className="h-7 gap-1.5 px-2.5 text-xs"
-            >
-              <FileText className="size-3" />
-              Primer {primer.trim() ? "●" : ""}
-            </Button>
-          </div>
-        </div>
-      </CardHeader>
+  const innerToggle = (
+    <div className="flex items-center gap-1">
+      <Button
+        type="button"
+        size="xs"
+        variant={section === "snapshots" ? "secondary" : "outline"}
+        onClick={() => setSection("snapshots")}
+        className="h-7 gap-1.5 px-2.5 text-xs"
+      >
+        <GitBranch className="size-3" />
+        Snapshots ({snapshots.length})
+      </Button>
+      <Button
+        type="button"
+        size="xs"
+        variant={section === "primer" ? "secondary" : "outline"}
+        onClick={() => setSection("primer")}
+        className="h-7 gap-1.5 px-2.5 text-xs"
+      >
+        <FileText className="size-3" />
+        Primer {primer.trim() ? "●" : ""}
+      </Button>
+    </div>
+  );
 
-      <CardContent className="space-y-3 text-xs">
+  const innerBody = (
+    <div className="space-y-3 text-xs">
+        {embedded && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-muted-foreground">
+              Save named version snapshots to diff &amp; roll back anytime, or write strategy notes with{" "}
+              <code className="font-mono">[[Card Name]]</code> hover links.
+            </p>
+            {innerToggle}
+          </div>
+        )}
         {section === "snapshots" ? (
           <>
             <form
@@ -795,7 +801,32 @@ export function DeckSnapshotsAndPrimerCard({
             )}
           </div>
         )}
-      </CardContent>
+    </div>
+  );
+
+  if (embedded) return innerBody;
+
+  return (
+    <Card>
+      <CardHeader className="pb-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <CardTitle className="flex items-center gap-2 text-base">
+              {section === "snapshots" ? (
+                <History className="size-4 text-primary" />
+              ) : (
+                <BookOpen className="size-4 text-primary" />
+              )}
+              Deck Checkpoints &amp; Primer Notes
+            </CardTitle>
+            <CardDescription className="text-xs">
+              Save named version snapshots to diff &amp; roll back anytime, or write strategy notes with <code className="font-mono">[[Card Name]]</code> hover links.
+            </CardDescription>
+          </div>
+          {innerToggle}
+        </div>
+      </CardHeader>
+      <CardContent>{innerBody}</CardContent>
     </Card>
   );
 }

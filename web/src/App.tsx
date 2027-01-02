@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   Compass,
+  Dices,
   Download,
   ExternalLink,
   Gem,
@@ -1129,6 +1130,7 @@ export function App() {
           return { ok: false, err: null, deck: null };
         }
         const prevCi = committedDeckRef.current?.report.color_identity || "";
+        const prevCommanders = (committedDeckRef.current?.report.commanders || []).join("|").toLowerCase();
         const committed: CommittedDeck = { text: finalText, report: rep, cards };
         setCommittedDeck(committed);
         committedDeckRef.current = committed;
@@ -1177,7 +1179,8 @@ export function App() {
         engine.loadSynergyBackground();
         if (!fromHash) {
           const bracketLevel = rep.bracket?.level ?? 2;
-          const deckChanged = prevCi !== (rep.color_identity || "");
+          const nextCommanders = (rep.commanders || []).join("|").toLowerCase();
+          const deckChanged = prevCi !== (rep.color_identity || "") || prevCommanders !== nextCommanders;
           const nextSearch: SearchState = deckChanged
             ? { ...SEARCH_DEFAULTS, noGc: bracketLevel < 4, noLands: true, useDeck: true }
             : { ...searchRef.current, useDeck: true };
@@ -1577,6 +1580,14 @@ export function App() {
     )
       return;
     const crossingHome = (activeTab === "home") !== (nextTab === "home");
+    // Clicking "Explore Cards" from Home always opens the full catalog (never trapped in an active deck's colors!)
+    if (activeTab === "home" && nextTab === "upgrades") {
+      updateSearch(
+        { noLands: false, useDeck: false, lens: "ai", edhrec: [] },
+        { reset: true, push: true, tab: "upgrades", scrollToTop: true }
+      );
+      return;
+    }
     setActiveTab(nextTab);
     writeStateToUrl(searchRef.current, nextTab, viewMode, [], crossingHome);
     window.scrollTo({ top: 0, behavior: "auto" });
@@ -2342,13 +2353,14 @@ export function App() {
   };
 
   const handleSelectSavedDeck = async (entry: SavedDeckEntry) => {
+    const stayTab: TabId = activeTab === "home" ? "overview" : activeTab;
     if (
       committedDeckRef.current &&
       activeDeckIdRef.current === entry.id &&
       committedDeckRef.current.text.trim() === entry.text.trim()
     ) {
-      setActiveTab("overview");
-      writeStateToUrl(searchRef.current, "overview", viewMode, [], true);
+      setActiveTab(stayTab);
+      writeStateToUrl(searchRef.current, stayTab, viewMode, [], activeTab === "home");
       window.scrollTo({ top: 0, behavior: "auto" });
       return;
     }
@@ -2360,8 +2372,8 @@ export function App() {
       targetDeckId: entry.id,
     });
     if (res.ok) {
-      setActiveTab("overview");
-      writeStateToUrl(searchRef.current, "overview", viewMode, [], true);
+      setActiveTab(stayTab);
+      writeStateToUrl(searchRef.current, stayTab, viewMode, [], activeTab === "home");
       window.scrollTo({ top: 0, behavior: "auto" });
     }
   };
@@ -2897,27 +2909,28 @@ export function App() {
                   type="button"
                   variant="ghost"
                   size="sm"
+                  aria-label="Back to Home Hub"
                   onClick={() => handleTabChange("home")}
                   title="Back to Home Hub (All Decks, Wishlist & Discovery)"
-                  className="hidden h-9 shrink-0 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground md:inline-flex"
+                  className="inline-flex h-9 shrink-0 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground md:px-2.5"
                 >
                   <ArrowLeft className="size-3.5" />
-                  Home
+                  <span className="hidden md:inline">Home</span>
                 </Button>
-                <TabsList className="grid w-full grid-cols-4 sm:w-auto">
-                  <TabsTrigger value="overview" data-tab="overview" className="px-2.5 text-xs sm:px-3.5 sm:text-sm">
+                <TabsList className="grid min-w-0 flex-1 grid-cols-4 sm:w-auto sm:flex-initial">
+                  <TabsTrigger value="overview" data-tab="overview" className="px-1 text-[11px] sm:px-3.5 sm:text-sm">
                     Overview
                   </TabsTrigger>
-                  <TabsTrigger value="cards" data-tab="cards" className="gap-1 px-2 text-xs sm:px-3.5 sm:text-sm">
+                  <TabsTrigger value="cards" data-tab="cards" className="gap-1 px-1 text-[11px] sm:px-3.5 sm:text-sm">
                     <span>Decklist</span>
                     <span className="hidden font-mono text-[11px] text-muted-foreground sm:inline">
                       {committedDeck.report.composition.total}
                     </span>
                   </TabsTrigger>
-                  <TabsTrigger value="combos" data-tab="combos" className="gap-1 px-2 text-xs sm:px-3.5 sm:text-sm">
+                  <TabsTrigger value="combos" data-tab="combos" className="gap-1 px-1 text-[11px] sm:px-3.5 sm:text-sm">
                     <Zap className="hidden size-3.5 text-amber-500 sm:inline" />
                     <span>Combos</span>
-                    {deckCombos && (
+                    {deckCombos && deckCombos.present_count > 0 && (
                       <Badge
                         variant={deckCombos.two_card_present_count > 0 ? "destructive" : "secondary"}
                         className="h-4 px-1 text-[10px]"
@@ -2926,7 +2939,7 @@ export function App() {
                       </Badge>
                     )}
                   </TabsTrigger>
-                  <TabsTrigger value="upgrades" data-tab="upgrades" className="gap-1 px-2 text-xs sm:px-3.5 sm:text-sm">
+                  <TabsTrigger value="upgrades" data-tab="upgrades" className="gap-1 px-1 text-[11px] sm:px-3.5 sm:text-sm">
                     <Sparkles className="hidden size-3.5 text-primary sm:inline" />
                     <span className="hidden sm:inline">Find Upgrades</span>
                     <span className="sm:hidden">Upgrades</span>
@@ -2983,20 +2996,25 @@ export function App() {
                 type="button"
                 variant="outline"
                 size="sm"
+                aria-label={triage.counts.all > 0 ? `Saved cards (${triage.counts.all})` : "Saved cards"}
+                title="View saved / considering cards shortlist"
                 onClick={() => setTriageOpen(true)}
                 className="h-8 gap-1 px-2 sm:gap-1.5 sm:px-2.5"
               >
                 <Bookmark className="size-3.5" />
                 <span className="hidden sm:inline">Saved</span>
-                <Badge id="triage-count" variant="secondary" className="h-4 px-1.5 text-[10px]">
-                  {triage.counts.all}
-                </Badge>
+                {triage.counts.all > 0 && (
+                  <Badge id="triage-count" variant="secondary" className="h-4 px-1.5 text-[10px]">
+                    {triage.counts.all}
+                  </Badge>
+                )}
               </Button>
               <Button
                 id="collection-toggle"
                 type="button"
                 variant="outline"
                 size="sm"
+                aria-label={ownedSummary.unique > 0 ? `Collection (${ownedSummary.unique} owned)` : "Collection and backup"}
                 title="Import owned cards (ManaBox / Moxfield / Archidekt CSV) & portable workspace backup"
                 onClick={() => setCollectionOpen(true)}
                 className="h-8 gap-1 px-2 sm:gap-1.5 sm:px-2.5"
@@ -3016,33 +3034,30 @@ export function App() {
                   </Badge>
                 )}
               </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-label={`Switch price currency (currently ${currency.toUpperCase()})`}
-                title={`Showing ${currency.toUpperCase()} prices — click to switch to ${currency === "eur" ? "USD" : "EUR"}`}
-                onClick={toggleCurrency}
-                className="h-8 px-2 font-mono text-xs font-semibold text-muted-foreground hover:text-foreground"
-              >
-                {currency === "usd" ? "$" : "€"}
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label="Toggle color theme"
-                onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-                className="size-8"
-              >
-                {theme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
-              </Button>
-              <Button type="button" variant="ghost" size="sm" asChild className="hidden h-8 gap-1 sm:inline-flex">
-                <a href="https://github.com/ale-grassi/scrylens" target="_blank" rel="noopener noreferrer">
-                  GitHub
-                  <ExternalLink className="size-3" />
-                </a>
-              </Button>
+              <div className="inline-flex h-8 items-center rounded-md border bg-background/60 p-0.5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label={`Switch price currency (currently ${currency.toUpperCase()})`}
+                  title={`Showing ${currency.toUpperCase()} prices — click to switch to ${currency === "eur" ? "USD" : "EUR"}`}
+                  onClick={toggleCurrency}
+                  className="h-7 px-2 font-mono text-xs font-semibold text-muted-foreground hover:text-foreground"
+                >
+                  {currency === "usd" ? "$" : "€"}
+                </Button>
+                <Separator orientation="vertical" className="h-4" />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Toggle color theme"
+                  onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+                  className="size-7 text-muted-foreground hover:text-foreground"
+                >
+                  {theme === "dark" ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
+                </Button>
+              </div>
             </div>
           </div>
         </header>
@@ -3104,10 +3119,48 @@ export function App() {
                 </span>
               </div>
               <div className="flex items-center gap-1">
+                {savedDecks.length > 1 && (
+                  <Select
+                    value={activeDeckId || "__current__"}
+                    onValueChange={(id) => {
+                      const target = savedDecks.find((d) => d.id === id);
+                      if (target) handleSelectSavedDeck(target);
+                    }}
+                  >
+                    <SelectTrigger
+                      className="hidden h-7 w-[170px] bg-background/70 text-xs md:inline-flex"
+                      aria-label="Switch saved deck"
+                    >
+                      <SelectValue placeholder="Switch deck…" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {savedDecks.map((d) => (
+                        <SelectItem key={d.id} value={d.id}>
+                          {d.title} ({d.cardCount})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
+                  aria-label="Open sample opening hand simulator"
+                  title="Draw a sample opening hand and practice London mulligans"
+                  onClick={() => setSampleHandOpen(true)}
+                  disabled={!committedDeck.cards || committedDeck.cards.mainboard.length < 7}
+                  className="hidden h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground md:inline-flex"
+                >
+                  <Dices className="size-3" />
+                  <span>Sample Hand</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label="Export deck"
+                  title="Export decklist"
                   onClick={() => setExportOpen(true)}
                   className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
@@ -3118,6 +3171,8 @@ export function App() {
                   type="button"
                   variant="ghost"
                   size="sm"
+                  aria-label="Edit deck text"
+                  title="Edit decklist text"
                   onClick={() => {
                     setDeckEditorOpen(true);
                     handleTabChange("overview");
@@ -3125,7 +3180,7 @@ export function App() {
                   className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
                   <Pencil className="size-3" />
-                  <span className="hidden sm:inline">Edit / Switch Deck</span>
+                  <span className="hidden sm:inline">Edit Text</span>
                   <span className="sm:hidden">Edit</span>
                 </Button>
               </div>
@@ -3313,7 +3368,6 @@ export function App() {
               onBatchUpdatePrints={handleBatchUpdatePrints}
               onResetAllPrints={handleResetAllPrints}
               onOpenCollection={() => setCollectionOpen(true)}
-              onGoHome={() => handleTabChange("home")}
               onOpenImportDialog={handleOpenImportDialog}
               onExploreCommander={handleExploreCommander}
               onExploreTheme={handleExploreTheme}
@@ -3358,9 +3412,9 @@ export function App() {
                       minChars={0}
                       debounceMs={60}
                       placeholder={
-                        committedDeck
+                        committedDeck && search.useDeck
                           ? `Search upgrades for ${activeCommanderShort} — e.g. draw engine, t:creature mv<=3, similar:"Rhystic Study"`
-                          : `Search all ${engine.manifest?.n_cards ? engine.manifest.n_cards.toLocaleString() : "32,650+"} Commander cards — e.g. t:dragon mv<=5, eur<=2, similar:"Rhystic Study"`
+                          : `Search all ${engine.manifest?.n_cards ? engine.manifest.n_cards.toLocaleString() : "32,650+"} Commander cards — e.g. t:dragon mv<=5, ${currency}<=2, similar:"Rhystic Study"`
                       }
                       ariaLabel="Search upgrades using concepts or Scryfall syntax"
                       className="min-w-0 flex-1"
@@ -4458,11 +4512,22 @@ export function App() {
             <span>
               Runs 100% locally in your browser · Unofficial Fan Content · Card data &amp; art © Scryfall / Wizards of the Coast.
             </span>
-            {engine.manifest && (
-              <span id="footer-meta">
-                Cards updated {(engine.manifest.oracle_updated_at || engine.manifest.built_at || "").slice(0, 10)}
-              </span>
-            )}
+            <div className="flex flex-wrap items-center gap-3">
+              {engine.manifest && (
+                <span id="footer-meta">
+                  Cards updated {(engine.manifest.oracle_updated_at || engine.manifest.built_at || "").slice(0, 10)}
+                </span>
+              )}
+              <a
+                href="https://github.com/ale-grassi/scrylens"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 hover:text-foreground"
+              >
+                GitHub
+                <ExternalLink className="size-3" />
+              </a>
+            </div>
           </div>
         </footer>
 
